@@ -5,3 +5,10 @@ node_modules/
 *.tsbuildinfo
 
 .figma/
+.android-tools/
+android/.gradle/
+android/**/build/
+android/local.properties
+android/*.jks
+__pycache__/
+*.pyc
