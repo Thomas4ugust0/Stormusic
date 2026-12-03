@@ -1,0 +1,231 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from email.message import Message
+from io import BytesIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from stormusic_engine import Engine, EngineError, FormatUnavailable, apply_source_loudness
+
+
+FIRST = "offline0001"
+SECOND = "offline0002"
+URL = "https://audio.googlevideo.com/videoplayback"
+
+
+class Response(BytesIO):
+    status = 200
+    url = URL
+
+    def __init__(self, payload, length):
+        super().__init__(payload)
+        self.headers = Message()
+        self.headers["Content-Length"] = str(length)
+        self.headers["Content-Type"] = "audio/mp4"
+
+
+class EngineTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name)
+        self.engine = Engine(self.path, "qjs")
+        self.engine.last_run = 1
+
+    def request(self, path, method="GET", body=None):
+        return json.loads(self.engine.request_json(path, method, json.dumps(body)))
+
+    def test_touch_and_player_share_resolution_and_deletion_wins(self):
+        for deleted in (False, True):
+            ident = SECOND if deleted else FIRST
+            entered, proceed = Event(), Event()
+
+            def extract(*args, **kwargs):
+                entered.set()
+                self.assertTrue(proceed.wait(5))
+                return {"url": URL}
+
+            with patch.object(self.engine, "extract", side_effect=extract) as calls, ThreadPoolExecutor(2) as pool:
+                touch = pool.submit(self.engine.resolve, ident)
+                self.assertTrue(entered.wait(5))
+                pending = self.engine.resolving[ident]
+                joined = Event()
+                result = pending.result
+
+                def wait_for_source():
+                    joined.set()
+                    return result(timeout=5)
+
+                with patch.object(pending, "result", side_effect=wait_for_source):
+                    play = pool.submit(self.engine.resolve, ident)
+                    self.assertTrue(joined.wait(5))
+                    if deleted:
+                        self.engine.delete(ident)
+                    proceed.set()
+                    for request in (touch, play):
+                        if deleted:
+                            with self.assertRaisesRegex(EngineError, "removida"):
+                                request.result(timeout=5)
+                        else:
+                            self.assertEqual(request.result(timeout=5)["url"], URL)
+                calls.assert_called_once()
+                self.assertNotIn(ident, self.engine.resolving)
+
+    def test_fast_format_falls_back_and_refresh_uses_full_extraction(self):
+        responses = [FormatUnavailable("missing"), {"url": URL}, {"url": URL + "?v=2"}]
+        with patch.object(self.engine, "extract", side_effect=responses) as extract:
+            self.assertEqual(self.engine.resolve(FIRST)["url"], URL)
+            self.assertEqual(self.engine.resolve(FIRST)["url"], URL)
+            self.assertEqual(self.engine.resolve(FIRST, refresh=True)["url"], URL + "?v=2")
+        self.assertEqual(extract.call_count, 3)
+        fast, fallback, refresh = extract.call_args_list
+        self.assertIn("visionos", fast.kwargs["extractor_args"]["youtube"]["player_client"])
+        self.assertNotIn("extractor_args", fallback.kwargs)
+        self.assertEqual(fallback, refresh)
+
+    def test_download_ignores_partial_and_resolves_offline_after_restart(self):
+        self.engine.put_plan({"tracks": [{"id": FIRST, "title": "Faixa"}]})
+        with patch.object(self.engine, "extract", return_value={"url": URL, "duration": 10}):
+            with patch("stormusic_engine.open_audio", return_value=Response(b"audio", 6)):
+                with self.assertRaisesRegex(EngineError, "incompleto"):
+                    self.engine.download(FIRST)
+            self.assertFalse((self.path / (FIRST + ".m4a")).exists())
+            self.assertFalse((self.path / (FIRST + ".part")).exists())
+            with patch("stormusic_engine.open_audio", return_value=Response(b"audio", 5)):
+                self.engine.download(FIRST)
+        reloaded = Engine(self.path, "qjs")
+        reloaded.start = lambda: self.fail("No downloads needed for a completed plan")
+        reloaded.last_run = 10**15
+        self.assertEqual(reloaded.snapshot()["summary"]["done"], 1)
+        self.assertEqual(reloaded.resolve(FIRST)["file"], str(self.path / (FIRST + ".m4a")))
+
+    def test_specific_master_level_wins_and_unknown_masters_use_pcm(self):
+        response = {"videoDetails": {"videoId": FIRST}, "playerConfig": {"audioConfig": {"loudnessDb": 4}},
+                    "streamingData": {"adaptiveFormats": [{"itag": 251, "loudnessDb": 0},
+                                                          {"itag": 140, "loudnessDb": float("nan")}]}}
+        formats = [{"vcodec": "none", "format_id": "251"}, {"vcodec": "none", "format_id": "140"},
+                   {"vcodec": "none", "format_id": "140-drc", "format_note": "DRC"},
+                   {"vcodec": "none", "format_id": "140", "language": "de", "language_preference": -1}]
+        apply_source_loudness(SECOND, [response], formats)
+        self.assertTrue(all("stormusic_loudness_db" not in fmt for fmt in formats))
+        apply_source_loudness(FIRST, [response], formats)
+        self.assertEqual([fmt.get("stormusic_loudness_db") for fmt in formats], [0, 4, None, None])
+
+    def test_opus_download_preserves_loudness_offline_and_retires_webm(self):
+        self.engine.put_plan({"tracks": [{"id": FIRST}]})
+        response = Response(b"opus", 4)
+        response.headers.replace_header("Content-Type", "audio/webm")
+        with patch.object(self.engine, "extract", return_value={"url": URL, "ext": "webm", "stormusic_loudness_db": -5.2}), patch(
+                "stormusic_engine.open_audio", return_value=response):
+            self.engine.download(FIRST)
+        engine = Engine(self.path, "qjs")
+        with patch.object(engine, "extract", side_effect=AssertionError("offline")):
+            source = engine.resolve(FIRST, local_only=True)
+            self.assertEqual(Path(source["file"]).read_bytes(), b"opus")
+            self.assertEqual(source["loudnessDb"], -5.2)
+            self.assertEqual(json.loads(engine.completed_downloads_json())[0]["id"], FIRST)
+            engine.retire_download(FIRST, 1)
+            self.assertFalse(Path(source["file"]).exists())
+
+    def test_existing_complete_copies_are_kept_and_deletion_survives_restart(self):
+        (self.path / (FIRST + ".m4a")).write_bytes(b"audio")
+        (self.path / (SECOND + ".part")).write_bytes(b"partial")
+        self.engine = Engine(self.path, "qjs")
+        self.assertIn("file", self.engine.resolve(FIRST))
+        self.assertFalse((self.path / (SECOND + ".part")).exists())
+        self.assertEqual(self.request("/api/v1/library/" + FIRST, "DELETE")["status"], 204)
+        reloaded = Engine(self.path, "qjs")
+        self.assertIn(FIRST, reloaded.removed)
+        self.assertFalse((self.path / (FIRST + ".m4a")).exists())
+        self.assertEqual(reloaded.put_plan({"tracks": [{"id": FIRST}]})["accepted"], 0)
+
+    def test_deleting_during_download_cannot_restore_the_file(self):
+        self.engine.put_plan({"tracks": [{"id": FIRST}]})
+        response = Response(b"audio", 5)
+        original = response.read
+
+        def remove_while_reading(size):
+            self.engine.delete(FIRST)
+            return original(size)
+
+        response.read = remove_while_reading
+        with patch.object(self.engine, "extract", return_value={"url": URL}), patch(
+                "stormusic_engine.open_audio", return_value=response):
+            self.engine.download(FIRST)
+        self.assertNotIn(FIRST, self.engine.tracks)
+        self.assertFalse((self.path / (FIRST + ".m4a")).exists())
+        self.assertFalse((self.path / (FIRST + ".part")).exists())
+
+    def test_car_library_lists_complete_downloads_without_starting_jobs(self):
+        (self.path / (FIRST + ".m4a")).write_bytes(b"audio")
+        self.engine = Engine(self.path, "qjs")
+        self.engine.put_plan({"tracks": [{"id": FIRST, "title": "Faixa"}, {"id": SECOND}]})
+        (self.path / (SECOND + ".part")).write_bytes(b"partial")
+        self.engine.start = lambda: self.fail("Browsing must not start downloads")
+
+        downloads = json.loads(self.engine.completed_downloads_json())
+        self.assertEqual([(track["id"], track["title"]) for track in downloads], [(FIRST, "Faixa")])
+        self.engine.delete(FIRST)
+        self.assertEqual(json.loads(self.engine.completed_downloads_json()), [])
+
+    def test_finished_download_is_retired_without_becoming_a_permanent_removal(self):
+        for ident in (FIRST, SECOND):
+            (self.path / (ident + ".m4a")).write_bytes(b"audio")
+        engine = Engine(self.path, "qjs")
+        plan = {"tracks": [{"id": FIRST}, {"id": SECOND}], "repeatDays": 2}
+        now = 2_000_000_000_000
+        with patch("stormusic_engine.milliseconds", return_value=now):
+            engine.put_plan(plan)
+            engine.retire_download(FIRST, now)
+            reloaded = Engine(self.path, "qjs")
+            self.assertEqual(reloaded.put_plan(plan), {"accepted": 1, "missing": 0})
+            self.assertEqual([track["id"] for track in json.loads(reloaded.completed_downloads_json())], [SECOND])
+            self.assertNotIn(FIRST, reloaded.removed)
+            self.assertFalse((self.path / (FIRST + ".m4a")).exists())
+            with patch.object(reloaded, "extract") as extract:
+                with self.assertRaisesRegex(EngineError, "não baixada"):
+                    reloaded.resolve(FIRST, local_only=True)
+                extract.assert_not_called()
+
+        with patch("stormusic_engine.milliseconds", return_value=now + 2 * 86400 * 1000):
+            self.assertEqual(reloaded.put_plan(plan), {"accepted": 2, "missing": 1})
+
+    def test_repeat_days_zero_disables_retired_filtering(self):
+        for ident in (FIRST, SECOND):
+            (self.path / (ident + ".m4a")).write_bytes(b"audio")
+        engine = Engine(self.path, "qjs")
+        now = 2_000_000_000_000
+        with patch("stormusic_engine.milliseconds", return_value=now):
+            engine.put_plan({"tracks": [{"id": FIRST}, {"id": SECOND}], "repeatDays": 2})
+            engine.retire_download(FIRST, now)
+            self.assertEqual(engine.put_plan({"tracks": [{"id": FIRST}, {"id": SECOND}], "repeatDays": 0}), {"accepted": 2, "missing": 1})
+
+    def test_immediate_plan_refills_after_a_previous_run(self):
+        self.engine.last_run = 2_000_000_000_000
+        with patch("stormusic_engine.Thread") as worker:
+            self.engine.put_plan({"immediate": True, "tracks": [{"id": FIRST}]})
+            worker.return_value.start.assert_called_once_with()
+        with patch.object(self.engine, "extract", return_value={"url": URL, "duration": 180}), patch(
+                "stormusic_engine.open_audio", return_value=Response(b"audio", 5)):
+            self.engine.run_queue(retry_failed=False)
+        self.assertEqual(self.engine.snapshot()["summary"]["minutes"], 3)
+        self.assertFalse(self.engine.snapshot()["summary"]["running"])
+
+    def test_api_handles_search_validation_and_does_not_expose_media_urls(self):
+        with patch.object(self.engine, "extract", return_value={"entries": [
+            {"id": FIRST, "title": "Faixa", "channel": "Artista - Topic"},
+            {"id": FIRST, "title": "Duplicada"},
+            {"id": SECOND, "is_live": True},
+        ]}):
+            result = self.request("/api/v1/audio/search?q=Artista&limit=25")
+        self.assertEqual([track["artist"] for track in result["body"]["results"]], ["Artista"])
+        self.assertEqual(self.request("/api/v1/audio/related?id=x")["status"], 400)
+        self.assertEqual(self.request("/api/resolve/invalid")["status"], 400)
+        with patch.object(self.engine, "extract", return_value={"url": URL}):
+            result = self.request("/api/resolve/" + FIRST)
+        self.assertEqual(result["status"], 200)
+        self.assertNotIn("url", result["body"])
+        self.assertEqual(self.request("/api/admin/update-app", "POST")["status"], 404)
