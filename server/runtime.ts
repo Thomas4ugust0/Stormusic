@@ -16,6 +16,7 @@ export function mapError(error: unknown): ApiError {
   if (/not a bot|403|429|blocked|try again later|po token/.test(s)) return new ApiError('source_blocked', 'O YouTube recusou este IP; tente em outra rede', 502, true)
   if (/age.restrict|confirm your age|sign in to confirm|login required/.test(s)) return new ApiError('video_age_restricted', 'Esta faixa tem restrição de idade.')
   if (/is_live|is_upcoming|live event|premieres in/.test(s)) return new ApiError('live_not_supported', 'Transmissões ao vivo não são suportadas.')
+  if (/requested format|no video formats|unsupported client/.test(s)) return new ApiError('format_unavailable', 'Formato de áudio indisponível.')
   if (/private|unavailable|removed|not available/.test(s)) return new ApiError('video_private', 'Esta faixa está privada ou indisponível.')
   if (/enoent|extract|signature|challenge|ejs/.test(s)) return new ApiError('extractor_outdated', 'Atualize o yt-dlp no painel Motor local.', 503, true)
   return new ApiError('upstream_failed', 'Não foi possível obter o áudio. Tente novamente.', 502, true)
@@ -28,15 +29,16 @@ export function command(file: string, args: string[], timeout = 45000, cwd?: str
 export const ytdlpPath = () => process.env.YTDLP_PATH || 'yt-dlp'
 const concurrency = Math.max(1, Number(process.env.RELAY_CONCURRENCY) || 2)
 let active = 0
-const waiting: (() => void)[] = []
+const interactive: (() => void)[] = []
+const background: (() => void)[] = []
 const attempts: number[] = []
-export async function extract(args: string[]) {
+export async function extract(args: string[], foreground = false) {
   const queuedAt = performance.now()
   const now = Date.now()
   while (attempts.length && attempts[0] < now - 3600000) attempts.shift()
   if (attempts.length >= (Number(process.env.RELAY_MAX_RESOLVES_PER_HOUR) || 120)) throw new ApiError('rate_limited', 'Limite de extrações atingido. Tente mais tarde.', 429, true)
   attempts.push(now)
-  if (active >= concurrency) await new Promise<void>((done) => waiting.push(done))
+  if (active >= concurrency) await new Promise<void>(done => (foreground ? interactive : background).push(done))
   else active++
   const startedAt = performance.now()
   let measuredError: string | null = null
@@ -49,7 +51,7 @@ export async function extract(args: string[]) {
     throw mapped
   } finally {
     noteExtraction(startedAt - queuedAt, performance.now() - startedAt, measuredError)
-    const next = waiting.shift(); if (next) next(); else active--
+    const next = interactive.shift() ?? background.shift(); if (next) next(); else active--
   }
 }
 export class Lru<T> {

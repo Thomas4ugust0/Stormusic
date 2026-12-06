@@ -41,12 +41,12 @@ function boot() {
   })
   return child
 }
-function request(id: string): Promise<any> {
+function request(id: string, fast: boolean): Promise<any> {
   return new Promise((resolve, reject) => {
     const child = boot(), requestId = ++serial
     const timer = setTimeout(() => { answer = undefined; if (worker === child) worker = undefined; child.kill(); reject(new ApiError('extract_timeout', 'Resolução demorou demais. Tente novamente.', 504, true)) }, options.timeoutMs ?? 20000)
     answer = { id: requestId, done: value => { clearTimeout(timer); value.error ? reject(new ApiError(value.error, value.error === 'source_blocked' ? 'O YouTube recusou a extração. O lote fará uma pausa.' : 'Não foi possível resolver esta faixa.', 502, true)) : resolve(value.result) }, fail: error => { clearTimeout(timer); reject(error) } }
-    child.stdin.write(JSON.stringify({ id: requestId, video: id }) + '\n')
+    child.stdin.write(JSON.stringify({ id: requestId, video: id, fast }) + '\n')
   })
 }
 async function drain() {
@@ -57,7 +57,16 @@ async function drain() {
 }
 function recycleWorker() { const child = worker; worker = undefined; recycle = false; child?.kill() }
 function resetResolver() { cache.clear(); recycle = true; if (!busy) recycleWorker() }
-function invalidateResolved(id: string) { cache.delete(id) }
+function invalidateResolved(id: string) {
+  const hit = cache.get(id)
+  if (hit) hit.expires = 0
+}
+function extractAudio(id: string, fast: boolean, purpose: Purpose) {
+  if (process.env.RELAY_RESOLVER !== 'spawn') return request(id, fast)
+  const options = fast ? ['--extractor-args', 'youtube:player_client=visionos;skip=dash,hls;player_skip=initial_data'] : []
+  const format = fast ? 'bestaudio[ext=m4a][protocol=https]' : 'bestaudio[ext=m4a]'
+  return extract(['-j', '--no-playlist', ...options, '-f', format, '--', 'https://www.youtube.com/watch?v=' + id], purpose === 'play')
+}
 function resolveTrack(id: string, purpose: Purpose = 'play'): Promise<Resolved> {
   if (!videoId.test(id)) return Promise.reject(new ApiError('invalid_input', 'ID inválido.', 400))
   const hit = cache.get(id)
@@ -73,8 +82,13 @@ function resolveTrack(id: string, purpose: Purpose = 'play'): Promise<Resolved> 
         const now = clock(); while (attempts.length && attempts[0] < now - 3600000) attempts.shift()
         if (attempts.length >= (Number(process.env.RELAY_MAX_RESOLVES_PER_HOUR) || 120)) throw new ApiError('rate_limited', 'Limite de extrações atingido. Tente mais tarde.', 429, true)
         attempts.push(now)
-        const j = process.env.RELAY_RESOLVER === 'spawn'
-          ? await extract(['-j', '--no-playlist', '-f', 'bestaudio[ext=m4a]', '--', 'https://www.youtube.com/watch?v=' + id]) : await request(id)
+        const fast = hit?.expires !== 0
+        let j
+        try { j = await extractAudio(id, fast, purpose) }
+        catch (error) {
+          if (!fast || !(error instanceof ApiError) || error.code !== 'format_unavailable') throw error
+          j = await extractAudio(id, false, purpose)
+        }
         if (j.is_live || ['is_live', 'is_upcoming'].includes(j.live_status)) throw new ApiError('live_not_supported', 'Transmissões ao vivo não são suportadas.')
         const url = new URL(j.url)
         if (url.protocol !== 'https:' && url.protocol !== 'http:') throw failure()
