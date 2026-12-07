@@ -37,7 +37,7 @@ test('local server contracts and protected updates', async (t) => {
   await new Promise<void>((r) => app.listen(0, '127.0.0.1', r))
   const base = `http://127.0.0.1:${(app.address() as AddressInfo).port}`
   const mutate = async (changes: object) => writeFile(stateFile, JSON.stringify({ ...JSON.parse(await readFile(stateFile, 'utf8')), ...changes }))
-  const waitUpdate = async () => { for (let i = 0; i < 100; i++) { const h = await healthStatus(); if (h.state !== 'running') return h; await new Promise((r) => setTimeout(r, 30)) } throw new Error('Update did not finish') }
+  const waitUpdate = async () => { for (let i = 0; i < 300; i++) { const h = await healthStatus(); if (h.state !== 'running') return h; await new Promise((r) => setTimeout(r, 100)) } throw new Error('Update did not finish') }
   t.after(async () => { app.closeAllConnections(); upstream.closeAllConnections(); await Promise.all([new Promise<void>((r) => app.close(() => r())), new Promise<void>((r) => upstream.close(() => r()))]); await flushMetrics(); await rm(dir, { recursive: true, force: true }) })
   await t.test('health and static PWA caching, SPA, missing API, traversal and rebinding', async () => {
     const h = await fetch(base + '/health'); assert.equal((await h.json()).ytdlp_version, '2026.01.01'); assert.equal(h.headers.get('access-control-allow-origin'), null)

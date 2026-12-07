@@ -53,9 +53,11 @@ test('persistent library, downloader and protected API', async t => {
       assert.equal((await fetch(base + '/api/v1/plan', { method: 'PUT', headers, body: JSON.stringify(plan(1, 200)) })).status, 403)
     }
     const headers = { 'X-Stormusic': '1', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }
-    for (const value of [{ tracks: [] }, plan(61, 200), { tracks: [{ ...plan(1, 200).tracks[0], id: '../bad' }] }, { tracks: [plan(1, 200).tracks[0], plan(1, 200).tracks[0]] }]) {
+    for (const value of [plan(41, 200), { tracks: [{ ...plan(1, 200).tracks[0], id: '../bad' }] }, { tracks: [plan(1, 200).tracks[0], plan(1, 200).tracks[0]] }]) {
       assert.equal((await fetch(base + '/api/v1/plan', { method: 'PUT', headers, body: JSON.stringify(value) })).status, 400)
     }
+    const empty = await fetch(base + '/api/v1/plan', { method: 'PUT', headers, body: JSON.stringify({ tracks: [] }) })
+    assert.deepEqual(await empty.json(), { accepted: 0, missing: 0 })
     const valid = await fetch(base + '/api/v1/plan', { method: 'PUT', headers, body: JSON.stringify(plan(2, 200)) })
     assert.deepEqual(await valid.json(), { accepted: 2, missing: 2 })
     assert.equal((await fetch(base + '/api/v1/prefetch', { method: 'POST', headers, body: JSON.stringify({ ids: Array(6).fill(id(200)) }) })).status, 400)
@@ -103,14 +105,12 @@ test('persistent library, downloader and protected API', async t => {
     assert.equal(await readFile(audioPath(id(500)), 'utf8'), '0123456789')
     assert.equal(JSON.parse(await readFile(resolve(dir, 'library.json'), 'utf8')).tracks[0].status, 'done')
   })
-  await t.test('removal preserves a recoverable file and metadata backup', async () => {
+  await t.test('removal deletes audio without creating a backup and prevents plan resurrection', async () => {
     await reset(1, 600); await runDownloads(0, true, dependencies)
     await removeTrack(id(600))
     assert.equal(state.tracks[0].removed, true)
-    const backups = await readdir(resolve(dir, 'backups'))
-    assert.equal(backups.length, 1)
-    assert.equal(await readFile(resolve(dir, 'backups', backups[0], id(600) + '.m4a'), 'utf8'), '0123456789')
-    assert.equal(JSON.parse(await readFile(resolve(dir, 'backups', backups[0], 'track.json'), 'utf8')).id, id(600))
+    assert.deepEqual(await readdir(resolve(dir, 'backups')).catch(() => []), [])
+    assert.deepEqual(await savePlan(plan(1, 600)), { accepted: 0, missing: 0 })
     await assert.rejects(readFile(audioPath(id(600))))
     await saveLibrary()
   })
