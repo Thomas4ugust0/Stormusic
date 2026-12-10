@@ -1,5 +1,5 @@
-import { clearOffline, downloading } from './offline'
-import { reloadTaste } from './taste'
+import { clearOffline, downloading } from './offline.ts'
+import { reloadTaste } from './taste.ts'
 
 const WEEK = 7 * 86400_000
 const KEYS = ['ytm.profile', 'ytm.fb', 'ytm.taste'] as const
