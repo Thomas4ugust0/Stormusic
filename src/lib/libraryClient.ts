@@ -5,6 +5,6 @@ export type Library = { removedIds?: string[]; tracks: LibraryTrack[]; summary: 
 export async function libraryRequest(path = '', method = 'GET', body?: unknown) {
   return localRequest('/api/v1/library' + path, { method, headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, 10000)
 }
-export async function sendPlan(tracks: Track[], immediate: boolean) {
-  await localRequest('/api/v1/plan', { method: 'PUT', headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ tracks: tracks.map(t => ({ id: t.ytId, title: t.title, artist: t.artist, album: t.sub, duration: t.dur || 0 })), immediate }) }, 15000)
+export async function sendPlan(tracks: Track[], immediate: boolean, repeatDays?: number) {
+  await localRequest('/api/v1/plan', { method: 'PUT', headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ tracks: tracks.map(t => ({ id: t.ytId, title: t.title, artist: t.artist, album: t.sub, duration: t.dur || 0 })), immediate, repeatDays }) }, 15000)
 }

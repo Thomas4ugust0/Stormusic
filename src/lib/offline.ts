@@ -1,10 +1,10 @@
 import { isDownloadRemoved, rememberRemovedDownloads } from './listeningPolicy.ts'
 // Offline Supermix: whole audio files stored in Cache Storage (`mix-<at>`).
 // Active audio is bounded and reconciled against the authoritative server library.
-import { fetchAudioBlob } from './stream'
-import { knownDuration, rememberDuration, type Mix } from './taste'
-import type { Track } from './data'
-import { resetBusy } from './safety'
+import { fetchAudioBlob } from './stream.ts'
+import { knownDuration, rememberDuration, type Mix } from './taste.ts'
+import type { Track } from './data.ts'
+import { resetBusy } from './safety.ts'
 
 const KEY = 'ytm.offlineMix'
 const PREFIX = 'mix-'
