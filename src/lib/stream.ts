@@ -6,15 +6,18 @@
 //  2. Direct Piped call from the browser (works when an instance sends CORS headers).
 //  3. Royalty-free demo stream, so the UI never dead-ends.
 // Only a plain HTML5 <audio> is used: no YouTube IFrame, Data API or ad scripts.
-import { offlineUrl } from './offline'
-import { rememberDuration } from './taste'
+import { offlineUrl } from './offline.ts'
+import { rememberDuration } from './taste.ts'
+import { hasNativeEngine, nativeEngineRequest } from './nativeEngine.ts'
 
-export const getMode = (): 'local' | 'audioflow' => localStorage.getItem('ytm.mode') === 'audioflow' ? 'audioflow' : 'local'
+export const getMode = (): 'local' | 'audioflow' => !hasNativeEngine() && localStorage.getItem('ytm.mode') === 'audioflow' ? 'audioflow' : 'local'
 export const setMode = (mode: 'local' | 'audioflow') => { localStorage.setItem('ytm.mode', mode); cache.clear() }
 export async function localRequest(path: string, init: RequestInit = {}, timeout = 120000): Promise<Response> {
-  let response: Response
-  try { response = await fetch(path, { ...init, signal: AbortSignal.timeout(timeout) }) }
-  catch { throw new Error('Servidor parado. Toque no atalho Stormusic na tela inicial e tente de novo.') }
+  const response = await (hasNativeEngine()
+    ? nativeEngineRequest(path, init, timeout)
+    : fetch(path, { ...init, signal: AbortSignal.timeout(timeout) }).catch(() => {
+      throw new Error('Servidor parado. Toque no atalho Stormusic na tela inicial e tente de novo.')
+    }))
   if (!response.ok) { const body = await response.json().catch(() => null); throw new Error(body?.error?.message || `Falha no motor local (HTTP ${response.status})`) }
   return response
 }
@@ -22,10 +25,10 @@ type RequestPurpose = 'play' | 'prefetch' | 'download'
 async function localAudio(id: string, purpose: RequestPurpose = 'play'): Promise<Resolved> {
   const r = await (await localRequest(`/api/resolve/${id}`, { headers: { 'X-Stormusic-Purpose': purpose } })).json()
   if (r.duration) rememberDuration(id, r.duration)
-  return { ...r, real: true }
+  return { ...r, url: r.url ?? '', real: true }
 }
 
-const LOCAL = import.meta.env.BASE_URL.replace(/\/$/, '')
+const LOCAL = (import.meta.env?.BASE_URL || '/').replace(/\/$/, '')
 
 export function normalizeUrl(raw: string, defaultPort = 8000): string {
   let s = (raw || '').trim().replace(/\/+$/, '')
@@ -104,7 +107,9 @@ export const setAudioFlow = (c: AudioFlowCfg) => {
 const afReady = (c: AudioFlowCfg) => Boolean(c.url && (c.terms ?? true))
 
 class AudioFlowError extends Error {
-  constructor(public code: string, message: string, public retryable = false) { super(message) }
+  code: string
+  retryable: boolean
+  constructor(code: string, message: string, retryable = false) { super(message); this.code = code; this.retryable = retryable }
 }
 
 async function af(c: AudioFlowCfg, path: string, init: RequestInit = {}, ms = 15000): Promise<Response> {
@@ -289,8 +294,36 @@ export const invalidate = (ytId: string) => {
 // --- Busca (YouTube Music, somente aba "Músicas") -------------------------
 export type SearchHit = { id: string; title: string; artist: string; album?: string | null; duration?: number | null }
 
+const searchResults = new Map<string, { hits: SearchHit[]; until: number }>()
+const searching = new Map<string, Promise<SearchHit[]>>()
+const searchKey = (q: string) => q.trim().toLowerCase()
+
+export function cachedSearch(q: string): SearchHit[] | undefined {
+  if (getMode() !== 'local') return
+  const key = searchKey(q)
+  const entry = searchResults.get(key)
+  if (entry && entry.until > Date.now()) return entry.hits
+  searchResults.delete(key)
+}
+
 export async function searchMusic(q: string): Promise<SearchHit[]> {
-  if (getMode() === 'local') return (await (await localRequest(`/api/v1/audio/search?q=${encodeURIComponent(q)}&limit=25`)).json()).results
+  if (getMode() === 'local') {
+    const key = searchKey(q)
+    const hits = cachedSearch(q)
+    if (hits) return hits
+    const pending = searching.get(key)
+    if (pending) return pending
+    const request = localRequest(`/api/v1/audio/search?q=${encodeURIComponent(q.trim())}&limit=25`)
+      .then(response => response.json()).then(({ results }: { results: SearchHit[] }) => {
+        if (results.length) {
+          searchResults.set(key, { hits: results, until: Date.now() + 600_000 })
+          if (searchResults.size > 50) searchResults.delete(searchResults.keys().next().value!)
+        }
+        return results
+      }).finally(() => searching.delete(key))
+    searching.set(key, request)
+    return request
+  }
   const c = getAudioFlow()
   if (!c.url) throw new AudioFlowError('no_url', 'Configure a AudioFlow API (Biblioteca → AudioFlow API) para buscar no YouTube Music')
   const r = await af(c, `/api/v1/audio/search?q=${encodeURIComponent(q)}&limit=25`, {}, 30000)
