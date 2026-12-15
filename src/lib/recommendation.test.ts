@@ -1,0 +1,110 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { GENRES, TRACKS, type Track } from './data.ts'
+import { isLikelyInstrumental } from './musicFilter.ts'
+import { blendCandidates, scoreTaste, type Cand } from './taste.ts'
+import { dailyGenreQuery, dailyRotate, localDayKey } from './genrePlaylists.ts'
+
+const makeTrack = (id: string, title: string, artist: string, genre = 'rock'): Track => ({
+  id: 'yt:' + id,
+  ytId: id,
+  title,
+  artist,
+  genre,
+  sub: 'Indie',
+  moods: ['energia'],
+  energy: 0.7,
+  dur: 210,
+})
+
+test('all 20 genres have subgenres, rotating queries, and playable seed tracks', () => {
+  assert.ok(GENRES.length >= 20, `expected >= 20 genres, got ${GENRES.length}`)
+  for (const genre of GENRES) {
+    assert.ok(genre.subs.length >= 3, `${genre.id} should have >= 3 subgenres`)
+    assert.ok(genre.queries.length >= 3, `${genre.id} should have >= 3 rotating queries`)
+    const seeds = TRACKS.filter(t => t.genre === genre.id)
+    assert.ok(seeds.length >= 3, `${genre.id} should have >= 3 seed tracks`)
+    for (const seed of seeds) {
+      assert.equal(isLikelyInstrumental(seed.title, seed.artist, seed.genre, seed.ytId), false, `${seed.title} in ${genre.id} must not be blocked`)
+    }
+  }
+  assert.equal(isLikelyInstrumental('Bohemian Rhapsody (Karaoke Version)', 'Karaoke King', 'rock'), true)
+  assert.equal(isLikelyInstrumental('Song Name (Backing Track)', 'Band', 'pop'), true)
+})
+
+test('blendCandidates maintains ~70/30 validated vs exploratory ratio without back-to-back artists', () => {
+  const now = 10_000_000_000
+  const pool = new Map<string, Cand>()
+  const meta: Record<string, { title: string; artist: string; dur: number; sub: string }> = {}
+  const events: { y: string; k: 'like' | 'listen'; at: number }[] = []
+
+  const names = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf', 'Hotel', 'India', 'Juliet', 'Kilo', 'Lima', 'Mike', 'November']
+  // 14 validated candidates across 7 known artists
+  for (let i = 0; i < 14; i++) {
+    const id = `favtrack${String(i).padStart(3, '0')}`
+    const artist = `Known Artist ${names[i % 7]}`
+    const t = makeTrack(id, `Track ${names[i]}`, artist)
+    pool.set(id, { t, rank: 0.9 - i * 0.02, votes: 2 })
+    meta[id] = { title: t.title, artist: t.artist, dur: t.dur, sub: t.sub }
+    events.push({ y: id, k: 'like', at: now - 5 * 86400000 })
+  }
+  const discNames = ['Oscar', 'Papa', 'Quebec', 'Romeo', 'Sierra', 'Tango', 'Uniform', 'Victor', 'Whiskey', 'Yankee']
+  // 10 exploratory candidates from new artists
+  for (let i = 0; i < 10; i++) {
+    const id = `disctrk${String(i).padStart(4, '0')}`
+    const artist = `Fresh Artist ${discNames[i]}`
+    const t = makeTrack(id, `Discovery ${discNames[i]}`, artist)
+    pool.set(id, { t, rank: 0.85 - i * 0.03, votes: 2 })
+  }
+
+  const m = scoreTaste(null, events, meta, now)
+  const { tracks, kinds } = blendCandidates(pool, m, 20, { ids: new Set(), keys: [] }, [], undefined, () => 0.25)
+  assert.equal(tracks.length, 20)
+  const favCount = tracks.filter(t => kinds[t.ytId] === 'fav').length
+  const discCount = tracks.filter(t => kinds[t.ytId] === 'disc').length
+  assert.equal(favCount, 14)
+  assert.equal(discCount, 6)
+  for (let i = 1; i < tracks.length; i++) {
+    assert.notEqual(tracks[i].artist, tracks[i - 1].artist, 'adjacent tracks must not share an artist')
+  }
+})
+
+test('blendCandidates gracefully expands high-consensus discovery when repeat restrictions block validated tracks', () => {
+  const now = 10_000_000_000
+  const pool = new Map<string, Cand>()
+  const meta: Record<string, { title: string; artist: string; dur: number; sub: string }> = {}
+  const events: { y: string; k: 'listen' | 'like'; at: number }[] = []
+
+  // All validated tracks were just played (blocked by repeat window)
+  for (let i = 0; i < 6; i++) {
+    const id = `recentfav0${i}`.slice(0, 11)
+    const t = makeTrack(id, `Recent Fav ${i}`, `Fav Artist ${i}`)
+    pool.set(id, { t, rank: 0.95, votes: 3 })
+    meta[id] = { title: t.title, artist: t.artist, dur: t.dur, sub: t.sub }
+    events.push({ y: id, k: 'like', at: now - 10_000 })
+    events.push({ y: id, k: 'listen', at: now - 5_000 })
+  }
+  // 12 fresh exploratory tracks available
+  for (let i = 0; i < 12; i++) {
+    const id = `freshdisc0${i}`.slice(0, 11)
+    const t = makeTrack(id, `Fresh Track ${i}`, `New Artist ${i}`)
+    pool.set(id, { t, rank: 0.8 - i * 0.02, votes: 2 })
+  }
+
+  const m = scoreTaste(null, events, meta, now)
+  const { tracks, kinds } = blendCandidates(pool, m, 10, { ids: new Set(), keys: [] }, [], undefined, () => 0.2)
+  assert.equal(tracks.length, 10, 'mix must not starve when validated tracks are on repeat cooldown')
+  assert.ok(tracks.every(t => kinds[t.ytId] === 'disc'))
+})
+
+test('daily genre rotation is deterministic within a day and rotates across calendar days', () => {
+  const items = Array.from({ length: 12 }, (_, i) => `t${i}`)
+  const day1 = localDayKey(new Date(2026, 11, 21, 10, 0).getTime())
+  const day2 = localDayKey(new Date(2026, 11, 22, 10, 0).getTime())
+  assert.deepEqual(dailyRotate(items, day1, 'rock'), dailyRotate(items, day1, 'rock'))
+  assert.notDeepEqual(dailyRotate(items, day1, 'rock'), dailyRotate(items, day2, 'rock'))
+  const queriesAcrossWeek = new Set(
+    Array.from({ length: 14 }, (_, d) => dailyGenreQuery('rock', null, `2026-12-${String(d + 1).padStart(2, '0')}`)),
+  )
+  assert.ok(queriesAcrossWeek.size >= 3, 'genre search queries should rotate across days')
+})
