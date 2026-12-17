@@ -1,5 +1,11 @@
 import { extract, Lru, videoId } from './runtime.ts'
 
+/** Self-contained filter so packaged desktop resources/server/ never depends on ../src. */
+function isUnwantedInstrumental(title: string, artist = ''): boolean {
+  const normalized = `${title} ${artist}`.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  return /(?:^|[^a-z])(karaoke|backing track|playback|no vocals?|without vocals?|sem (?:voz|vocal)|minus one|beat only|instrumental version|versao instrumental|instrumental cover|karaoke version)(?:$|[^a-z])/.test(normalized)
+}
+
 type Hit = { id: string; title: string; artist: string; album: string | null; duration: number | null }
 const cache = new Lru<Hit[]>()
 const pending = new Map<string, Promise<Hit[]>>()
@@ -7,11 +13,15 @@ export function musicEntries(entries: any[], limit: number, officialOnly: boolea
   const out: Hit[] = []; const seen = new Set<string>()
   for (const en of entries) {
     if (!en || !videoId.test(en.id) || seen.has(en.id) || en.id === seed || en.is_live || ['is_live', 'is_upcoming'].includes(en.live_status)) continue
+    if (['private', 'premium_only', 'subscriber_only', 'needs_auth', 'unlisted'].includes(en.availability)) continue
+    const duration = typeof en.duration === 'number' && Number.isFinite(en.duration) && en.duration > 0 ? en.duration : null
+    if (duration !== null && (duration < 45 || duration > 720)) continue
+    if (isUnwantedInstrumental(String(en.title || ''), String(en.channel || en.uploader || ''))) continue
     const channel = String(en.channel || en.uploader || '')
     if (officialOnly && !channel.endsWith(' - Topic') && !/vevo/i.test(channel)) continue
     seen.add(en.id)
     const artists = Array.isArray(en.artists) ? en.artists.filter((a: unknown) => typeof a === 'string') : []
-    out.push({ id: en.id, title: String(en.title || ''), artist: artists.join(', ') || channel.replace(/ - Topic$|VEVO$/i, '').trim(), album: typeof en.album === 'string' ? en.album : null, duration: typeof en.duration === 'number' && Number.isFinite(en.duration) ? en.duration : null })
+    out.push({ id: en.id, title: String(en.title || ''), artist: artists.join(', ') || channel.replace(/ - Topic$|VEVO$/i, '').trim(), album: typeof en.album === 'string' ? en.album : null, duration })
     if (out.length >= limit) break
   }
   return out
@@ -25,7 +35,7 @@ export async function music(kind: 'search' | 'related', value: string, limit: nu
     let lastError: unknown
     for (const [i, url] of urls.entries()) {
       try {
-        const data = await extract(['--flat-playlist', '-J', '--playlist-end', String(limit * 3), '--', url])
+        const data = await extract(['--flat-playlist', '-J', '--playlist-end', String(kind === 'search' && i === 0 ? limit : limit * 3), '--', url], kind === 'search')
         const results = musicEntries(data.entries || [], limit, i === 1, kind === 'related' ? value : undefined)
         if (results.length) { cache.set(key, results, Date.now() + (kind === 'search' ? 600000 : 21600000)); return results }
       } catch (e) { lastError = e }
