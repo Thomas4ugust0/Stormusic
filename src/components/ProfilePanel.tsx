@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import Confirm from './Confirm'
+import ProfileTransfer from './ProfileTransfer'
 import { downloadSummary, hasBackup, restoreTaste, safeReset } from '../lib/safety'
 
 export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo }: {
@@ -32,27 +33,74 @@ export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo
     downloads: `Serão removidas ${summary?.count ?? 0} faixas (${((summary?.bytes ?? 0) / 1048576).toFixed(1)} MB) do navegador. Os arquivos no Termux permanecem. O espaço será liberado sem criar backups de áudio. A cópia automática ficará pausada; você pode reativá-la na Biblioteca. Curtidas permanecem.`,
     restoreTaste: 'O gosto, as curtidas e as preferências atuais serão substituídos pelo backup dos últimos sete dias.',
   }
-  return <dialog ref={dialog} aria-labelledby="profile-title" onCancel={e => { e.preventDefault(); if (!action) onClose() }}
-    className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-2xl border border-white/20 bg-[#030303] p-5 text-white backdrop:bg-black/80">
-    <div className="flex items-center justify-between"><h2 id="profile-title" className="text-xl font-bold">Perfil</h2><button ref={close} onClick={onClose} className="rounded-full border border-white/30 px-4 py-2">Fechar</button></div>
-    <p className="my-4 text-sm text-white/70">{likes} curtidas · {summary ? `${summary.count} faixas offline · ${(summary.bytes / 1048576).toFixed(1)} MB` : 'Conferindo downloads…'}</p>
-    {error && <p role="alert">{error}</p>}
-    {locked && <p className="mb-3 text-sm">Aguarde o download ou a geração do mix terminar para alterar os dados.</p>}
-    <div className="flex flex-col gap-3">
-      <button disabled={locked || !hasBackup()} onClick={e => { trigger.current = e.currentTarget; setAction('restoreTaste') }} className="rounded-xl border border-white/30 p-3 disabled:opacity-40">Restaurar backup de gosto e curtidas</button>
-      <h3 className="mt-4 font-semibold text-[#ff4e6b]">Zona de risco</h3>
-      <button disabled={locked} onClick={e => { trigger.current = e.currentTarget; setAction('taste') }} className="rounded-xl border border-[#ff0033] p-3 disabled:opacity-40">Reiniciar gosto e curtidas</button>
-      <button disabled={locked || !summary} onClick={e => { trigger.current = e.currentTarget; setAction('downloads') }} className="rounded-xl border border-[#ff0033] p-3 disabled:opacity-40">Limpar cópia do navegador</button>
-    </div>
-    {action && <Confirm returnFocus={trigger.current} title={action.startsWith('restore') ? 'Restaurar backup' : action === 'taste' ? 'Reiniciar gosto e curtidas' : 'Limpar cópia do navegador'} message={descriptions[action]} onCancel={() => setAction(null)} onConfirm={async () => {
-      if (locked) throw new Error('Aguarde as operações em andamento terminarem.')
-      if (action === 'restoreTaste') await restore()
-      else {
-        await safeReset(action, true)
-        onChanged()
-        if (action === 'taste') onUndo('Gosto e curtidas reiniciados', restore)
-      }
-      setAction(null); onClose()
-    }} />}
-  </dialog>
+  return (
+    <dialog
+      ref={dialog}
+      aria-labelledby="profile-title"
+      onCancel={e => { e.preventDefault(); if (!action) onClose() }}
+      className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-2xl border border-white/10 bg-[#141418] p-5 text-[#f5f5f7] shadow-2xl"
+    >
+      <div className="flex items-center justify-between gap-3">
+        <h2 id="profile-title" className="text-[20px] font-bold tracking-[-0.02em]">Perfil</h2>
+        <button ref={close} onClick={onClose} className="pressable h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] px-4 text-[13px] font-medium">Fechar</button>
+      </div>
+      <div className="mt-4 grid grid-cols-2 gap-2.5">
+        <div className="rounded-xl bg-white/[0.05] px-3.5 py-3">
+          <div className="text-[12px] text-white/50">Curtidas</div>
+          <div className="mt-0.5 text-[18px] font-semibold tabular-nums">{likes}</div>
+        </div>
+        <div className="rounded-xl bg-white/[0.05] px-3.5 py-3">
+          <div className="text-[12px] text-white/50">Offline</div>
+          <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
+            {summary ? `${summary.count} (${(summary.bytes / 1048576).toFixed(1)} MB)` : 'Conferindo…'}
+          </div>
+        </div>
+      </div>
+      {error && <p role="alert" className="mt-3 text-[13px] text-[#ff4e6b]">{error}</p>}
+      <ProfileTransfer locked={locked} onImported={onChanged} />
+      {locked && <p className="mb-3 text-[13px] text-amber-300">Aguarde o download ou a geração do mix terminar para alterar os dados.</p>}
+      <div className="flex flex-col gap-2.5">
+        <button
+          disabled={locked || !hasBackup()}
+          onClick={e => { trigger.current = e.currentTarget; setAction('restoreTaste') }}
+          className="pressable h-11 rounded-xl bg-white/[0.08] hover:bg-white/[0.12] px-4 text-[14px] font-medium disabled:opacity-35"
+        >
+          Restaurar backup de gosto e curtidas
+        </button>
+        <h3 className="mt-4 text-[14px] font-semibold text-[#ff4e6b]">Zona de risco</h3>
+        <button
+          disabled={locked}
+          onClick={e => { trigger.current = e.currentTarget; setAction('taste') }}
+          className="pressable h-11 rounded-xl border border-[#e50c16]/50 bg-[#e50c16]/10 hover:bg-[#e50c16]/20 px-4 text-[14px] font-medium text-white disabled:opacity-35"
+        >
+          Reiniciar gosto e curtidas
+        </button>
+        <button
+          disabled={locked || !summary}
+          onClick={e => { trigger.current = e.currentTarget; setAction('downloads') }}
+          className="pressable h-11 rounded-xl border border-[#e50c16]/50 bg-[#e50c16]/10 hover:bg-[#e50c16]/20 px-4 text-[14px] font-medium text-white disabled:opacity-35"
+        >
+          Limpar cópia do navegador
+        </button>
+      </div>
+      {action && (
+        <Confirm
+          returnFocus={trigger.current}
+          title={action.startsWith('restore') ? 'Restaurar backup' : action === 'taste' ? 'Reiniciar gosto e curtidas' : 'Limpar cópia do navegador'}
+          message={descriptions[action]}
+          onCancel={() => setAction(null)}
+          onConfirm={async () => {
+            if (locked) throw new Error('Aguarde as operações em andamento terminarem.')
+            if (action === 'restoreTaste') await restore()
+            else {
+              await safeReset(action, true)
+              onChanged()
+              if (action === 'taste') onUndo('Gosto e curtidas reiniciados', restore)
+            }
+            setAction(null); onClose()
+          }}
+        />
+      )}
+    </dialog>
+  )
 }
