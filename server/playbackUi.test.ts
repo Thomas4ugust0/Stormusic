@@ -112,6 +112,21 @@ test('slider persists, filters an existing offline mix, and exhaustion stops ins
   assert.equal((document.querySelector('#repeat-days') as HTMLInputElement).value,'10')
   await click(document.querySelector('[aria-label="Tocar Fresh song"]')!)
   assert.equal(audios.reduce((n,a)=>n+a.plays,0),1)
+  await t.test('repeat interval toggle disables cooldown and allows replaying recent tracks', async () => {
+    const toggle = document.querySelector('[aria-label="Ativar intervalo entre repetições"]') as HTMLButtonElement
+    assert.ok(toggle)
+    assert.equal(toggle.getAttribute('aria-checked'), 'true')
+    await click(toggle)
+    assert.equal(toggle.getAttribute('aria-checked'), 'false')
+    assert.equal(localStorage.getItem('ytm.repeatEnabled'), '0')
+    assert.equal((document.querySelector('#repeat-days') as HTMLInputElement).disabled, true)
+    assert.equal((document.querySelector('#repeat-days') as HTMLInputElement).value, '10')
+    await click(document.querySelector('[aria-label="Tocar Fresh song"]')!)
+    assert.equal(audios.reduce((n,a)=>n+a.plays,0), 2)
+    await click(toggle)
+    assert.equal(toggle.getAttribute('aria-checked'), 'true')
+    assert.equal(localStorage.getItem('ytm.repeatEnabled'), '1')
+  })
   await t.test('download removal is enabled during a batch and actually completes through confirmation', async () => {
     const {default:Downloads}=await import(pathToFileURL(resolve(dir,'components/Downloads.mjs')).href)
     w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','')}
@@ -156,6 +171,29 @@ test('slider persists, filters an existing offline mix, and exhaustion stops ins
     assert.equal(document.querySelectorAll('[aria-label^="Excluir bulk"]').length,0)
     assert.ok(!document.body.textContent!.includes('Baixar agora'))
     assert.match(document.body.textContent!,/Downloads excluídos/)
+  })
+
+  await t.test('lyrics fetch real metadata, handle missing lyrics and allow retry after failure', async () => {
+    const {default:Lyrics}=await import(pathToFileURL(resolve(dir,'components/Lyrics.mjs')).href)
+    let calls=0
+    globalThis.fetch=async(input)=>{
+      calls++
+      const url=new URL(String(input))
+      assert.equal(url.origin,'https://lrclib.net')
+      assert.equal(url.searchParams.get('artist_name'),'Lyrics artist')
+      if(calls===1) throw Error('network unavailable')
+      return Response.json({plainLyrics:'First line\nSecond line'})
+    }
+    const song={...fresh,ytId:'lyrics00001',artist:'Lyrics artist'}
+    await act(async()=>{root.render(createElement(Lyrics,{track:song}));await settle()})
+    assert.match(document.body.textContent!,/Conecte-se/)
+    await click([...document.querySelectorAll('button')].find(b=>b.textContent==='Tentar novamente')!)
+    assert.match(document.body.textContent!,/First line/)
+    assert.equal(calls,2)
+    globalThis.fetch=async()=>new Response(null,{status:404})
+    await act(async()=>{root.render(createElement(Lyrics,{track:{...song,ytId:'lyrics00002'}}));await settle()})
+    assert.match(document.body.textContent!,/Nenhuma letra encontrada/)
+    assert.ok(!document.body.textContent!.includes('First line'))
   })
 
 })
