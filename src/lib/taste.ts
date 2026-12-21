@@ -1,21 +1,23 @@
-import { getRepeatDays, DAY_MS, isDownloadRemoved, removedDownloads, recentIds, dislikedIds } from './listeningPolicy.ts'
+import { getRepeatDays, DAY_MS, isDownloadRemoved, isUnplayable, removedDownloads, recentIds, dislikedIds, unplayableIds } from './listeningPolicy.ts'
 // Personal taste model + online Supermix generator.
 //
-// Signals (per YouTube id, time-decayed):
-//   like +4 · listened >= 30s +1 · skipped < 30s -1 · dislike -6
-// Candidates come from the YouTube Music "radio" of several seed tracks (the platform's own
-// recommendation algorithm). They are then filtered (no repeats in 24h, no variations of the same
-// song, no disliked artists) and blended ~80% comfort (known taste) / ~20% discovery (new artists).
-import { TRACKS, type Track } from './data'
-import { relatedMusic, type SearchHit } from './stream'
-import type { Profile } from './supermix'
+// Signals (per YouTube id, time-decayed with 21-day half-life):
+//   like +4 • listened >= 30s +1 • skipped < 30s -1 • dislike -6
+// Candidates come from bounded-concurrency YouTube Music "radio" calls over genre-balanced
+// seed tracks. They are filtered (repeat interval, no variations of the same song, no disliked
+// artists) and blended with an adaptive ~70% validated / ~30% exploratory ratio that smoothly
+// expands discovery when strict repeat cooldowns narrow the validated pool.
+import { GENRES, TRACKS, type Track } from './data.ts'
+import { isLikelyInstrumental } from './musicFilter.ts'
+import { relatedMusic, type SearchHit } from './stream.ts'
+import type { Profile } from './supermix.ts'
 
 export type Signal = 'listen' | 'skip' | 'like' | 'dislike' | 'unlike'
 type Ev = { y: string; k: Signal; at: number }
-type Meta = { title: string; artist: string; dur: number; sub: string }
+type Meta = { title: string; artist: string; dur: number; sub: string; genre?: string }
 type Store = { ev: Ev[]; meta: Record<string, Meta>; playedAt: Record<string, number> }
 export type Kind = 'fav' | 'disc'
-export type Mix = { at: number; tracks: Track[]; kinds: Record<string, Kind>; online: boolean }
+export type Mix = { at: number; tracks: Track[]; kinds: Record<string, Kind>; online: boolean; harvestedByGenre?: Record<string, Track[]> }
 
 export const REFRESH_MS = 12 * 3600_000
 const HALF_LIFE_MS = 21 * 24 * 3600_000
@@ -34,12 +36,18 @@ export function rememberDuration(id: string, duration: number, track?: Track) {
   const t = track || TRACKS.find((t) => t.ytId === id)
   const previous = store.meta[id]
   if (previous || t) {
-    store.meta[id] = { title: previous?.title || t!.title, artist: previous?.artist || t!.artist, sub: previous?.sub || t!.sub, dur: duration || previous?.dur || 0 }
+    store.meta[id] = {
+      title: previous?.title || t!.title,
+      artist: previous?.artist || t!.artist,
+      sub: previous?.sub || t!.sub,
+      genre: previous?.genre || (t && t.genre !== 'yt' ? t.genre : undefined),
+      dur: duration || previous?.dur || 0,
+    }
     save()
   }
   const mix = savedMix()
   if (mix?.tracks.some((t) => t.ytId === id)) {
-    for (const t of mix.tracks) if (t.ytId === id) { t.dur = duration; store.meta[id] = { title: t.title, artist: t.artist, sub: t.sub, dur: duration } }
+    for (const t of mix.tracks) if (t.ytId === id) { t.dur = duration; store.meta[id] = { ...store.meta[id], title: t.title, artist: t.artist, sub: t.sub, dur: duration } }
     localStorage.setItem(MIX_KEY, JSON.stringify(mix)); save()
   }
 }
@@ -55,11 +63,26 @@ export function titleKey(t: string): string {
     .replace(NOISE, ' ').replace(/[^a-z0-9]+/g, ' ').trim()
 }
 export const artistKey = (a: string) => a.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, ' ').trim()
-const sameSong = (a: string, b: string) => !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 5 && (a.includes(b) || b.includes(a))))
+export const sameSong = (a: string, b: string) => !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 5 && (a.includes(b) || b.includes(a))))
+
+const CATALOG_GENRE_BY_ARTIST = new Map<string, string>(
+  TRACKS.map(t => [artistKey(t.artist), t.genre]),
+)
+
+export function inferGenre(track: Pick<Track, 'artist' | 'genre'>): string {
+  if (track.genre && track.genre !== 'yt') return track.genre
+  return CATALOG_GENRE_BY_ARTIST.get(artistKey(track.artist)) || 'yt'
+}
 
 // --- signals --------------------------------------------------------------------------------
 export function record(t: Track, k: Signal, now = Date.now()) {
-  store.meta[t.ytId] = { title: t.title, artist: t.artist, dur: knownDuration(t.ytId, t.dur), sub: t.sub }
+  store.meta[t.ytId] = {
+    title: t.title,
+    artist: t.artist,
+    dur: knownDuration(t.ytId, t.dur),
+    sub: t.sub,
+    genre: t.genre !== 'yt' ? t.genre : store.meta[t.ytId]?.genre,
+  }
   if (k === 'listen' || k === 'skip') store.playedAt[t.ytId] = now
   const event: Ev = { y: t.ytId, k, at: now }
   store.ev.push(event)
@@ -74,20 +97,50 @@ export function record(t: Track, k: Signal, now = Date.now()) {
 }
 /** Called when playback leaves a track. */
 export const SKIP_MIN_SEC = 1
-export const tasteEvents = () => [...store.ev.map(e => ({ ...e })), ...Object.entries(store.playedAt).filter(([y, at]) => !store.ev.some(e => e.y === y && e.at >= at && (e.k === 'listen' || e.k === 'skip'))).map(([y, at]) => ({ y, at, k: 'listen' as const }))]
+export function tasteEvents(): Ev[] {
+  const latest = new Map<string, number>()
+  const events = store.ev.map(event => {
+    if (event.k === 'listen' || event.k === 'skip') latest.set(event.y, Math.max(latest.get(event.y) ?? -Infinity, event.at))
+    return { ...event }
+  })
+  for (const [y, at] of Object.entries(store.playedAt)) {
+    if ((latest.get(y) ?? -Infinity) < at) events.push({ y, at, k: 'listen' })
+  }
+  return events
+}
 /** Persist playback independently of capped taste events, including short sessions. */
 export function markPlayed(t: Track, now = Date.now()) {
   store.playedAt[t.ytId] = now
-  store.meta[t.ytId] = { title: t.title, artist: t.artist, dur: knownDuration(t.ytId, t.dur), sub: t.sub }
+  store.meta[t.ytId] = {
+    title: t.title,
+    artist: t.artist,
+    dur: knownDuration(t.ytId, t.dur),
+    sub: t.sub,
+    genre: t.genre !== 'yt' ? t.genre : store.meta[t.ytId]?.genre,
+  }
   for (const [id, at] of Object.entries(store.playedAt)) if (now - at >= 10 * DAY_MS) delete store.playedAt[id]
   save()
 }
 export function eligibleTracks(tracks: Track[], now = Date.now()): Track[] {
-  const events = tasteEvents(), recent = recentIds(events, now), disliked = dislikedIds(store.ev), removed = new Set(removedDownloads())
-  const heardSongs = [...recent].map(id => store.meta[id]).filter(Boolean)
+  if (!tracks.length) return []
+  const events = tasteEvents(), recent = recentIds(events, now), disliked = dislikedIds(store.ev), removed = new Set(removedDownloads()), broken = unplayableIds(now)
+  const heardByArtist = new Map<string, string[]>()
+  for (const id of recent) {
+    const meta = store.meta[id]
+    if (!meta) continue
+    const artist = artistKey(meta.artist)
+    const titles = heardByArtist.get(artist) ?? []
+    titles.push(titleKey(meta.title))
+    heardByArtist.set(artist, titles)
+  }
   const seen = new Set<string>()
   return tracks.filter(t => {
-    if (seen.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || heardSongs.some(m => artistKey(m.artist) === artistKey(t.artist) && sameSong(titleKey(m.title), titleKey(t.title)))) return false
+    if (isLikelyInstrumental(t.title, t.artist, t.genre, t.ytId) || seen.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || broken.has(t.ytId)) return false
+    const heard = heardByArtist.get(artistKey(t.artist))
+    if (heard) {
+      const title = titleKey(t.title)
+      if (heard.some(previous => sameSong(previous, title))) return false
+    }
     seen.add(t.ytId); return true
   })
 }
@@ -127,7 +180,6 @@ export const model = (profile: Profile | null, now = Date.now()) => {
   return result
 }
 
-
 export const isLiked = (ytId: string) => { let v: Signal | undefined; for (const e of store.ev) if (e.y === ytId && (e.k === 'like' || e.k === 'dislike' || e.k === 'unlike')) v = e.k; return v === 'like' }
 export function likedTracks(): Track[] {
   const m = model(null)
@@ -138,73 +190,181 @@ export const stats = () => { const m = model(null); return { signals: store.ev.l
 function toTrack(y: string): Track | null {
   const local = TRACKS.find((t) => t.ytId === y); if (local) return { ...local, dur: knownDuration(y, local.dur) }
   const m = store.meta[y]; if (!m) return null
-  return { id: 'yt:' + y, ytId: y, title: m.title, artist: m.artist, genre: 'yt', sub: m.sub || 'Música', moods: [], energy: 0.5, dur: m.dur }
+  return { id: 'yt:' + y, ytId: y, title: m.title, artist: m.artist, genre: m.genre || inferGenre({ artist: m.artist, genre: 'yt' }), sub: m.sub || 'Música', moods: [], energy: 0.5, dur: m.dur }
 }
-export const hitToTrack = (h: SearchHit): Track => ({ id: 'yt:' + h.id, ytId: h.id, title: h.title, artist: h.artist || 'Desconhecido', genre: 'yt', sub: h.album || 'Música', moods: [], energy: 0.5, dur: knownDuration(h.id, h.duration ?? 0) })
+export const hitToTrack = (h: SearchHit): Track => {
+  const artist = h.artist || 'Desconhecido'
+  return { id: 'yt:' + h.id, ytId: h.id, title: h.title, artist, genre: inferGenre({ artist, genre: 'yt' }), sub: h.album || 'Música', moods: [], energy: 0.5, dur: knownDuration(h.id, h.duration ?? 0) }
+}
+export const hitToGenreTrack = (h: SearchHit, genreHint: string): Track => {
+  const track = hitToTrack(h)
+  return genreHint && genreHint !== 'yt' ? { ...track, genre: genreHint } : track
+}
 
 // --- generator ------------------------------------------------------------------------------
-type Cand = { t: Track; rank: number; votes: number }
+export type Cand = { t: Track; rank: number; votes: number }
+
+async function mapBounded<T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
+  const results: PromiseSettledResult<R>[] = new Array(items.length)
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++
+      try { results[idx] = { status: 'fulfilled', value: await fn(items[idx]) } }
+      catch (reason) { results[idx] = { status: 'rejected', reason } }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
+  return results
+}
 
 function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: number): Track[] {
-  // Weighted sampling over positive tracks, max 2 per artist, so the mix covers the whole taste.
-  const pos = [...m.track].filter(([y, s]) => s > 0.3 && m.vote.get(y) !== 'dislike').map(([y, s]) => ({ t: toTrack(y), s })).filter((x): x is { t: Track; s: number } => !!x.t)
-  const out: Track[] = []; const per = new Map<string, number>()
-  while (out.length < n && pos.length) {
-    const total = pos.reduce((a, x) => a + x.s, 0); let r = Math.random() * total; let i = 0
-    for (; i < pos.length - 1; i++) { r -= pos[i].s; if (r <= 0) break }
-    const [x] = pos.splice(i, 1); const ak = artistKey(x.t.artist)
-    if ((per.get(ak) ?? 0) >= 2) continue
-    per.set(ak, (per.get(ak) ?? 0) + 1); out.push(x.t)
+  const pos = [...m.track]
+    .filter(([y, s]) => s > 0.3 && m.vote.get(y) !== 'dislike')
+    .map(([y, s]) => ({ t: toTrack(y), s }))
+    .filter((x): x is { t: Track; s: number } => !!x.t)
+
+  const out: Track[] = []
+  const per = new Map<string, number>()
+  const addSeed = (t: Track) => {
+    const ak = artistKey(t.artist)
+    if (out.some(o => o.ytId === t.ytId) || (per.get(ak) ?? 0) >= 2) return false
+    per.set(ak, (per.get(ak) ?? 0) + 1)
+    out.push(t)
+    return true
   }
-  // Cold start: onboarding artists.
-  if (out.length < 3) for (const a of [...(profile?.artists ?? [])].sort(() => Math.random() - 0.5)) {
-    const t = TRACKS.filter((x) => x.artist === a).sort(() => Math.random() - 0.5)[0]
-    if (t && !out.some((o) => o.ytId === t.ytId)) out.push(t)
-    if (out.length >= n) break
+
+  // 1. Ensure genre diversity across the user's chosen genres (rotated daily).
+  const dayOffset = Math.floor(Date.now() / DAY_MS)
+  const chosenGenres = profile?.genres?.length ? profile.genres : []
+  if (chosenGenres.length) {
+    const rotated = chosenGenres.map((_, i) => chosenGenres[(i + dayOffset) % chosenGenres.length])
+    for (const gid of rotated) {
+      if (out.length >= Math.min(n, 4)) break
+      const positiveInGenre = pos.filter(x => x.t.genre === gid).sort((a, b) => b.s - a.s)
+      if (positiveInGenre.length) {
+        addSeed(positiveInGenre[0].t)
+        continue
+      }
+      const catalogInGenre = TRACKS.filter(t => t.genre === gid && m.vote.get(t.ytId) !== 'dislike')
+      if (catalogInGenre.length) {
+        const picked = catalogInGenre[(dayOffset + out.length) % catalogInGenre.length]
+        addSeed(picked)
+      }
+    }
+  }
+
+  // 2. Weighted sampling over positive tracks (max 2 per artist) for validated taste depth.
+  const remaining = pos.filter(x => !out.some(o => o.ytId === x.t.ytId))
+  while (out.length < n && remaining.length) {
+    const total = remaining.reduce((a, x) => a + x.s, 0)
+    let r = Math.random() * total
+    let i = 0
+    for (; i < remaining.length - 1; i++) { r -= remaining[i].s; if (r <= 0) break }
+    const [x] = remaining.splice(i, 1)
+    addSeed(x.t)
+  }
+
+  // 3. Cold start: onboarding artists, then chosen genre catalog.
+  if (out.length < Math.min(n, 4)) {
+    for (const a of [...(profile?.artists ?? [])].sort(() => Math.random() - 0.5)) {
+      const t = TRACKS.filter((x) => x.artist === a).sort(() => Math.random() - 0.5)[0]
+      if (t) addSeed(t)
+      if (out.length >= n) break
+    }
+  }
+  if (out.length < Math.min(n, 3)) {
+    const fallbackGenres = chosenGenres.length ? chosenGenres : GENRES.slice(0, 3).map(g => g.id)
+    for (const gid of fallbackGenres) {
+      const t = TRACKS.find(x => x.genre === gid)
+      if (t) addSeed(t)
+      if (out.length >= n) break
+    }
   }
   return out
 }
 
-async function candidates(seeds: Track[]): Promise<Map<string, Cand>> {
+async function candidates(seeds: Track[]): Promise<{ pool: Map<string, Cand>; byGenre: Record<string, Track[]> }> {
+  const uniqueSeeds = seeds.filter((s, i, arr) => arr.findIndex(x => x.ytId === s.ytId) === i)
   const pool = new Map<string, Cand>()
-  const res = await Promise.allSettled(seeds.map((s) => relatedMusic(s.ytId)))
+  const byGenre: Record<string, Track[]> = {}
+  // Bounded concurrency (2) avoids mobile CPU/battery spikes and extractor contention.
+  const res = await mapBounded(uniqueSeeds, 2, async (s) => ({ seed: s, hits: await relatedMusic(s.ytId) }))
   res.forEach((r) => {
     if (r.status !== 'fulfilled') return
-    r.value.forEach((h, i) => {
-      const c = pool.get(h.id) ?? { t: hitToTrack(h), rank: 0, votes: 0 }
-      c.rank += 1 - i / Math.max(1, r.value.length); c.votes += 1; pool.set(h.id, c)
+    const { seed, hits } = r.value
+    const seedGenre = seed.genre !== 'yt' ? seed.genre : inferGenre(seed)
+    hits.forEach((h, i) => {
+      const track = hitToGenreTrack(h, seedGenre)
+      const c = pool.get(h.id) ?? { t: track, rank: 0, votes: 0 }
+      c.rank += 1 - i / Math.max(1, hits.length)
+      c.votes += 1
+      pool.set(h.id, c)
+      if (seedGenre !== 'yt') {
+        const list = byGenre[seedGenre] ?? (byGenre[seedGenre] = [])
+        if (!list.some(x => x.ytId === track.ytId)) list.push(track)
+      }
     })
   })
   if (!pool.size && res.some((r) => r.status === 'rejected')) throw (res.find((r) => r.status === 'rejected') as PromiseRejectedResult).reason
-  return pool
+  return { pool, byGenre }
 }
 
 /**
- * Blend candidates into an ordered list: ~80% comfort / 20% discovery, no repeats from the last
- * 24h, no variations of songs already chosen/seeded/recent, artist spread.
+ * Adaptive Explore/Exploit blender:
+ * - Targets ~70% validated taste (comfort) / ~30% fresh discovery (disc), spaced evenly.
+ * - Respects repeat cooldowns, dislikes, removed downloads, and song variations.
+ * - Under strict repeat restrictions, smoothly promotes high-consensus discovery tracks
+ *   when validated tracks are temporarily on cooldown instead of starving the playlist.
  */
-function blend(pool: Map<string, Cand>, m: ReturnType<typeof model>, size: number, avoid: { ids: Set<string>; keys: string[] }, seedKeys: string[], anchor?: string) {
+export function blendCandidates(
+  pool: Map<string, Cand>,
+  m: ReturnType<typeof scoreTaste>,
+  size: number,
+  avoid: { ids: Set<string>; keys: string[] },
+  seedKeys: string[],
+  anchor?: string,
+  jitter = () => Math.random(),
+) {
   const banned = [...avoid.keys, ...seedKeys, ...m.recentKeys]
-  const comfort: { t: Track; s: number }[] = []; const disc: { t: Track; s: number }[] = []
+  const comfort: { t: Track; s: number }[] = []
+  const disc: { t: Track; s: number }[] = []
+
   for (const c of pool.values()) {
-    const y = c.t.ytId, key = titleKey(c.t.title), aff = m.artist.get(artistKey(c.t.artist)) ?? 0
-    if (isDownloadRemoved(y) || avoid.ids.has(y) || m.recent.has(y) || m.vote.get(y) === 'dislike' || aff < -1.5) continue
-    if ((m.track.get(y) ?? 0) < -0.5) continue // repeatedly skipped
+    const y = c.t.ytId
+    const key = titleKey(c.t.title)
+    const aff = m.artist.get(artistKey(c.t.artist)) ?? 0
+    if (isLikelyInstrumental(c.t.title, c.t.artist, c.t.genre, y) || isDownloadRemoved(y) || isUnplayable(y) || avoid.ids.has(y) || m.recent.has(y) || m.vote.get(y) === 'dislike' || aff < -1.5) continue
+    if ((m.track.get(y) ?? 0) < -0.5) continue
     if (banned.some((b) => sameSong(b, key))) continue
-    // Radio: the searched artist and the algorithm's top-ranked picks count as "comfort" too.
-    const known = aff > 0.6 || (m.track.get(y) ?? 0) > 0.5 || (!!anchor && (artistKey(c.t.artist) === anchor || c.rank >= 0.45))
-    const s = c.rank + c.votes * 0.6 + Math.random() * 0.5
-    if (known) comfort.push({ t: c.t, s: s + Math.min(aff, 6) * 0.5 + (m.vote.get(y) === 'like' ? 1.5 : 0) })
-    else if (c.votes >= 1) disc.push({ t: c.t, s: s + c.votes * 0.4 }) // consensus across seeds = still in taste
+
+    const known = aff > 0.5 || (m.track.get(y) ?? 0) > 0.5 || (!!anchor && (artistKey(c.t.artist) === anchor || c.rank >= 0.45))
+    const s = c.rank + c.votes * 0.65 + jitter() * 0.45
+    if (known) {
+      comfort.push({ t: c.t, s: s + Math.min(aff, 6) * 0.5 + (m.vote.get(y) === 'like' ? 1.5 : 0) })
+    } else if (c.votes >= 1) {
+      // Multi-seed consensus = exploratory track strongly aligned with the user's taste graph.
+      disc.push({ t: c.t, s: s + c.votes * 0.5 })
+    }
   }
-  // Re-surface the user's own favourites (not heard in 24h) as comfort material too.
+
+  // Re-surface validated favourites outside the repeat window as comfort anchors.
   for (const [y, sc] of m.track) {
     if (isDownloadRemoved(y) || sc < 1 || m.recent.has(y) || avoid.ids.has(y) || pool.has(y) || m.vote.get(y) === 'dislike') continue
-    const t = toTrack(y); if (t && !banned.some(b => sameSong(b, titleKey(t.title)))) comfort.push({ t, s: 0.4 + Math.min(sc, 6) * 0.25 + Math.random() * 0.8 })
+    const t = toTrack(y)
+    if (t && !banned.some(b => sameSong(b, titleKey(t.title)))) {
+      comfort.push({ t, s: 0.4 + Math.min(sc, 6) * 0.25 + jitter() * 0.6 })
+    }
   }
-  comfort.sort((a, b) => b.s - a.s); disc.sort((a, b) => b.s - a.s)
 
-  const out: Track[] = []; const kinds: Record<string, Kind> = {}; const keys: string[] = []; const per = new Map<string, number>()
+  comfort.sort((a, b) => b.s - a.s)
+  disc.sort((a, b) => b.s - a.s)
+
+  const out: Track[] = []
+  const kinds: Record<string, Kind> = {}
+  const keys: string[] = []
+  const per = new Map<string, number>()
+
   const take = (list: { t: Track; s: number }[], maxPerArtist: number) => {
     const prevA = out.length ? artistKey(out[out.length - 1].artist) : ''
     const i = list.findIndex(({ t }) => {
@@ -212,41 +372,64 @@ function blend(pool: Map<string, Cand>, m: ReturnType<typeof model>, size: numbe
       return ak !== prevA && (per.get(ak) ?? 0) < maxPerArtist && !keys.some((x) => sameSong(x, k))
     })
     if (i < 0) return null
-    const [{ t }] = list.splice(i, 1); const ak = artistKey(t.artist)
-    per.set(ak, (per.get(ak) ?? 0) + 1); keys.push(titleKey(t.title)); return t
+    const [{ t }] = list.splice(i, 1)
+    const ak = artistKey(t.artist)
+    per.set(ak, (per.get(ak) ?? 0) + 1)
+    keys.push(titleKey(t.title))
+    return t
   }
+
   const maxC = Math.max(2, Math.ceil(size / 12))
+  // Ideal ~70% validated / ~30% discovery cadence: discovery slots at positions 2, 5, 8 (mod 10).
+  const isDiscoverySlot = (pos: number) => pos % 10 === 2 || pos % 10 === 5 || pos % 10 === 8
+
   while (out.length < size) {
-    const wantDisc = out.length % 5 === 3 // 1 in 5 = 20% discovery
-    const nDisc = Object.values(kinds).filter((k) => k === 'disc').length
-    const discOk = nDisc + 1 <= Math.ceil((out.length + 1) * 0.2) // discoveries capped at ~20%
-    // Comfort: relax the per-artist cap step by step before giving up (few known artists).
-    const fav: [typeof disc, number, Kind][] = [[comfort, maxC, 'fav'], [comfort, maxC * 2, 'fav'], [comfort, Infinity, 'fav']]
-    const order: [typeof disc, number, Kind][] = wantDisc ? [[disc, 1, 'disc'], ...fav] : [...fav, ...(discOk ? [[disc, 1, 'disc'] as [typeof disc, number, Kind]] : [])]
+    const wantDisc = isDiscoverySlot(out.length)
+    const favOrder: [typeof disc, number, Kind][] = [
+      [comfort, maxC, 'fav'],
+      [comfort, maxC * 2, 'fav'],
+      [comfort, Infinity, 'fav'],
+    ]
+    const discOrder: [typeof disc, number, Kind][] = [
+      [disc, 1, 'disc'],
+      [disc, 2, 'disc'],
+    ]
+    // When comfort is exhausted by repeat restrictions, gracefully fall back to high-consensus
+    // discovery instead of returning a starved/empty mix.
+    const order: [typeof disc, number, Kind][] = wantDisc
+      ? [...discOrder, ...favOrder]
+      : [...favOrder, ...discOrder]
+
     let t: Track | null = null
-    for (const [list, max, kind] of order) { t = take(list, max); if (t) { kinds[t.ytId] = kind; break } }
+    for (const [list, max, kind] of order) {
+      t = take(list, max)
+      if (t) { kinds[t.ytId] = kind; break }
+    }
     if (!t) break
     out.push(t)
   }
   return { tracks: out, kinds }
 }
 
-/** Full Supermix: many seeds across the taste profile. */
+/** Full Supermix: genre-balanced seeds across the taste profile. */
 export async function generateSupermix(profile: Profile | null, size = 30): Promise<Mix> {
   const m = model(profile)
   const seeds = pickSeeds(profile, m, 6)
-  const pool = await candidates(seeds)
-  const { tracks, kinds } = blend(pool, m, size, { ids: new Set(), keys: [] }, [])
-  const mix: Mix = { at: Date.now(), tracks: eligibleTracks(tracks), kinds, online: true }
-  if (tracks.length >= 8) localStorage.setItem(MIX_KEY, JSON.stringify(mix))
+  const { pool, byGenre } = await candidates(seeds)
+  const { tracks, kinds } = blendCandidates(pool, m, size, { ids: new Set(), keys: [] }, [])
+  const mix: Mix = { at: Date.now(), tracks: eligibleTracks(tracks), kinds, online: true, harvestedByGenre: byGenre }
+  if (tracks.length >= 8) {
+    const { harvestedByGenre: _drop, ...persisted } = mix
+    localStorage.setItem(MIX_KEY, JSON.stringify(persisted))
+  }
   return mix
 }
 
 /** Radio from one track (e.g. a search result): never variations of it. */
 export async function radioFrom(seed: Track, exclude: Track[], size = 20) {
   const m = model(null)
-  const pool = await candidates([seed])
-  return blend(pool, m, size, { ids: new Set([seed.ytId, ...exclude.map((t) => t.ytId)]), keys: exclude.map((t) => titleKey(t.title)) }, [titleKey(seed.title)], artistKey(seed.artist))
+  const { pool } = await candidates([seed])
+  return blendCandidates(pool, m, size, { ids: new Set([seed.ytId, ...exclude.map((t) => t.ytId)]), keys: exclude.map((t) => titleKey(t.title)) }, [titleKey(seed.title)], artistKey(seed.artist))
 }
 
 /** Infinite queue: seeds = recently enjoyed tracks in the queue + global taste. */
@@ -254,8 +437,8 @@ export async function extend(queue: Track[], profile: Profile | null, size = 12)
   const m = model(profile)
   const tail = queue.slice(-8).filter((t) => (m.track.get(t.ytId) ?? 0) >= 0).slice(-2)
   const seeds = [...tail, ...pickSeeds(profile, m, 2)].filter((t, i, a) => a.findIndex((x) => x.ytId === t.ytId) === i)
-  const pool = await candidates(seeds)
-  return blend(pool, m, size, { ids: new Set(queue.map((t) => t.ytId)), keys: queue.slice(-40).map((t) => titleKey(t.title)) }, [])
+  const { pool } = await candidates(seeds)
+  return blendCandidates(pool, m, size, { ids: new Set(queue.map((t) => t.ytId)), keys: queue.slice(-40).map((t) => titleKey(t.title)) }, [])
 }
 
 export function savedMix(): Mix | null {

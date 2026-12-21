@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Original public/logo-mark.svg, centered within the adaptive icon safe area. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="54" android:translateY="54">
+        <group android:scaleX="0.0590625" android:scaleY="0.0590625">
+            <group android:translateX="-511.8" android:translateY="-742.25">
+                <path android:fillColor="#E50C16" android:pathData="M512 311 L855 509.5 L855 975 L512 1173.5 L168.6 974 L168.6 509.2 Z" />
+                <path android:fillColor="#fff" android:pathData="M505.3 489 L855 699.2 L855 748.8 L505.3 537.5 Z" />
+                <path android:fillColor="#fff" android:pathData="M505.3 406.2 L855 615 L855 665.2 L505.3 454.8 Z" />
+                <path android:fillColor="#fff" android:pathData="M168.6 747 L514.5 955 L514.5 1003.5 L168.6 796.2 Z" />
+                <path android:fillColor="#fff" android:pathData="M168.6 829.2 L514.5 1037.5 L514.5 1085.2 L168.6 879 Z" />
+                <path android:fillColor="#fff" android:pathData="M450 648.1 Q450 632.2 463.6 640.3 L619.5 733.6 Q632.6 741.4 619.5 749.1 L463.5 840.2 Q450 848.1 450 832.4 Z" />
+            </group>
+        </group>
+    </group>
+</vector>

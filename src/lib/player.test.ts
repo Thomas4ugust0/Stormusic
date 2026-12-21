@@ -54,3 +54,54 @@ test('prepared audio swaps without resolving twice; waiting advance fires once a
   player.intent(true); audio.onwaiting?.(); t.mock.timers.tick(8000); assert.equal(advances, 1)
   audio.onended?.(); assert.equal(advances, 1)
 })
+
+
+test('background playback skips timer-based crossfade and keeps the prepared handoff', async t => {
+  Object.assign(globalThis, { Audio: FakeAudio })
+  const document = Object.assign(new EventTarget(), { hidden: false })
+  Object.assign(globalThis, { document })
+  const advances: (boolean | undefined)[] = []
+  const player = new Player({ state: () => {}, source: () => {}, time: () => {}, warning: () => {}, ended: fade => advances.push(fade) })
+  t.after(() => { player.destroy(); Reflect.deleteProperty(globalThis, 'document') })
+  player.intent(true); await player.load('first', async () => source('first'))
+  await player.prepare('next', async () => source('next'))
+  const audio = player.audio as unknown as FakeAudio
+  document.hidden = true; document.dispatchEvent(new Event('visibilitychange'))
+  audio.currentTime = 177; audio.ontimeupdate?.()
+  assert.deepEqual(advances, [])
+  audio.currentTime = 179.9; audio.ontimeupdate?.()
+  assert.deepEqual(advances, [false])
+  await player.load('next', async () => { throw Error('must use prepared audio') })
+  assert.equal(player.audio.src, 'next')
+  assert.equal(player.audio.volume, 1)
+  assert.equal(player.fadeTimer, undefined)
+})
+
+test('enabling and disabling effects mid-track preserves playback, position and audible gain', async t => {
+  Object.assign(globalThis, { Audio: FakeAudio })
+  const param = () => ({ value: 0, setTargetAtTime(value: number) { this.value = value }, setValueAtTime(value: number) { this.value = value }, cancelScheduledValues() {} })
+  const node = () => ({ connect(next: unknown) { return next }, gain: param(), frequency: param(), Q: param(), type: '', fftSize: 1024, getFloatTimeDomainData() {} })
+  class Context {
+    currentTime = 0; state = 'running'; destination = node()
+    createMediaElementSource() { return node() }
+    createAnalyser() { return node() }
+    createBiquadFilter() { return node() }
+    createGain() { return node() }
+    async resume() { this.state = 'running' }
+    async close() { this.state = 'closed' }
+  }
+  Object.assign(globalThis, { AudioContext: Context })
+  const player = new Player({ state: () => {}, time: () => {}, source: () => {}, warning: () => {}, ended: () => {} })
+  t.after(() => { player.destroy(); Reflect.deleteProperty(globalThis, 'AudioContext') })
+  player.intent(true); await player.load('effects', async () => source('/api/audio?id=effects0001'))
+  const audio = player.audio as unknown as FakeAudio
+  audio.currentTime = 42
+  player.setAudioSettings({ normalize: true, eq: 'voz', crossfade: 0 })
+  assert.equal(player.audio, audio); assert.equal(audio.currentTime, 42); assert.equal(audio.paused, false)
+  assert.ok(player.effects.context)
+  assert.equal(player.effects.fades[player.active].gain.value, 1)
+  player.setAudioSettings({ normalize: false, eq: 'neutro', crossfade: 0 })
+  assert.equal(audio.paused, false); assert.equal(audio.plays, 1); assert.equal(audio.currentTime, 42)
+  assert.equal(player.effects.level[player.active].gain.value, 1)
+  assert.equal(player.effects.timer, undefined)
+})

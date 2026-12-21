@@ -1,7 +1,8 @@
 import { initialPlayer, reduce, type PlayerEvent, type PlayerState } from './playerMachine.ts'
+import { AudioEffects, type AudioSettings } from './audioEffects.ts'
 
 type Source = { url: string; duration?: number; source: string }
-type Hooks = { state: (state: PlayerState) => void; time: (time: number, duration: number) => void; ended: () => void; warning: (message: string) => void; source: (value: Source) => void }
+export type PlayerHooks = { state: (state: PlayerState) => void; time: (time: number, duration: number) => void; ended: (crossfade?: boolean) => void; warning: (message: string) => void; source: (value: Source) => void }
 /** Owns both audio elements. React never resolves or starts a stale element. */
 export class Player {
   state = initialPlayer
@@ -15,10 +16,20 @@ export class Player {
   waiting: ReturnType<typeof setTimeout> | undefined
   tapAt = 0
   endedAt = 0
-  hooks: Hooks
-  constructor(hooks: Hooks) {
+  effects: AudioEffects
+  crossfadePending = false
+  fadeTimer: ReturnType<typeof setInterval> | undefined
+  fadingFrom: HTMLAudioElement | null = null
+  hooks: PlayerHooks
+  visibilityChanged = () => {
+    if (document.hidden) { this.crossfadePending = false; this.stopFade() }
+  }
+  constructor(hooks: PlayerHooks) {
     this.hooks = hooks
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.visibilityChanged)
     this.elements = [new Audio(), new Audio()]
+    this.effects = new AudioEffects(this.elements)
+    this.effects.setFade(0, 1); this.effects.setFade(1, 0)
     for (const element of this.elements) {
       element.preload = 'auto'
       element.onplaying = () => {
@@ -40,7 +51,10 @@ export class Player {
         if ('mediaSession' in navigator && Number.isFinite(element.duration) && element.duration > 0) {
           try { navigator.mediaSession.setPositionState({ duration: element.duration, playbackRate: 1, position: Math.min(element.duration, element.currentTime) }) } catch { /* platform support */ }
         }
-        if (this.state.wantPlay && this.prepared && this.elements[1 - this.active].readyState >= 3 && element.duration - element.currentTime <= 0.25) {
+        const remaining = element.duration - element.currentTime
+        if (this.state.wantPlay && this.prepared && this.elements[1 - this.active].readyState >= 3 && Number.isFinite(remaining) && (typeof document === 'undefined' || !document.hidden) && this.effects.settings.crossfade > 0 && remaining <= this.effects.settings.crossfade + 0.3 && remaining > 0.25) {
+          this.advance(true)
+        } else if (this.state.wantPlay && this.prepared && this.elements[1 - this.active].readyState >= 3 && remaining <= 0.25) {
           this.endedAt = performance.now(); this.advance()
         }
       }
@@ -49,31 +63,46 @@ export class Player {
     }
   }
   pause(element: HTMLAudioElement) { if (!element.paused) this.internalPauses.set(element, (this.internalPauses.get(element) || 0) + 1); element.pause() }
-  advance() { if (this.advancing) return; this.advancing = true; this.hooks.ended() }
+  advance(crossfade = false) { if (this.advancing) return; this.advancing = true; this.crossfadePending = crossfade; this.hooks.ended(crossfade) }
   get audio() { return this.elements[this.active] }
-  setVolume(volume: number) { for (const element of this.elements) element.volume = volume }
+  setVolume(volume: number) { this.effects.setVolume(volume) }
   dispatch(event: PlayerEvent) { this.state = reduce(this.state, event); this.hooks.state(this.state); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = this.state.status === 'playing' ? 'playing' : 'paused' }
   intent(play: boolean, defer = false) {
     if (play) this.tapAt = performance.now()
     this.dispatch({ type: play ? 'USER_PLAY' : 'USER_PAUSE' })
-    if (!play) { this.clearWaiting(); this.pause(this.audio) }
-    else if (!defer && this.audio.dataset.ready === '1') void this.play()
+    if (!play) { this.clearWaiting(); this.stopFade(); this.pause(this.audio) }
+    else {
+      try { if (localStorage.getItem('ytm.mode') !== 'audioflow') this.effects.ensure('/api/audio') } catch { /* Web Audio is optional. */ }
+      this.effects.resume(); if (!defer && this.audio.dataset.ready === '1') void this.play()
+    }
   }
   async play() {
     const element = this.audio, requestId = this.state.requestId
-    try { await element.play(); if (!this.state.wantPlay || element !== this.audio) this.pause(element) }
+    try { this.effects.resume(); await element.play(); if (!this.state.wantPlay || element !== this.audio) this.pause(element) }
     catch { if (element !== this.audio || requestId !== this.state.requestId) return; this.dispatch({ type: 'USER_PAUSE' }); this.hooks.warning('Toque em reproduzir para iniciar o áudio.') }
   }
   async load(id: string, resolve: () => Promise<Source>) {
-    this.advancing = false; this.clearWaiting(); this.dispatch({ type: 'TRACK_CHANGE', trackId: id })
-    const requestId = this.state.requestId
     const old = this.audio
+    const crossfade = this.crossfadePending && this.prepared?.id === id && this.state.wantPlay && !old.paused
+    this.crossfadePending = false; this.advancing = false; this.clearWaiting(); this.stopFade(); this.dispatch({ type: 'TRACK_CHANGE', trackId: id })
+    const requestId = this.state.requestId
     old.dataset.ready = '0'
     if (this.prepared?.id === id) {
       const source = this.prepared.source; this.prepared = null; this.preparing = ''; this.generation++
-      this.active = 1 - this.active; this.pause(old); old.removeAttribute('src'); old.load()
+      this.active = 1 - this.active
+      const incoming = this.audio
+      if (!crossfade) { this.pause(old); old.removeAttribute('src'); old.load() }
+      else this.fadingFrom = old
+      this.effects.ensure(source.url)
+      this.effects.resetLevel(this.active)
+      this.effects.setFade(this.active, crossfade ? 0 : 1)
       this.audio.dataset.ready = '1'; this.hooks.source(source); this.dispatch({ type: 'RESOLVED', requestId })
       if (this.state.wantPlay) await this.play()
+      if (requestId !== this.state.requestId || this.audio !== incoming) return
+      if (crossfade) {
+        if (this.state.wantPlay && !old.paused && !old.ended) this.startFade(old)
+        else this.stopFade()
+      }
       return
     }
     this.generation++; this.prepared = null; this.preparing = ''
@@ -81,7 +110,8 @@ export class Player {
     try {
       const source = await resolve()
       if (requestId !== this.state.requestId) return
-      this.audio.src = source.url; this.audio.dataset.ready = '1'; this.hooks.source(source)
+      this.audio.src = source.url; this.effects.ensure(source.url); this.effects.resetLevel(this.active); this.effects.setFade(this.active, 1)
+      this.audio.dataset.ready = '1'; this.hooks.source(source)
       this.dispatch({ type: 'RESOLVED', requestId })
       if (this.state.wantPlay) await this.play()
     } catch (error) {
@@ -90,6 +120,8 @@ export class Player {
     }
   }
   async prepare(id: string, resolve: () => Promise<Source>) {
+    // The inactive element still carries the outgoing song until the overlap ends.
+    if (this.fadingFrom || this.crossfadePending) return
     if (this.prepared?.id === id || this.preparing === id) return
     this.preparing = id; this.prepared = null
     const generation = ++this.generation, element = this.elements[1 - this.active]
@@ -99,9 +131,37 @@ export class Player {
     finally { if (generation === this.generation) this.preparing = '' }
   }
   clearWaiting() { clearTimeout(this.waiting); this.waiting = undefined }
+  setAudioSettings(settings: AudioSettings) {
+    this.effects.configure(settings)
+    if (this.effects.enabled && !this.effects.context && this.audio.src) {
+      this.stopFade()
+      try {
+        this.effects.ensure(this.audio.src)
+        this.effects.setFade(this.active, 1); this.effects.setFade(1 - this.active, 0)
+        this.effects.resume()
+      } catch { this.hooks.warning('Efeitos de áudio indisponíveis nesta fonte.') }
+    }
+    if (!settings.crossfade) { this.crossfadePending = false; this.stopFade() }
+  }
+  release(element: HTMLAudioElement) { this.pause(element); element.removeAttribute('src'); element.load(); this.effects.setFade(this.elements.indexOf(element), 0) }
+  stopFade() { clearInterval(this.fadeTimer); this.fadeTimer = undefined; if (this.fadingFrom) { this.release(this.fadingFrom); this.fadingFrom = null } this.effects.setFade(this.active, 1) }
+  startFade(old: HTMLAudioElement) {
+    const incoming = this.active, outgoing = 1 - incoming
+    const started = performance.now()
+    const remaining = Number.isFinite(old.duration) ? old.duration - old.currentTime - 0.05 : this.effects.settings.crossfade
+    const duration = Math.max(0.2, Math.min(this.effects.settings.crossfade, remaining)) * 1000
+    if (!duration) { this.stopFade(); return }
+    this.fadeTimer = setInterval(() => {
+      const progress = Math.min(1, (performance.now() - started) / duration)
+      // Linear amplitudes keep the combined peak bounded during the overlap.
+      this.effects.setFade(outgoing, 1 - progress)
+      this.effects.setFade(incoming, progress)
+      if (progress >= 1) this.stopFade()
+    }, 50)
+  }
   measure(kind: string, start: number) {
     if (!start) return
     try { const values = JSON.parse(localStorage.getItem('ytm.playerMetrics') || '[]'); values.push({ kind, id: this.state.trackId, at: Date.now(), ms: Math.round(performance.now() - start) }); localStorage.setItem('ytm.playerMetrics', JSON.stringify(values.slice(-200))) } catch { /* Metrics never interrupt playback. */ }
   }
-  destroy() { this.generation++; this.state = { ...this.state, requestId: this.state.requestId + 1 }; this.clearWaiting(); for (const element of this.elements) { element.dataset.ready = '0'; this.pause(element); element.removeAttribute('src'); element.load() } }
+  destroy() { if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.visibilityChanged); this.generation++; this.state = { ...this.state, requestId: this.state.requestId + 1 }; this.clearWaiting(); this.stopFade(); for (const element of this.elements) { element.dataset.ready = '0'; this.pause(element); element.removeAttribute('src'); element.load() } this.effects.destroy() }
 }

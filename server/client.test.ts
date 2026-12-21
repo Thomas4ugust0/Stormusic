@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile, rm, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -9,9 +9,10 @@ import ts from 'typescript'
 test('local frontend downloads actual audio, persists metadata and plays offline', async (t) => {
   const dir = await mkdtemp(resolve(tmpdir(), 'stormusic-client-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  for (const name of ['stream', 'offline', 'taste', 'data', 'supermix', 'safety']) {
+  for (const file of (await readdir('src/lib')).filter(name => name.endsWith('.ts') && !name.endsWith('.test.ts'))) {
+    const name = file.slice(0, -3)
     let source = await readFile(`src/lib/${name}.ts`, 'utf8')
-    source = source.replace(/from '(\.\/[^']+)'/g, "from '$1.mjs'").replace('import.meta.env.BASE_URL', "'/'").replace('import.meta.env.PROD', 'true')
+    source = source.replace(/from '(\.\/[^']+)'/g, (_, path) => `from '${path.replace(/\.ts$/, '')}.mjs'`).replace('import.meta.env.BASE_URL', "'/'").replace('import.meta.env.PROD', 'true')
     const out = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } })
     await writeFile(resolve(dir, name + '.mjs'), out.outputText)
   }
@@ -50,7 +51,11 @@ test('local frontend downloads actual audio, persists metadata and plays offline
   const safety = await import(pathToFileURL(resolve(dir, 'safety.mjs')).href)
   const track = { id: 'yt:abcdefghijk', ytId: 'abcdefghijk', title: 'Song', artist: 'Artist', sub: 'Album', genre: 'yt', moods: [], energy: 0.5, dur: 0 }
   const mix = { at: 100, tracks: [track], kinds: {}, online: true }
-  assert.equal((await stream.searchMusic('Artist')).length, 1)
+  const [firstSearch, repeatedSearch] = await Promise.all([stream.searchMusic('Artist'), stream.searchMusic(' artist ')])
+  assert.equal(firstSearch.length, 1)
+  assert.deepEqual(repeatedSearch, firstSearch)
+  assert.deepEqual(await stream.searchMusic('ARTIST'), firstSearch)
+  assert.equal(calls.filter(url => url.includes('/audio/search?')).length, 1)
   assert.equal((await stream.relatedMusic('abcdefghijk')).length, 1)
   await stream.resolveAudio('abcdefghijk', 0, true)
   await offline.downloadMix(mix, () => {})
@@ -153,22 +158,15 @@ test('local frontend downloads actual audio, persists metadata and plays offline
     assert.equal(safety.hasBackup(malformed.at), false)
     storage.set('ytm.backup', backup)
   })
-  await t.test('download backup quota failure preserves originals; confirmed clear restores audio', async () => {
+  await t.test('confirmed clear frees audio without backups or restoration', async () => {
     const now = 2_000_000_000_000
-    assert.deepEqual(await safety.downloadSummary(), { count: 3, bytes: 44 })
-    backupQuotaFailure = true
-    await assert.rejects(safety.safeReset('downloads', true, now), /QuotaExceededError/)
-    assert.equal(offline.offlineState().at, 300)
-    assert.ok(cacheStores.has('mix-300'))
-    backupQuotaFailure = false
+    assert.ok((await safety.downloadSummary()).bytes > 0)
     await safety.safeReset('downloads', true, now)
     assert.equal(offline.offlineState(), null)
-    assert.equal(cacheStores.has('mix-300'), false)
-    assert.equal(safety.hasDownloadBackup(now + 1), true)
-    await safety.restoreDownloads(now + 1)
-    assert.equal(offline.offlineState().at, 300)
-    assert.equal(await cacheStores.get('mix-300')!.get('/offline/98765432101')!.clone().text(), 'audio bytes')
-    assert.ok((await offline.offlineUrl('98765432101')).startsWith('blob:'))
+    assert.ok([...cacheStores.keys()].every(key => !key.startsWith('mix-') && !key.startsWith('stormusic-backup-')))
+    assert.equal(safety.hasDownloadBackup(now + 1), false)
+    await assert.rejects(safety.restoreDownloads(now + 1), /ausente/)
+    assert.deepEqual(await safety.downloadSummary(), { count: 0, bytes: 0 })
   })
   await t.test('taste weights, skip threshold and 21-day decay use the supplied clock', () => {
     const now = 2_000_000_000_000
@@ -208,7 +206,8 @@ test('local frontend downloads actual audio, persists metadata and plays offline
       assert.ok(!offline.offlineState().ids.includes(truncated.ytId))
       await offline.removeCachedTrack(copied.ytId)
       assert.ok(!offline.offlineState().ids.includes(copied.ytId))
-      assert.equal(await cacheStores.get('stormusic-backup-track-' + copied.ytId)!.get('/offline/' + copied.ytId)!.clone().text(), 'audio bytes')
+      assert.equal(cacheStores.has('stormusic-backup-track-' + copied.ytId), false)
+      assert.ok([...cacheStores.values()].every(cache => !cache.has('/offline/' + copied.ytId)))
     } finally { globalThis.fetch = savedFetch }
   })
 

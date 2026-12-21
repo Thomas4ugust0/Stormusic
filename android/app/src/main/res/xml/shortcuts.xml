@@ -1,0 +1,9 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="play"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_play">
+        <intent android:action="app.stormusic.PLAY"
+            android:targetPackage="app.stormusic"
+            android:targetClass="app.stormusic.MainActivity" />
+    </shortcut>
+</shortcuts>

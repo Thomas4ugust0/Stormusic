@@ -42,3 +42,9 @@ test('empty eligible pool remains empty; future events do not block tracks', () 
   assert.equal(buildPlan({previous: null, candidates: pool, events: [{y:pool[0].ytId,k:'listen',at:now}],now}).tracks.length, 0)
   assert.equal(buildPlan({previous: null, candidates: pool, events: [{y:pool[0].ytId,k:'listen',at:now+1}],now}).tracks.length, 1)
 })
+test('repeat interval disabled (0 days) allows recently heard tracks while keeping dislikes and exclusions blocked', () => {
+  const pool = tracks(3), now = 10000
+  const events = [{ y: pool[0].ytId, k: 'listen', at: now - 1000 }, { y: pool[1].ytId, k: 'dislike', at: 1 }]
+  const result = buildPlan({ previous: { at: now - 1, tracks: pool }, candidates: pool, events, now, repeatDays: 0, excludedIds: [pool[2].ytId] })
+  assert.deepEqual(result.tracks.map(t => t.ytId), [pool[0].ytId])
+})

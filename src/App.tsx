@@ -1,31 +1,83 @@
 import { flushDownloadDeletes } from './lib/downloadActions'
 import DesktopPlayer, { DesktopUpdates, DesktopVolume } from './components/DesktopPlayer'
-import { getRepeatDays, setRepeatDays, rememberRemovedDownloads, isDownloadRemoved } from './lib/listeningPolicy'
+import {
+  getRepeatDays,
+  getRepeatIntervalDays,
+  isRepeatLimitEnabled,
+  setRepeatDays,
+  setRepeatLimitEnabled,
+  rememberRemovedDownloads,
+  isDownloadRemoved,
+  isPermanentTrackFailure,
+  markUnplayable,
+} from './lib/listeningPolicy'
 import { eligibleTracks, markPlayed, reloadTaste } from './lib/taste'
 import Downloads from './components/Downloads'
-import { Player } from './lib/player'
+import Lyrics from './components/Lyrics'
+import WaveformProgress from './components/WaveformProgress'
+import { Player, type PlayerHooks } from './lib/player'
+import { NativePlayer, hasNativePlayer, type NativeSnapshot } from './lib/nativePlayer'
+import { getAudioSettings, saveAudioSettings, type AudioSettings, type EqPreset } from './lib/audioEffects'
+import { isLikelyInstrumental } from './lib/musicFilter'
 import { initialPlayer } from './lib/playerMachine'
 import { buildPlan, type DailyPlan } from './lib/dailyPlan'
 import { libraryRequest, sendPlan, type Library as ServerLibrary } from './lib/libraryClient'
 import { mirrorLibrary } from './lib/offline'
 import { tasteEvents } from './lib/taste'
-import LocalEngine from './components/LocalEngine'
+import LocalEngine, { AndroidUpdates } from './components/LocalEngine'
 import ProfilePanel from './components/ProfilePanel'
+import ProfileTransfer from './components/ProfileTransfer'
 import Confirm from './components/Confirm'
 import { backupTaste } from './lib/safety'
 import { getMode } from './lib/stream'
 import { rememberDuration, knownDuration } from './lib/taste'
+import { trackAmbient } from './lib/artworkColor'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Home, Compass, Library, Clapperboard, Play, Pause, SkipForward, SkipBack, ThumbsUp, ThumbsDown, ChevronDown, Search, Sparkles, Check, RefreshCw, ListMusic, Download, CloudOff, CheckCircle2, Trash2, Smartphone } from 'lucide-react'
+import {
+  CheckCircleIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  DownloadIcon,
+  ExploreIcon,
+  HomeIcon,
+  LibraryIcon,
+  LyricsIcon,
+  NextIcon,
+  OfflineIcon,
+  PauseIcon,
+  PhoneIcon,
+  PlayIcon,
+  PrevIcon,
+  QueueIcon,
+  RefreshIcon,
+  SamplesIcon,
+  ThumbDownIcon,
+  ThumbUpIcon,
+  TrashIcon,
+  UserIcon,
+  WaveIcon,
+} from './components/Icons'
 import { TRACKS, GENRES, ARTISTS, MOODS, thumb, fmt, type Track, type Mood } from './lib/data'
 import { buildBlock, type Profile, type Feedback } from './lib/supermix'
 import { generateSupermix, savedMix, radioFrom, extend, record, recordPlayback, likedTracks, isLiked, hitToTrack, type Mix as MixT } from './lib/taste'
+import { absorbSupermixHarvest, getGenrePlaylist, loadGenrePlaylist, syncUserGenrePlaylists } from './lib/genrePlaylists'
 import { offlineTracks, offlineState, isOffline, storageInfo } from './lib/offline'
-import { resolveAudio, prefetch, invalidate, getRelay, setRelay, getAudioFlow, setAudioFlow, testAudioFlow, afFromHost, lastAudioFlowError, searchMusic, type AudioFlowCfg } from './lib/stream'
+import { resolveAudio, prefetch, invalidate, getRelay, setRelay, getAudioFlow, setAudioFlow, testAudioFlow, afFromHost, lastAudioFlowError, localRequest, cachedSearch, searchMusic, type AudioFlowCfg } from './lib/stream'
 
 const load = <T,>(k: string, d: T): T => { try { return JSON.parse(localStorage.getItem(k) ?? '') as T } catch { return d } }
-const RED = '#ff0033'
+function useStoredRef<T>(key: string, fallback: T) {
+  const [initial] = useState(() => load(key, fallback))
+  return useRef(initial)
+}
+const NATIVE = hasNativePlayer()
+const BRAND = '#e50c16'
 const DESKTOP_VOLUME_KEY = 'ytm.desktopVolume'
+const OFFLINE_TARGET_SECONDS = 120 * 60
+const totalDuration = (tracks: Track[]) => tracks.reduce((seconds, track) => seconds + track.dur, 0)
+const downloadedTracks = (library: ServerLibrary | null) => (library?.tracks || [])
+  .filter(track => track.status === 'done')
+  .map(track => ({ ...hitToTrack(track), dur: track.duration || knownDuration(track.id) }))
 const ago = (at: number) => { const m = Math.round((Date.now() - at) / 60000); return m < 60 ? `há ${Math.max(1, m)} min` : `há ${Math.round(m / 60)}h` }
 
 function Logo() {
@@ -44,63 +96,171 @@ function Logo() {
   )
 }
 
-function Onboarding({ onDone }: { onDone: (p: Profile) => void }) {
+function EqBars({ paused }: { paused?: boolean }) {
+  return (
+    <span className="eq-bars shrink-0" data-paused={paused ? 'true' : 'false'} aria-hidden="true">
+      <span />
+      <span />
+      <span />
+    </span>
+  )
+}
+
+function Onboarding({ onDone, onImported }: { onDone: (p: Profile) => void; onImported: () => void }) {
   const [step, setStep] = useState(0)
   const [p, setP] = useState<Profile>({ genres: [], subs: [], artists: [] })
-  const tog = (k: keyof Profile, v: string) => setP((x) => ({ ...x, [k]: x[k].includes(v) ? x[k].filter((y) => y !== v) : [...x[k], v] }))
+  const tog = (k: keyof Profile, v: string) => setP((x) => {
+    const values = x[k].includes(v) ? x[k].filter(y => y !== v) : [...x[k], v]
+    if (k !== 'genres') return { ...x, [k]: values }
+    const validSubs = GENRES.filter(g => values.includes(g.id)).flatMap(g => g.subs)
+    const validArtists = ARTISTS.filter(a => values.includes(a.genre)).map(a => a.name)
+    return { genres: values, subs: x.subs.filter(s => validSubs.includes(s)), artists: x.artists.filter(a => validArtists.includes(a)) }
+  })
   const subs = GENRES.filter((g) => p.genres.includes(g.id))
   const artists = ARTISTS.filter((a) => p.genres.includes(a.genre))
   const can = step === 0 ? p.genres.length > 0 : step === 1 ? p.subs.length > 0 : p.artists.length > 0
   const titles = ['Quais gêneros você curte?', 'Refine seus subgêneros', 'Escolha seus artistas']
   return (
-    <div className="h-full flex flex-col bg-[#030303] pt-safe">
+    <div className="h-full flex flex-col bg-[#0a0a0c] pt-safe">
       <div className="px-5 pt-6">
         <Logo />
-        <div className="flex gap-1.5 mt-6">{[0, 1, 2].map((i) => <div key={i} className="h-1 flex-1 rounded-full" style={{ background: i <= step ? RED : '#333' }} />)}</div>
-        <h1 className="text-[28px] font-bold leading-tight mt-6">{titles[step]}</h1>
-        <p className="text-white/60 text-sm mt-2">Seu Supermix será construído estritamente a partir destas escolhas.</p>
+        <div className="flex gap-2 mt-6">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-1 flex-1 rounded-full overflow-hidden bg-white/10">
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{ width: i <= step ? '100%' : '0%', background: BRAND }}
+              />
+            </div>
+          ))}
+        </div>
+        <h1 className="text-[26px] font-bold tracking-[-0.025em] leading-[1.15] mt-6">{titles[step]}</h1>
+        <p className="text-white/60 text-[14px] mt-1.5">Seu Supermix nasce diretamente destas escolhas.</p>
       </div>
-      <div className="flex-1 overflow-y-auto no-scrollbar px-5 py-6">
+      <div key={step} className="tab-enter flex-1 overflow-y-auto no-scrollbar px-5 py-6">
+        {step === 0 && <ProfileTransfer importingOnly onImported={onImported} />}
         {step === 0 && (
           <div className="grid grid-cols-2 gap-3">
-            {GENRES.map((g) => { const on = p.genres.includes(g.id); return (
-              <button key={g.id} onClick={() => tog('genres', g.id)} className="relative h-24 rounded-xl p-3 text-left font-bold text-lg overflow-hidden transition active:scale-95" style={{ background: `linear-gradient(135deg, ${g.color}, #1a1a1a)`, outline: on ? '2px solid #fff' : 'none' }}>
-                {g.label}{on && <span className="absolute top-2 right-2 w-6 h-6 rounded-full bg-white grid place-items-center"><Check size={14} color="#000" /></span>}
-              </button>) })}
+            {GENRES.map((g) => {
+              const on = p.genres.includes(g.id)
+              return (
+                <button
+                  key={g.id}
+                  onClick={() => tog('genres', g.id)}
+                  className="pressable relative h-24 rounded-2xl p-3.5 text-left font-bold text-[17px] tracking-[-0.015em] overflow-hidden"
+                  style={{
+                    background: `linear-gradient(145deg, ${g.color}cc, #141418 92%)`,
+                    boxShadow: on ? 'inset 0 0 0 2px #ffffff' : 'inset 0 0 0 1px rgba(255,255,255,0.08)',
+                  }}
+                >
+                  <span className="relative z-10">{g.label}</span>
+                  {on && (
+                    <span className="absolute top-2.5 right-2.5 w-6 h-6 rounded-full bg-white text-[#0a0a0c] grid place-items-center">
+                      <CheckIcon size={14} />
+                    </span>
+                  )}
+                </button>
+              )
+            })}
           </div>
         )}
         {step === 1 && subs.map((g) => (
-          <div key={g.id} className="mb-5">
-            <div className="text-xs uppercase tracking-widest text-white/50 mb-2">{g.label}</div>
-            <div className="flex flex-wrap gap-2">{g.subs.map((s) => { const on = p.subs.includes(s); return <button key={s} onClick={() => tog('subs', s)} className={`px-4 py-2 rounded-lg text-sm transition ${on ? 'bg-white text-black font-medium' : 'bg-white/10'}`}>{s}</button> })}</div>
+          <div key={g.id} className="mb-6">
+            <h2 className="text-[14px] font-semibold text-white/70 mb-2.5">{g.label}</h2>
+            <div className="flex flex-wrap gap-2">
+              {g.subs.map((s) => {
+                const on = p.subs.includes(s)
+                return (
+                  <button
+                    key={s}
+                    onClick={() => tog('subs', s)}
+                    className={`pressable h-10 px-4 rounded-full text-[14px] font-medium transition-colors ${on ? 'bg-white text-[#0a0a0c]' : 'bg-white/[0.08] text-white/85 hover:bg-white/[0.14]'}`}
+                  >
+                    {s}
+                  </button>
+                )
+              })}
+            </div>
           </div>
         ))}
         {step === 2 && (
           <div className="grid grid-cols-3 gap-x-3 gap-y-5">
-            {artists.map((a) => { const on = p.artists.includes(a.name); const t = TRACKS.find((x) => x.artist === a.name)!; return (
-              <button key={a.name} onClick={() => tog('artists', a.name)} className="flex flex-col items-center gap-2 active:scale-95 transition">
-                <div className="relative"><img src={thumb(t, 'mq')} className={`w-24 h-24 rounded-full object-cover ${on ? 'ring-2 ring-white' : 'opacity-80'}`} />{on && <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full grid place-items-center" style={{ background: RED }}><Check size={16} /></span>}</div>
-                <span className="text-xs text-center leading-tight">{a.name}</span>
-              </button>) })}
+            {artists.map((a) => {
+              const on = p.artists.includes(a.name)
+              const t = TRACKS.find((x) => x.artist === a.name)!
+              return (
+                <button key={a.name} onClick={() => tog('artists', a.name)} className="pressable flex flex-col items-center gap-2">
+                  <div className="relative">
+                    <img
+                      src={thumb(t, 'mq')}
+                      alt=""
+                      className={`w-24 h-24 rounded-full object-cover transition ${on ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0a0a0c]' : 'opacity-80 hover:opacity-100'}`}
+                    />
+                    {on && (
+                      <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full grid place-items-center text-white shadow-md" style={{ background: BRAND }}>
+                        <CheckIcon size={15} />
+                      </span>
+                    )}
+                  </div>
+                  <span className={`text-[12px] text-center leading-tight ${on ? 'text-white font-medium' : 'text-white/75'}`}>{a.name}</span>
+                </button>
+              )
+            })}
           </div>
         )}
       </div>
-      <div className="px-5 pb-6 pb-safe flex gap-3">
-        {step > 0 && <button onClick={() => setStep(step - 1)} className="h-12 px-6 rounded-full bg-white/10 font-medium">Voltar</button>}
-        <button disabled={!can} onClick={() => (step < 2 ? setStep(step + 1) : onDone(p))} className="h-12 flex-1 rounded-full bg-white text-black font-semibold disabled:opacity-30 mb-2">{step < 2 ? 'Continuar' : 'Gerar meu Supermix'}</button>
+      <div className="px-5 pb-6 pb-safe flex gap-2.5 border-t border-white/[0.06] pt-3 bg-[#0a0a0c]">
+        {step > 0 && (
+          <button onClick={() => setStep(step - 1)} className="pressable h-12 px-6 rounded-full bg-white/[0.09] hover:bg-white/[0.14] text-[15px] font-medium">
+            Voltar
+          </button>
+        )}
+        <button
+          disabled={!can}
+          onClick={() => (step < 2 ? setStep(step + 1) : onDone(p))}
+          className="pressable h-12 flex-1 rounded-full bg-white text-[#0a0a0c] text-[15px] font-semibold disabled:opacity-30"
+        >
+          {step < 2 ? 'Continuar' : 'Gerar meu Supermix'}
+        </button>
       </div>
     </div>
   )
 }
 
-function Row({ t, active, onPlay, right }: { t: Track; active?: boolean; onPlay: () => void; right?: React.ReactNode }) {
+function Row({ t, active, playing, onPlay, right, onPrepare, leading }: {
+  t: Track
+  active?: boolean
+  playing?: boolean
+  onPlay: () => void
+  right?: React.ReactNode
+  onPrepare?: () => void
+  leading?: React.ReactNode
+}) {
+  const duration = knownDuration(t.ytId, t.dur)
   return (
-    <div onClick={onPlay} className="flex items-center gap-3 py-2 active:bg-white/5 rounded">
-      <img src={thumb(t, 'mq')} className="w-12 h-12 rounded object-cover" />
-      <div className="flex-1 min-w-0"><div className={`truncate text-[15px] ${active ? 'text-[#ff4e6b]' : ''}`}>{t.title}</div><div className="truncate text-[13px] text-white/60">{t.artist} · {t.sub}</div></div>
-      {knownDuration(t.ytId, t.dur) > 0 && <span className="text-white/50 text-xs">{fmt(knownDuration(t.ytId, t.dur))}</span>}
+    <button
+      type="button"
+      onPointerDown={onPrepare}
+      onClick={onPlay}
+      aria-label={`Tocar ${t.title}`}
+      className={`track-row w-full text-left flex items-center gap-3 ${active ? 'bg-white/[0.07]' : ''}`}
+    >
+      {leading}
+      <div className="relative shrink-0">
+        <img src={thumb(t, 'mq')} alt="" className="w-12 h-12 rounded-lg object-cover bg-white/[0.06]" />
+        {active && (
+          <span className="absolute inset-0 rounded-lg bg-black/50 grid place-items-center">
+            <EqBars paused={!playing} />
+          </span>
+        )}
+      </div>
+      <div className="flex-1 min-w-0">
+        <div className={`line-clamp-2 text-[15px] font-medium leading-[1.3] ${active ? 'text-[#ff4e6b]' : 'text-white/95'}`}>{t.title}</div>
+        <div className="truncate text-[13px] text-white/55 mt-0.5">{t.artist}{t.sub ? ` • ${t.sub}` : ''}</div>
+      </div>
+      {duration > 0 && <span className="text-white/45 text-[12px] tabular-nums shrink-0">{fmt(duration)}</span>}
       {right}
-    </div>
+    </button>
   )
 }
 
@@ -113,19 +273,26 @@ export default function App() {
   })
   const [profile, setProfile] = useState<Profile | null>(() => load('ytm.profile', null))
   const [fb, setFb] = useState<Feedback>(() => load('ytm.fb', { liked: [], disliked: [], played: [] }))
-  const [repeatDays, setRepeatWindow] = useState(getRepeatDays)
+  const [repeatEnabled, setRepeatEnabled] = useState(isRepeatLimitEnabled)
+  const [repeatInterval, setRepeatInterval] = useState(getRepeatIntervalDays)
+  const repeatDays = repeatEnabled ? repeatInterval : 0
   const [mood, setMood] = useState<Mood | 'all'>('all')
   const [tab, setTab] = useState<'home' | 'samples' | 'explore' | 'library'>('home')
   const [queue, setQueue] = useState<Track[]>([])
   const [idx, setIdx] = useState(0)
   const [playerState, setPlayerState] = useState(initialPlayer)
-  const player = useRef<Player | null>(null)
-  const playing = playerState.status === 'playing'
+  const [playShortcutPending, setPlayShortcutPending] = useState(false)
+  const lastPlayShortcut = useRef(0)
+  const [audioSettings, setAudioSettings] = useState<AudioSettings>(getAudioSettings)
+  const player = useRef<Player | NativePlayer | null>(null)
+  const playRequested = playerState.wantPlay
   const setPlaying = (value: boolean) => player.current?.intent(value)
   const togglePlay = () => setPlaying(!player.current?.state.wantPlay)
   const [time, setTime] = useState(0)
   const [dur, setDur] = useState(0)
   const [full, setFull] = useState(false)
+  const [dragY, setDragY] = useState(0)
+  const dragStartY = useRef<number | null>(null)
   const [panel, setPanel] = useState<'queue' | 'lyrics' | null>(null)
   const [live, setLive] = useState(true)
   const [source, setSource] = useState('')
@@ -153,21 +320,26 @@ export default function App() {
   const [mix, setMix] = useState<MixT | null>(savedMix)
   const [mixBusy, setMixBusy] = useState(false)
   const [mixErr, setMixErr] = useState('')
-  const [tasteRev, setTasteRev] = useState(0) // re-render after like/dislike
+  const [tasteRev, setTasteRev] = useState(0)
+  const [genreRev, setGenreRev] = useState(0)
+  const [loadingGenre, setLoadingGenre] = useState<string | null>(null)
   const listen = useRef<{ t: Track; sec: number; last: number; ended: boolean; suppressed?: boolean; recorded?: boolean; marked?: boolean; lastHeardAt?: number } | null>(null)
-  const extending = useRef(false)
+  const radioSeed = useRef<Track | null>(null)
   const [online, setOnline] = useState(() => navigator.onLine)
   const [library, setLibrary] = useState<ServerLibrary | null>(null)
+  const nativeDownloads = useMemo(() => NATIVE ? (library?.tracks || []).filter(t => t.status === 'done') : [], [library])
+  const nativeDownloadIds = useMemo(() => new Set(nativeDownloads.map(track => track.id)), [nativeDownloads])
+  const hasDownload = (id: string) => NATIVE ? nativeDownloadIds.has(id) : isOffline(id)
   const [libraryError, setLibraryError] = useState('')
   const [libraryRev, setLibraryRev] = useState(0)
   const dl = library?.summary.running ? library.summary : null
   const currentDownload = library?.tracks.find(t => t.id === library.summary.currentId)
-  const dayPlan = useRef<DailyPlan | null>(load('ytm.dailyPlan', null))
+  const dayPlan = useStoredRef<DailyPlan | null>('ytm.dailyPlan', null)
   const planning = useRef(false)
   const planClock = useRef(0)
-  const latest = useRef({ profile, mix, online, idx, queue })
-  latest.current = { profile, mix, online, idx, queue }
-  const [offRev, setOffRev] = useState(0) // re-render after offline cache changes
+  const latest = useRef({ profile, mix, library, fb })
+  latest.current = { profile, mix, library, fb }
+  const [offRev, setOffRev] = useState(0)
   const [storage, setStorage] = useState<{ used: number; quota: number; persisted: boolean } | null>(null)
   const [installEvt, setInstallEvt] = useState<(Event & { prompt: () => Promise<void> }) | null>(null)
 
@@ -187,20 +359,58 @@ export default function App() {
     planning.current = true; planClock.current = Date.now(); setMixBusy(true); setMixErr('')
     try {
       const previous = dayPlan.current
-      let candidates = context.mix?.tracks || []
-      const remaining = buildPlan({ previous, events: tasteEvents(), candidates, now: Date.now() })
-      if (force || remaining.tracks.length < 25 || remaining.tracks.reduce((n, t) => n + knownDuration(t.ytId, t.dur), 0) < 7200) {
-        try { candidates = (await generateSupermix(context.profile, 40)).tracks }
-        catch { candidates = remaining.tracks; setMixErr('Não foi possível buscar novas músicas. O intervalo e as remoções continuam sendo respeitados.') }
+      const downloads = NATIVE ? downloadedTracks(context.library) : []
+      const durations = new Map(downloads.map(track => [track.ytId, track.dur]))
+      const failed = new Set(context.library?.tracks.filter(track => track.status === 'failed').map(track => track.id))
+      const events = tasteEvents()
+      const now = Date.now()
+      const expectedDuration = (tracks: Track[]) => totalDuration(NATIVE
+        ? tracks.filter(track => !failed.has(track.ytId))
+        : tracks)
+      const makePlan = (candidates: Track[]) => {
+        const withDurations = (tracks: Track[]) => tracks.map(track => ({
+          ...track, dur: durations.get(track.ytId) || knownDuration(track.ytId, track.dur),
+        }))
+        if (!NATIVE) return buildPlan({ previous, events, candidates: withDurations(candidates), now })
+        const pending = withDurations([...(previous?.tracks || []), ...candidates])
+        const options = { previous: null, events, now, size: 1 }
+        const available = eligibleTracks([
+          ...downloads, ...pending.filter(track => !failed.has(track.ytId)), ...pending.filter(track => failed.has(track.ytId)),
+        ])
+        const plan = buildPlan({ ...options, candidates: available })
+        if (expectedDuration(plan.tracks) >= OFFLINE_TARGET_SECONDS || available.length <= plan.tracks.length) return plan
+        const longer = buildPlan({ ...options, candidates: [...available].sort((a, b) =>
+          Number(failed.has(a.ytId)) - Number(failed.has(b.ytId)) || b.dur - a.dur) })
+        return expectedDuration(longer.tracks) > expectedDuration(plan.tracks) ? longer : plan
       }
-      const plan = buildPlan({ previous, events: tasteEvents(), candidates: candidates.map(t => ({ ...t, dur: knownDuration(t.ytId, t.dur) })), now: Date.now() })
+      let candidates = context.mix?.tracks || []
+      let plan = makePlan(candidates)
+      if (force || (!NATIVE && plan.tracks.length < 25) || expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
+        try {
+          const generated = await generateSupermix(context.profile, 40)
+          candidates = generated.tracks
+          absorbSupermixHarvest(generated.harvestedByGenre, context.profile)
+          setGenreRev(r => r + 1)
+        }
+        catch { setMixErr('Não foi possível buscar novas músicas. O intervalo e as remoções continuam sendo respeitados.') }
+        plan = makePlan(candidates)
+        if (NATIVE && expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
+          plan = makePlan([...candidates, ...buildBlock(context.profile, context.fb, 'all', plan.tracks.map(track => track.id), 40)])
+        }
+      }
       plan.tracks = eligibleTracks(plan.tracks)
-      if (!plan.tracks.length) setMixErr('Nenhuma faixa disponível dentro do intervalo escolhido. Busque músicas novas ou diminua o intervalo.')
+      if (!plan.tracks.length) setMixErr('Nenhuma faixa disponível dentro do intervalo escolhido. Busque músicas novas ou ajuste o intervalo.')
       dayPlan.current = plan; localStorage.setItem('ytm.dailyPlan', JSON.stringify(plan))
       const m: MixT = { ...plan, kinds: {}, online: true }; localStorage.setItem('ytm.supermix', JSON.stringify(m)); setMix(m)
       localStorage.setItem('ytm.planPending', '1')
-      await sendPlan(plan.tracks, !previous)
+      await sendPlan(plan.tracks, NATIVE ? navigator.onLine : !previous, NATIVE ? getRepeatDays() : undefined)
       localStorage.setItem('ytm.planPending', '0'); setLibraryRev(r => r + 1)
+      // Methodical daily sync for the user's chosen genre playlists (piggybacked, serialized, 1x/day).
+      if (navigator.onLine) {
+        void syncUserGenrePlaylists(context.profile).then(updated => {
+          if (updated) setGenreRev(r => r + 1)
+        })
+      }
     } catch (e) { setMixErr(e instanceof Error ? e.message : 'Não foi possível atualizar o plano.') }
     finally { planning.current = false; setMixBusy(false) }
   }, [])
@@ -208,18 +418,19 @@ export default function App() {
     if (!profile) return
     const sync = async () => {
       const previous = dayPlan.current
-      if (previous) {
+      if (previous && !NATIVE) {
         try {
           await sendPlan(eligibleTracks(previous.tracks), localStorage.getItem('ytm.planPending') === '1'); localStorage.setItem('ytm.planPending', '0')
         } catch { /* Retry when reconnected. */ }
       }
-      void refreshMix()
+      if (!NATIVE || latest.current.library) void refreshMix()
     }
     void sync()
     const timer = setInterval(() => void refreshMix(), 1800000)
     const hidden = () => { if (document.hidden) void refreshMix() }
-    addEventListener('online', sync); document.addEventListener('visibilitychange', hidden)
-    return () => { clearInterval(timer); removeEventListener('online', sync); document.removeEventListener('visibilitychange', hidden) }
+    const reconnected = () => { if (NATIVE) planClock.current = 0; void sync() }
+    addEventListener('online', reconnected); document.addEventListener('visibilitychange', hidden)
+    return () => { clearInterval(timer); removeEventListener('online', reconnected); document.removeEventListener('visibilitychange', hidden) }
   }, [profile, refreshMix])
   useEffect(() => { if (!tasteRev) return; const timer = setTimeout(() => void refreshMix(), 30000); return () => clearTimeout(timer) }, [tasteRev, refreshMix])
   useEffect(() => {
@@ -232,10 +443,13 @@ export default function App() {
         const data: ServerLibrary = await (await libraryRequest()).json()
         if (disposed) return
         if (data.removedIds?.length) rememberRemovedDownloads(data.removedIds)
+        for (const t of data.tracks || []) {
+          if (t.status === 'failed' && isPermanentTrackFailure(t.error || '')) markUnplayable(t.id)
+        }
         setLibrary(data); setLibraryError(''); delay = data.summary.running ? 1000 : 10000
         const planned = dayPlan.current?.tracks || latest.current.mix?.tracks || []
-        void mirrorLibrary(data.tracks, planned, () => !document.hidden && !['loading', 'buffering'].includes(player.current?.state.status || '')).catch(() => {})
-      } catch { if (!disposed) setLibraryError('Servidor parado. As faixas copiadas para o navegador continuam disponíveis.') }
+        if (!NATIVE) void mirrorLibrary(data.tracks, planned, () => !document.hidden && !['loading', 'buffering'].includes(player.current?.state.status || '')).catch(() => {})
+      } catch { if (!disposed) setLibraryError(NATIVE ? 'Não foi possível abrir a biblioteca do Android. Tente reabrir o app.' : 'Servidor parado. As faixas copiadas para o navegador continuam disponíveis.') }
       if (!disposed) timer = setTimeout(poll, delay)
     }
     const visible = () => { clearTimeout(timer); if (!document.hidden) void poll() }
@@ -245,57 +459,107 @@ export default function App() {
     return () => { disposed = true; clearTimeout(timer); document.removeEventListener('visibilitychange', visible); removeEventListener('stormusic-offline', offlineChanged) }
   }, [libraryRev])
 
-  // Online search (debounced) via AudioFlow → YouTube Music "Songs" tab only.
   useEffect(() => {
-    const term = q.trim()
-    if (!online || libraryError || term.length < 2) { setHits([]); setSearchErr(''); setSearching(false); return }
-    let off = false
-    setSearching(true)
-    const t = setTimeout(() => {
-      searchMusic(term).then((r) => {
-        if (off) return
-        setHits(r.map(hitToTrack))
-        setSearchErr('')
-      }).catch((e) => { if (!off) { setHits([]); setSearchErr(e instanceof Error ? e.message : String(e)) } })
-        .finally(() => { if (!off) setSearching(false) })
-    }, 400)
-    return () => { off = true; clearTimeout(t) }
-  }, [q, online, libraryError])
+    if (!NATIVE || !profile || !online || !library || library.summary.running) return
+    if (totalDuration(eligibleTracks(downloadedTracks(library))) < OFFLINE_TARGET_SECONDS) void refreshMix()
+  }, [library, online, profile, refreshMix])
+
+  const term = q.trim()
+  const activeSearches = useRef(new Set<Promise<void>>())
+  const submitSearch = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    setSearchErr('')
+    if (tab !== 'explore' || !online || libraryError || term.length < 2) {
+      setHits([]); setSearching(false); return
+    }
+    const tracks = (results: Awaited<ReturnType<typeof searchMusic>>) =>
+      results.filter(h => !isLikelyInstrumental(h.title, h.artist)).map(hitToTrack)
+    const cached = cachedSearch(term)
+    if (cached) { setHits(tracks(cached)); setSearching(false); return }
+    let active = true
+    setHits([]); setSearching(true)
+    const search = async () => {
+      clearTimeout(timer)
+      submitSearch.current = null
+      while (activeSearches.current.size >= 2) {
+        await Promise.race(activeSearches.current)
+        if (!active) return
+      }
+      const request = searchMusic(term).then(results => {
+        if (active) setHits(tracks(results))
+      }).catch(error => {
+        if (active) setSearchErr(error instanceof Error ? error.message : String(error))
+      }).finally(() => { if (active) setSearching(false) })
+      activeSearches.current.add(request)
+      await request
+      activeSearches.current.delete(request)
+    }
+    const timer = setTimeout(search, 150)
+    submitSearch.current = search
+    return () => { active = false; clearTimeout(timer); submitSearch.current = null }
+  }, [term, tab, online, libraryError])
 
   useEffect(() => { localStorage.setItem('ytm.fb', JSON.stringify(fb)) }, [fb])
   useEffect(() => { if (profile) localStorage.setItem('ytm.profile', JSON.stringify(profile)) }, [profile])
 
-  // Online Supermix when available; the local catalogue engine handles moods and offline use.
   const preview = useMemo(() => {
     if (!profile) return []
     const base = eligibleTracks(mood === 'all' && mix?.tracks.length ? mix.tracks : buildBlock(profile, fb, mood, [], 12))
     if (online && !libraryError) return base
-    // Offline: only what was downloaded is playable.
+    if (NATIVE) return eligibleTracks(nativeDownloads.map(hitToTrack))
     const ids = new Set([...(offlineState()?.ids || []), ...(libraryError ? [] : library?.tracks.filter(t => t.status === 'done').map(t => t.id) || [])])
-    return eligibleTracks([...new Map([...offlineTracks(), ...(mix?.tracks || [])].map(t => [t.ytId, t])).values()]).filter(t => ids.has(t.ytId))
+    const downloaded = offlineTracks()
+    return eligibleTracks([...new Map([...downloaded, ...(mix?.tracks || [])].map(t => [t.ytId, t])).values()]).filter(t => ids.has(t.ytId))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile, mood, fb, mix, online, offRev, library, libraryError, tasteRev, repeatDays])
-  const flash = (m: string) => { setToast(m); setTimeout(() => setToast(''), 1800) }
+  }, [profile, mood, fb, mix, online, offRev, library, libraryError, nativeDownloads, tasteRev, repeatDays])
+  const flash = (m: string) => { setToast(m); setTimeout(() => setToast(current => current === m ? '' : current), 2000) }
 
   const startMix = useCallback((list?: Track[], at = 0) => {
     const requested = list ?? preview
     const candidates = eligibleTracks(requested)
-    const allowed = online && !libraryError ? candidates : candidates.filter(t => isOffline(t.ytId) || (!libraryError && library?.tracks.some(x => x.id === t.ytId && x.status === 'done')))
+    const allowed = online && !libraryError ? candidates : candidates.filter(t => NATIVE
+      ? nativeDownloadIds.has(t.ytId)
+      : isOffline(t.ytId) || (!libraryError && library?.tracks.some(x => x.id === t.ytId && x.status === 'done')))
     const selected = requested[at]
     if (!allowed.length || (selected && !allowed.some(t => t.ytId === selected.ytId))) { flash('Faixa removida, tocada recentemente ou ainda não baixada.'); return false }
+    radioSeed.current = null
     setQueue(allowed); setIdx(Math.max(0, allowed.findIndex(t => t.ytId === selected?.ytId))); player.current?.intent(true, player.current.state.trackId !== selected?.ytId)
     return true
-  }, [preview, online, libraryError, library, tasteRev, repeatDays])
+  }, [preview, online, libraryError, library, nativeDownloadIds, tasteRev, repeatDays])
 
-  // Playing a search result starts a radio built from it (YouTube Music algorithm, no variations).
+  const prepareResult = (track: Track) => {
+    if (NATIVE && online && !nativeDownloadIds.has(track.ytId)) {
+      void localRequest(`/api/resolve/${track.ytId}`).catch(() => {})
+    }
+  }
   const playRadio = (t: Track) => {
     if (!online || libraryError) { flash('Busca e rádio indisponíveis. Use as faixas baixadas.'); return }
     if (!startMix([t], 0)) return
+    radioSeed.current = t
     flash('Rádio: ' + t.title)
-    radioFrom(t, []).then((r) => setQueue((qq) => (qq[0]?.ytId === t.ytId ? [qq[0], ...eligibleTracks(r.tracks)] : qq))).catch(() => {})
   }
 
-  // Mood change recalculates upcoming part of queue instantly
+  const playGenre = useCallback(async (genreId: string, list?: Track[], at = 0) => {
+    if (list?.length) {
+      startMix(list, at)
+      return
+    }
+    const genreLabel = GENRES.find(g => g.id === genreId)?.label || genreId
+    if (!online || libraryError) {
+      const localList = getGenrePlaylist(genreId, profile, fb)
+      if (!startMix(localList, 0)) flash(`Sem faixas offline disponíveis para ${genreLabel}.`)
+      return
+    }
+    setLoadingGenre(genreId)
+    try {
+      const tracks = await loadGenrePlaylist(genreId, profile, true)
+      setGenreRev(r => r + 1)
+      if (startMix(tracks, 0)) flash(`Playlist diária • ${genreLabel}`)
+    } finally {
+      setLoadingGenre(current => current === genreId ? null : current)
+    }
+  }, [online, libraryError, profile, fb, startMix])
+
   const changeMood = (m: Mood | 'all') => {
     setMood(m)
     if (profile && queue.length && online && !libraryError) { const head = queue.slice(0, idx + 1); setQueue([...head, ...buildBlock(profile, fb, m, head.map((t) => t.id))]) }
@@ -304,6 +568,10 @@ export default function App() {
 
   const react = (kind: 'like' | 'dislike') => {
     if (!cur || !profile) return
+    if (player.current instanceof NativePlayer) {
+      void player.current.command({ type: 'feedback', id: cur.ytId, kind })
+      return
+    }
     const nf: Feedback = kind === 'like'
       ? { ...fb, liked: fb.liked.includes(cur.id) ? fb.liked.filter((x) => x !== cur.id) : [...fb.liked, cur.id], disliked: fb.disliked.filter((x) => x !== cur.id) }
       : { ...fb, disliked: [...new Set([...fb.disliked, cur.id])], liked: fb.liked.filter((x) => x !== cur.id) }
@@ -313,7 +581,7 @@ export default function App() {
     const head = queue.slice(0, idx + 1)
     if (mood !== 'all') setQueue([...head, ...buildBlock(profile, nf, mood, head.map((t) => t.id))])
     else if (kind === 'dislike') setQueue([...head, ...queue.slice(idx + 1).filter((t) => t.artist !== cur.artist)])
-    flash(kind === 'like' ? 'Mais faixas como esta no Supermix' : 'Entendido — removendo faixas parecidas')
+    flash(kind === 'like' ? 'Mais faixas como esta no Supermix' : 'Entendido • removendo faixas parecidas')
     if (kind === 'like') {
       const id = cur.id
       const wasLiked = fb.liked.includes(id), wasDisliked = fb.disliked.includes(id)
@@ -331,6 +599,7 @@ export default function App() {
 
   const next = useCallback(() => {
     if (!profile) return
+    if (player.current instanceof NativePlayer) { void player.current.command({ type: 'next' }); return }
     const current = listen.current
     if (current && current.sec >= 1) markPlayed(current.t, current.lastHeardAt)
     const available = eligibleTracks(queue.slice(idx + 1))
@@ -342,36 +611,51 @@ export default function App() {
     if (extra.length) { setQueue([...queue, ...extra]); setIdx(queue.length) }
     else { player.current?.intent(false); setIdx(queue.length); flash('Não há mais faixas disponíveis sem repetir. Busque músicas novas ou ajuste o intervalo na Biblioteca.') }
   }, [profile, fb, mood, queue, idx, online, libraryError])
-  const prev = () => { if (audio.current && audio.current.currentTime > 3) audio.current.currentTime = 0; else { const before = eligibleTracks(queue.slice(0, idx)).at(-1); if (before) setIdx(queue.findIndex(t => t.ytId === before.ytId)); else flash('As faixas anteriores estão no intervalo sem repetição.') } }
+  const prev = () => {
+    if (player.current instanceof NativePlayer) { void player.current.command({ type: 'previous' }); return }
+    if (audio.current && audio.current.currentTime > 3) audio.current.currentTime = 0; else { const before = eligibleTracks(queue.slice(0, idx)).at(-1); if (before) setIdx(queue.findIndex(t => t.ytId === before.ytId)); else flash('As faixas anteriores estão no intervalo sem repetição.') }
+  }
 
-  // Infinite queue: extend from what is being enjoyed now (online), else from the local engine.
   useEffect(() => {
-    if (!profile || !queue.length || idx + 4 < queue.length || extending.current) return
+    if (!profile || !queue.length || idx + 4 < queue.length) return
     if (!online || libraryError) {
-      // Exhaustion stops playback; never recycle recently heard downloads.
+      if (NATIVE) return
       const pool = eligibleTracks(preview).filter(t => !queue.some(q => q.ytId === t.ytId))
       if (pool.length) setQueue(qq => [...qq, ...pool])
       return
     }
-    extending.current = true
+    if (playerState.status !== 'playing' || playerState.trackId !== cur?.ytId) return
+    let active = true
     const snapshot = queue
-    ;(mood === 'all' ? extend(snapshot, profile).then((r) => r.tracks) : Promise.reject())
+    const seed = radioSeed.current
+    const recommendations = seed && snapshot.length === 1 && seed.ytId === cur.ytId
+      ? radioFrom(seed, []).then(r => r.tracks)
+      : mood === 'all' ? extend(snapshot, profile).then((r) => r.tracks) : Promise.reject()
+    recommendations
       .catch(() => buildBlock(profile, fb, mood, snapshot.slice(-15).map((t) => t.id)))
-      .then((add) => setQueue((qq) => qq === snapshot ? [...qq, ...eligibleTracks(add).filter((t) => !qq.some((x) => x.ytId === t.ytId))] : qq))
-      .finally(() => { extending.current = false })
+      .then(add => {
+        if (!active) return
+        const tail = eligibleTracks(add).filter(t => !snapshot.some(x => x.ytId === t.ytId))
+        if (tail.length) setQueue(current => current === snapshot ? [...current, ...tail] : current)
+      })
+    return () => { active = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [idx, queue.length])
+  }, [idx, queue, online, libraryError, playerState.status, playerState.trackId])
 
   useEffect(() => {
     const savePlayback = () => { const l = listen.current; if (l && l.sec >= 1) markPlayed(l.t, l.lastHeardAt) }
-    const changed = () => { reloadTaste(); setRepeatWindow(getRepeatDays()); setTasteRev(r => r + 1) }
+    const changed = () => {
+      reloadTaste()
+      setRepeatEnabled(isRepeatLimitEnabled())
+      setRepeatInterval(getRepeatIntervalDays())
+      setTasteRev(r => r + 1)
+    }
     addEventListener('pagehide', savePlayback); document.addEventListener('visibilitychange', savePlayback)
     addEventListener('storage', changed)
     return () => { savePlayback(); removeEventListener('pagehide', savePlayback); document.removeEventListener('visibilitychange', savePlayback); removeEventListener('storage', changed) }
   }, [])
   useEffect(() => {
     if (cur && isDownloadRemoved(cur.ytId)) { next(); return }
-    // Keep the current playback stable; revalidate all upcoming tracks immediately.
     setQueue(current => {
       const head = current.slice(0, idx + 1), tail = eligibleTracks(current.slice(idx + 1))
       return tail.length === current.length - head.length ? current : [...head, ...tail]
@@ -384,13 +668,17 @@ export default function App() {
     return () => clearTimeout(timer)
   }, [repeatDays, refreshMix])
 
+  const nativeHeard = useRef<Record<string, number>>({})
+  const nativeConsumed = useStoredRef<Record<string, number>>('ytm.nativeConsumed', {})
+  const nativeFeedbackConsumed = useStoredRef('ytm.nativeFeedbackConsumed', 0)
   const callbacks = useRef({ next, cur })
   callbacks.current = { next, cur }
   useEffect(() => {
-    const engine = new Player({
+    const hooks: PlayerHooks = {
       state: setPlayerState,
       time: (ct, duration) => {
         setTime(ct); if (Number.isFinite(duration) && duration > 0) setDur(duration)
+        if (NATIVE) return
         const l = listen.current
         if (l) {
           const delta = ct - l.last; if (delta > 0 && delta < 2 && player.current?.state.status === 'playing') { l.sec += delta; l.lastHeardAt = Date.now() }; l.last = ct
@@ -398,15 +686,55 @@ export default function App() {
           if (l.sec >= 30 && !l.recorded && !l.suppressed) { recordPlayback(l.t, l.sec, false, l.lastHeardAt); l.recorded = true; setTasteRev(r => r + 1) }
         }
       },
-      ended: () => { const a = player.current?.audio; if (listen.current && a && Number.isFinite(a.duration) && a.duration - a.currentTime <= 0.3) listen.current.ended = true; callbacks.current.next() },
-      warning: message => { setSource(message); setToast(message) },
+      ended: (crossfade) => { if (NATIVE) return; const a = player.current?.audio; if (listen.current && (crossfade || (a && Number.isFinite(a.duration) && a.duration - a.currentTime <= 0.3))) listen.current.ended = true; callbacks.current.next() },
+      warning: message => {
+        setSource(message); setToast(message)
+        const track = callbacks.current.cur
+        if (navigator.onLine && track && isPermanentTrackFailure(message)) {
+          markUnplayable(track.ytId)
+          setTasteRev(r => r + 1)
+        }
+      },
       source: value => {
         setSource(value.source); const track = callbacks.current.cur
-        if (track && value.duration) rememberDuration(track.ytId, value.duration, track)
+        if (!NATIVE && track && value.duration) rememberDuration(track.ytId, value.duration, track)
         setDur(value.duration || (track ? knownDuration(track.ytId, track.dur) : 0))
         audio.current = engine.audio
       },
-    })
+    }
+    const onNativeSnapshot = (snapshot: NativeSnapshot) => {
+      if (snapshot.playShortcutId && snapshot.playShortcutId !== lastPlayShortcut.current) {
+        lastPlayShortcut.current = snapshot.playShortcutId
+        setPlayShortcutPending(true)
+      }
+      let changed = false
+      const votes = Object.values(snapshot.feedback?.votes || {}).sort((a, b) => a.revision - b.revision)
+      for (const vote of votes) {
+        if (vote.revision <= nativeFeedbackConsumed.current) continue
+        const previous = tasteEvents().filter(e => e.y === vote.track.ytId && ['like', 'dislike', 'unlike'].includes(e.k)).at(-1)?.k
+        if (previous !== vote.kind) record(vote.track, vote.kind, vote.at)
+        setFb(current => ({ ...current,
+          liked: [...current.liked.filter(id => id !== vote.track.id), ...(vote.kind === 'like' ? [vote.track.id] : [])],
+          disliked: [...current.disliked.filter(id => id !== vote.track.id), ...(vote.kind === 'dislike' ? [vote.track.id] : [])],
+        }))
+        nativeFeedbackConsumed.current = vote.revision; changed = true
+      }
+      if (votes.length) try { localStorage.setItem('ytm.nativeFeedbackConsumed', JSON.stringify(nativeFeedbackConsumed.current)) } catch { /* service retains votes */ }
+      for (const [id, event] of Object.entries(snapshot.history)) {
+        if (!event.track || event.at <= (nativeHeard.current[id] || 0)) continue
+        nativeHeard.current[id] = event.at
+        markPlayed(event.track, event.at); changed = true
+        if (event.seconds >= 30 && nativeConsumed.current[id] !== event.startedAt) {
+          recordPlayback(event.track, event.seconds, false, event.at)
+          nativeConsumed.current[id] = event.startedAt
+          try { localStorage.setItem('ytm.nativeConsumed', JSON.stringify(nativeConsumed.current)) } catch { /* playback continues */ }
+        }
+      }
+      if (changed) setTasteRev(revision => revision + 1)
+      setQueue(current => current.map(t => t.ytId).join(',') === snapshot.tracks.map(t => t.ytId).join(',') ? current : snapshot.tracks)
+      setIdx(snapshot.tracks.length ? snapshot.index : 0)
+    }
+    const engine: Player | NativePlayer = NATIVE ? new NativePlayer(hooks, onNativeSnapshot) : new Player(hooks)
     player.current = engine; audio.current = engine.audio
     return () => { engine.destroy(); player.current = null }
   }, [])
@@ -416,26 +744,65 @@ export default function App() {
     try { localStorage.setItem(DESKTOP_VOLUME_KEY, String(volume)) } catch { /* Playback continues when storage is unavailable. */ }
   }, [desktop, volume])
   useEffect(() => {
+    if (!(player.current instanceof NativePlayer) || !queue.length) return
+    const votes = new Map<string, 'like' | 'dislike' | 'unlike'>()
+    for (const event of tasteEvents()) if (event.k === 'like' || event.k === 'dislike' || event.k === 'unlike') votes.set(event.y, event.k)
+    player.current.syncFeedback(queue.slice(0, 200).map(track => ({ track,
+      kind: votes.get(track.ytId) ?? (fb.liked.includes(track.id) ? 'like' : fb.disliked.includes(track.id) ? 'dislike' : 'unlike'),
+    })))
+  }, [queue, tasteRev, fb])
+  const updateAudioSettings = (change: Partial<AudioSettings>) => {
+    const settings = { ...audioSettings, ...change }
+    saveAudioSettings(settings); setAudioSettings(settings)
+    player.current?.setAudioSettings(settings)
+  }
+  useEffect(() => {
+    if (player.current instanceof NativePlayer) player.current.setQueue(queue, cur?.ytId)
+  }, [queue, idx, repeatDays])
+  useEffect(() => {
     const l = listen.current
     if (l && l.sec >= 1) markPlayed(l.t, l.lastHeardAt)
     if (l && !l.recorded && !l.suppressed) { recordPlayback(l.t, l.sec, l.ended, l.lastHeardAt); if (l.sec >= 1 || l.ended) setTasteRev(r => r + 1) }
     listen.current = cur ? { t: cur, sec: 0, last: 0, ended: false } : null
     if (!cur) { player.current?.intent(false); return }
-    if (!eligibleTracks([cur]).length) { listen.current = null; callbacks.current.next(); return }
+    if (!(NATIVE && player.current?.state.trackId === cur.ytId) && !eligibleTracks([cur]).length) { listen.current = null; callbacks.current.next(); return }
     setSource('Preparando áudio…'); setTime(0)
     setFb(f => ({ ...f, played: [...f.played.slice(-40), cur.id] }))
     void player.current?.load(cur.ytId, () => resolveAudio(cur.ytId, TRACKS.indexOf(cur), live))
-    if (online && !libraryError) prefetch(eligibleTracks(queue.slice(idx + 1, idx + 4)).map(t => ({ ytId: t.ytId, idx: TRACKS.indexOf(t) })), live)
-    if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: cur.title, artist: cur.artist, album: cur.sub, artwork: [{ src: thumb(cur), sizes: '480x360', type: 'image/jpeg' }] })
+    if (!NATIVE && 'mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: cur.title, artist: cur.artist, album: cur.sub, artwork: [{ src: thumb(cur), sizes: '480x360', type: 'image/jpeg' }] })
   }, [cur?.ytId, idx])
-  const upcoming = eligibleTracks(queue.slice(idx + 1))[0]
+  useEffect(() => {
+    const engine = player.current
+    if (!playShortcutPending || !(engine instanceof NativePlayer)) return
+    if (engine.state.trackId && !engine.ended) {
+      if (!engine.state.wantPlay) engine.intent(true)
+    } else {
+      const canStream = online && !libraryError
+      if (!canStream && !library && !libraryError) return
+      const candidates = canStream ? TRACKS : nativeDownloads.map(hitToTrack)
+      const currentId = engine.state.trackId
+      const suggested = preview.filter(track => track.ytId !== currentId)
+      const tracks = suggested.length ? suggested : eligibleTracks(candidates).filter(track => track.ytId !== currentId).slice(0, 1)
+      if (tracks.length) {
+        void engine.command({ type: 'queue', tracks, selected: tracks[0].ytId, play: true, repeatDays })
+      } else {
+        flash('Nenhuma faixa disponível para tocar.')
+      }
+    }
+    setPlayShortcutPending(false)
+  }, [playShortcutPending, online, library, libraryError, nativeDownloads, preview, repeatDays])
+  useEffect(() => {
+    if (NATIVE || !online || libraryError || playerState.status !== 'playing' || playerState.trackId !== cur?.ytId) return
+    prefetch(eligibleTracks(queue.slice(idx + 1, idx + 4)).map(t => ({ ytId: t.ytId, idx: TRACKS.indexOf(t) })), live)
+  }, [queue, idx, online, libraryError, live, playerState.status, playerState.trackId])
+  const upcoming = !NATIVE && queue.length > idx + 1 ? eligibleTracks(queue.slice(idx + 1))[0] : undefined
   useEffect(() => {
     if (!upcoming) return
     const local = isOffline(upcoming.ytId) || library?.tracks.some(t => t.id === upcoming.ytId && t.status === 'done')
     if (local || (dur > 0 && (time / dur >= 0.4 || dur - time <= 30))) void player.current?.prepare(upcoming.ytId, () => resolveAudio(upcoming.ytId, TRACKS.indexOf(upcoming), live, undefined, 'prefetch'))
   }, [upcoming?.ytId, time, dur, library])
   useEffect(() => {
-    if (!('mediaSession' in navigator)) return
+    if (NATIVE || !('mediaSession' in navigator)) return
     navigator.mediaSession.setActionHandler('nexttrack', next)
     navigator.mediaSession.setActionHandler('previoustrack', prev)
     navigator.mediaSession.setActionHandler('play', () => setPlaying(true))
@@ -443,7 +810,35 @@ export default function App() {
     navigator.mediaSession.setActionHandler('seekto', details => { if (audio.current && details.seekTime !== undefined) audio.current.currentTime = details.seekTime })
   })
 
-  if (!profile) return <div className="h-full max-w-[480px] mx-auto"><Onboarding onDone={(p) => setProfile(p)} /></div>
+  const filtered = useMemo(() => {
+    if (tab !== 'explore' || !term) return []
+    const available = NATIVE ? nativeDownloads.map(hitToTrack) : offlineTracks().filter(t => isOffline(t.ytId))
+    const tracks = online && !libraryError ? [...TRACKS, ...available, ...(mix?.tracks || [])] : available
+    const query = term.toLowerCase()
+    return [...new Map(tracks.map(t => [t.ytId, t])).values()].filter(t =>
+      (t.title + t.artist + t.genre).toLowerCase().includes(query))
+  }, [tab, term, nativeDownloads, online, libraryError, mix, offRev])
+
+  const userGenrePlaylists = useMemo(() => {
+    if (!profile) return []
+    return GENRES
+      .filter((g) => profile.genres.includes(g.id))
+      .map((g) => ({ genre: g, tracks: getGenrePlaylist(g.id, profile, fb) }))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile, fb, tasteRev, repeatDays, genreRev, offRev])
+
+  if (!profile) return (
+    <div className="h-full max-w-[480px] mx-auto">
+      <Onboarding
+        onDone={(p) => setProfile(p)}
+        onImported={() => {
+          dayPlan.current = null; planClock.current = 0; setMix(null)
+          setFb(load('ytm.fb', { liked: [], disliked: [], played: [] }))
+          setProfile(load('ytm.profile', null)); setTasteRev(r => r + 1)
+        }}
+      />
+    </div>
+  )
 
   const changeDesktopMode = async (value: boolean) => {
     try {
@@ -451,258 +846,1011 @@ export default function App() {
     } catch { flash('Não foi possível mudar o modo da janela.') }
   }
 
-  if (compact) return <DesktopPlayer
-    track={cur} time={time} duration={dur} wantsPlay={playerState.wantPlay} message={toast}
-    volume={volume} onVolumeChange={setVolume}
-    onExpand={() => void changeDesktopMode(false)} onStart={() => startMix()}
-    onPrevious={prev} onToggle={togglePlay} onNext={next}
-    onSeek={position => { if (audio.current) audio.current.currentTime = position }}
-  />
-
-  const liked = likedTracks()
-  const pct = dur ? (time / dur) * 100 : 0
-
-  const Mix = ({ size = 'lg' }: { size?: 'lg' }) => (
-    <button onClick={() => startMix()} className="relative w-full aspect-[4/3] rounded-2xl overflow-hidden text-left active:scale-[.99] transition" data-size={size}>
-      <div className="absolute inset-0 grid grid-cols-2 grid-rows-2">{preview.slice(0, 4).map((t) => <img key={t.id} src={thumb(t)} className="w-full h-full object-cover" />)}</div>
-      <div className="absolute inset-0 bg-gradient-to-t from-black via-black/60 to-[#ff0033]/30" />
-      <div className="absolute left-4 right-4 bottom-4">
-        <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-widest text-white/80"><Sparkles size={14} color={RED} /> Seu Supermix</div>
-        <div className="text-[30px] font-bold leading-none mt-1">Supermix{mood !== 'all' ? ` · ${MOODS.find((m) => m.id === mood)!.label}` : ''}</div>
-        <div className="text-sm text-white/70 mt-1.5 truncate">{[...new Set(preview.map((t) => t.artist))].slice(0, 4).join(', ')} e mais</div>
-        <div className="flex items-center gap-3 mt-3">
-          <span className="h-10 px-5 rounded-full bg-white text-black font-semibold flex items-center gap-1.5 text-sm"><Play size={16} fill="#000" /> Tocar</span>
-          <span className="text-xs text-white/60">Fila infinita · sem anúncios</span>
-        </div>
-      </div>
-    </button>
+  if (compact) return (
+    <DesktopPlayer
+      track={cur} time={time} duration={dur} wantsPlay={playerState.wantPlay} message={toast}
+      volume={volume} onVolumeChange={setVolume}
+      onExpand={() => void changeDesktopMode(false)} onStart={() => startMix()}
+      onPrevious={prev} onToggle={togglePlay} onNext={next}
+      onSeek={position => { if (audio.current) audio.current.currentTime = position }}
+    />
   )
 
-  const filtered = [...new Map([...TRACKS, ...offlineTracks(), ...(mix?.tracks || [])].map(t => [t.ytId, t])).values()].filter((t) => (t.title + t.artist + t.genre).toLowerCase().includes(q.toLowerCase()))
+  const liked = tab === 'library' || tab === 'home' || profileOpen ? likedTracks() : []
+  const pct = dur ? Math.min(100, (time / dur) * 100) : 0
+  const ambient = trackAmbient(cur)
+  const repeatSliderPct = `${((repeatInterval - 1) / 9) * 100}%`
+  const primaryGenre = GENRES.find(g => profile.genres.includes(g.id))
+
+  const handleToggleRepeat = () => {
+    const nextEnabled = !repeatEnabled
+    setRepeatLimitEnabled(nextEnabled)
+    setRepeatEnabled(nextEnabled)
+    setTasteRev(r => r + 1)
+    flash(nextEnabled ? `Sem repetir por ${repeatInterval} ${repeatInterval === 1 ? 'dia' : 'dias'}` : 'Intervalo entre repetições desativado')
+  }
+
+  const handleChangeRepeatDays = (days: number) => {
+    setRepeatDays(days)
+    setRepeatInterval(days)
+    if (!repeatEnabled) {
+      setRepeatLimitEnabled(true)
+      setRepeatEnabled(true)
+    }
+    setTasteRev(r => r + 1)
+  }
+
+  const closeFullPlayer = () => {
+    setDragY(0)
+    dragStartY.current = null
+    setFull(false)
+    setPanel(null)
+  }
+
+  const onPlayerTouchStart = (e: React.TouchEvent) => {
+    if (panel) return
+    dragStartY.current = e.touches[0].clientY
+  }
+  const onPlayerTouchMove = (e: React.TouchEvent) => {
+    if (dragStartY.current === null || panel) return
+    const delta = e.touches[0].clientY - dragStartY.current
+    if (delta > 0) setDragY(delta)
+  }
+  const onPlayerTouchEnd = () => {
+    if (dragStartY.current === null) return
+    if (dragY > 110) closeFullPlayer()
+    else setDragY(0)
+    dragStartY.current = null
+  }
+
+  const MixHero = ({ size = 'lg' }: { size?: 'lg' }) => (
+    <div
+      className="group relative w-full aspect-[16/11] rounded-2xl overflow-hidden bg-[#141418]"
+      data-size={size}
+    >
+      <div className="absolute inset-0 grid grid-cols-2 grid-rows-2 transition-transform duration-500 ease-out group-hover:scale-[1.03]">
+        {preview.slice(0, 4).map((t) => <img key={t.id} src={thumb(t)} alt="" className="w-full h-full object-cover" />)}
+      </div>
+      <div className="absolute inset-0 bg-gradient-to-t from-[#0a0a0c] via-[#0a0a0c]/60 to-black/15" />
+      <div className="absolute inset-x-0 bottom-0 p-4 sm:p-5 flex items-end justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[26px] sm:text-[30px] font-bold tracking-[-0.025em] leading-[1.1] text-white">
+            Supermix{mood !== 'all' ? ` • ${MOODS.find((m) => m.id === mood)!.label}` : ''}
+          </div>
+          <div className="text-[13px] text-white/70 mt-1.5 truncate">
+            {[...new Set(preview.map((t) => t.artist))].slice(0, 4).join(', ')}
+            {preview.length > 0 ? ' e mais' : ''}
+          </div>
+          <div className="flex items-center gap-2.5 mt-3.5">
+            <button
+              type="button"
+              onClick={() => startMix()}
+              className="pressable h-10 px-5 rounded-full bg-white text-[#0a0a0c] hover:bg-white/90 font-semibold inline-flex items-center gap-2 text-[14px]"
+            >
+              <PlayIcon size={16} /> Tocar
+            </button>
+            <button
+              type="button"
+              disabled={mixBusy}
+              onClick={() => void refreshMix(true)}
+              aria-label="Atualizar Supermix"
+              className="pressable h-10 px-3.5 rounded-full bg-white/[0.12] hover:bg-white/[0.18] backdrop-blur-md text-white/90 inline-flex items-center gap-1.5 text-[13px] font-medium disabled:opacity-40"
+            >
+              <RefreshIcon size={14} className={mixBusy ? 'animate-spin' : ''} /> Atualizar
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
 
   return (
-    <div className="h-full max-w-[480px] mx-auto relative bg-[#030303] overflow-hidden flex flex-col">
-
-      <header className="pt-safe sticky top-0 z-20 bg-[#030303]/95 backdrop-blur">
-        <div className="h-14 px-4 flex items-center justify-between">
+    <div className="app-shell h-full mx-auto relative overflow-hidden flex flex-col">
+      <header className="pt-safe sticky top-0 z-20 bg-[#0a0a0c]/90 backdrop-blur-xl border-b border-white/[0.06]">
+        <div className="h-14 px-4 flex items-center justify-between gap-2">
           <Logo />
-          {desktop && <button className="ml-auto mr-2 rounded-lg px-3 py-2 text-xs text-white/80 hover:bg-white/10" onClick={() => void changeDesktopMode(true)}>Modo widget</button>}
-          <div className="flex items-center gap-5 text-white/90"><Search size={22} onClick={() => setTab('explore')} /><button aria-label="Abrir perfil" onClick={() => setProfileOpen(true)} className="w-7 h-7 rounded-full bg-[#7c3aed] text-xs font-bold">EU</button></div>
+          {desktop && (
+            <button
+              className="pressable ml-auto mr-1 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] px-3 text-[12px] font-medium text-white/85"
+              onClick={() => void changeDesktopMode(true)}
+            >
+              Modo widget
+            </button>
+          )}
+          <div className="flex items-center gap-2">
+            <button
+              aria-label="Pesquisar músicas"
+              onClick={() => setTab('explore')}
+              className="pressable grid h-9 w-9 place-items-center rounded-full text-white/80 hover:bg-white/[0.08] hover:text-white"
+            >
+              <ExploreIcon size={20} />
+            </button>
+            <button
+              aria-label="Abrir perfil"
+              onClick={() => setProfileOpen(true)}
+              className="pressable grid h-9 w-9 place-items-center rounded-full bg-[#1d1d24] border border-white/[0.1] text-white/90 hover:bg-[#26262f]"
+            >
+              <UserIcon size={17} />
+            </button>
+          </div>
         </div>
-        {desktop && !(full && cur) && <div className="flex justify-end px-4 pb-2">
-          <DesktopVolume value={volume} onChange={setVolume} />
-        </div>}
+        {desktop && !(full && cur) && (
+          <div className="flex justify-end px-4 pb-2.5">
+            <DesktopVolume value={volume} onChange={setVolume} />
+          </div>
+        )}
         {tab === 'home' && (
-          <div className="flex gap-2 px-4 pb-3 overflow-x-auto no-scrollbar">{MOODS.map((m) => <button key={m.id} onClick={() => changeMood(m.id)} className={`shrink-0 h-8 px-3 rounded-lg text-sm transition ${mood === m.id ? 'bg-white text-black font-medium' : 'bg-white/10'}`}>{m.label}</button>)}</div>
+          <div className="flex gap-2 px-4 pb-3 overflow-x-auto no-scrollbar">
+            {MOODS.map((m) => (
+              <button
+                key={m.id}
+                onClick={() => changeMood(m.id)}
+                className={`pressable shrink-0 h-8 px-3.5 rounded-full text-[13px] font-medium transition-colors ${
+                  mood === m.id
+                    ? 'bg-white text-[#0a0a0c]'
+                    : 'bg-white/[0.08] text-white/80 hover:bg-white/[0.13]'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
         )}
       </header>
 
-      <main className="flex-1 overflow-y-auto no-scrollbar px-4 pb-40">
-        {tab === 'home' && (<>
-          <Mix />
-          <button onClick={() => setTab('library')} className="mt-3 text-sm underline">Baixadas · {library?.summary.done || 0} faixas · {Math.floor(library?.summary.minutes || 0)} min</button>
-          {libraryError && <p className="mt-2 text-xs text-amber-300">{libraryError}</p>}
-          <div className="flex items-center gap-2 mt-2 text-[11px] text-white/50">
-            {mixBusy ? <><RefreshCw size={12} className="animate-spin" /> Gerando seu Supermix com base no seu gosto…</>
-              : mix ? <>Plano atualizado {ago(mix.at)} · {mix.tracks.length} faixas</>
-              : <>{mixErr ? `Supermix online indisponível: ${mixErr}` : 'Supermix local'}</>}
-            <button disabled={mixBusy} onClick={() => void refreshMix(true)} className="ml-auto h-7 px-3 rounded-full bg-white/10 text-white/80 flex items-center gap-1 disabled:opacity-40"><RefreshCw size={12} /> Atualizar</button>
+      <main className="flex-1 overflow-y-auto px-4 pb-44">
+        <div key={tab} className="tab-enter">
+          <div className="pt-5 pb-4">
+            <h1 className="text-[26px] font-bold tracking-[-0.025em] leading-[1.15]">
+              {({ home: 'Feito para você', samples: 'Amostras', explore: 'Explorar', library: 'Biblioteca' })[tab]}
+            </h1>
           </div>
-          {mixErr && mix && <div className="text-[11px] text-amber-300/80 mt-1">Última atualização falhou: {mixErr}</div>}
-          {!online && <div className="mt-3 rounded-xl bg-white/[.06] px-3 py-2.5 flex items-center gap-2 text-sm"><CloudOff size={16} className="text-amber-300" /> Sem conexão · tocando {preview.length} faixas baixadas</div>}
-          <div className="mt-3 rounded-xl bg-white/[.06] px-3 py-2.5">
-            {dl ? (<>
-              <div className="flex items-center gap-2 text-sm"><Download size={16} className="animate-pulse" /> Baixando {dl.done}/{dl.total} · {currentDownload?.title || 'Preparando'} {currentDownload?.percent || 0}%{dl.failed ? ` · ${dl.failed} falharam` : ''}</div>
-              <div className="h-1 mt-2 rounded-full bg-white/15 overflow-hidden"><div className="h-full transition-all" style={{ width: `${(dl.done / Math.max(1, dl.total)) * 100}%`, background: RED }} /></div>
-            </>) : offlineState() && offlineState()!.at === mix?.at ? (
-              <div className="flex items-center gap-2 text-sm"><CheckCircle2 size={16} className="text-emerald-400" /> Disponível no disco · {library?.summary.done} faixas</div>
-            ) : (
-              <div className="flex items-center gap-2 text-sm">
-                <Download size={16} className="text-white/60" />
-                <span className="text-white/70">Downloads automáticos · até 40 músicas</span>
+
+          {tab === 'home' && (
+            <>
+              {/* Spotify-style Quick Access 2-column compact shelf */}
+              <div className="grid grid-cols-2 gap-2.5 mb-5">
+                <button
+                  type="button"
+                  onClick={() => startMix()}
+                  className="pressable flex items-center gap-2.5 h-14 rounded-xl bg-[#16161b] hover:bg-[#1e1e25] overflow-hidden pr-3 text-left"
+                >
+                  <div className="w-14 h-14 shrink-0 grid grid-cols-2 grid-rows-2 bg-[#24242c]">
+                    {preview.slice(0, 4).map((t) => <img key={t.id} src={thumb(t, 'mq')} alt="" className="w-full h-full object-cover" />)}
+                  </div>
+                  <span className="text-[13px] font-semibold leading-tight line-clamp-2">Supermix</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('library')}
+                  className="pressable flex items-center gap-2.5 h-14 rounded-xl bg-[#16161b] hover:bg-[#1e1e25] overflow-hidden pr-3 text-left"
+                >
+                  <div className="w-14 h-14 shrink-0 bg-[#1a241e] text-[#1ed760] grid place-items-center">
+                    <DownloadIcon size={20} />
+                  </div>
+                  <span className="text-[12px] font-semibold leading-tight line-clamp-2 tabular-nums">
+                    Baixadas · {library?.summary.done || 0} faixas · {Math.floor(library?.summary.minutes || 0)} min
+                  </span>
+                </button>
+                {liked.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => startMix(liked)}
+                    className="pressable flex items-center gap-2.5 h-14 rounded-xl bg-[#16161b] hover:bg-[#1e1e25] overflow-hidden pr-3 text-left"
+                  >
+                    <div className="w-14 h-14 shrink-0 bg-[#2d1318] text-[#ff4e6b] grid place-items-center">
+                      <ThumbUpIcon size={20} filled />
+                    </div>
+                    <span className="text-[13px] font-semibold leading-tight line-clamp-2">Curtidas ({liked.length})</span>
+                  </button>
+                )}
+                {primaryGenre && (
+                  <button
+                    type="button"
+                    onClick={() => void playGenre(primaryGenre.id)}
+                    className="pressable flex items-center gap-2.5 h-14 rounded-xl bg-[#16161b] hover:bg-[#1e1e25] overflow-hidden pr-3 text-left"
+                  >
+                    <div className="w-14 h-14 shrink-0 grid place-items-center text-white" style={{ background: primaryGenre.color }}>
+                      <WaveIcon size={20} />
+                    </div>
+                    <span className="text-[13px] font-semibold leading-tight line-clamp-2">{primaryGenre.label}</span>
+                  </button>
+                )}
               </div>
-            )}
-          </div>
-          <h2 className="text-xl font-bold mt-6 mb-2">Próximas no Supermix</h2>
-          {!preview.length && <p role="status" className="my-3 text-sm text-amber-300">Nenhuma faixa disponível sem repetir. Busque músicas novas ou ajuste o intervalo de {repeatDays} dias na Biblioteca.</p>}
-          {preview.slice(0, 8).map((t, i) => <Row key={t.id} t={t} onPlay={() => startMix(preview, i)} right={<span className="flex items-center gap-1.5">{isOffline(t.ytId) && <CheckCircle2 size={14} className="text-emerald-400" aria-label="Baixada" />}</span>} />)}
-          {GENRES.filter((g) => profile.genres.includes(g.id)).map((g) => (
-            <section key={g.id} className="mt-7">
-              <div className="text-xs text-white/50 uppercase tracking-widest">Mix</div><h2 className="text-xl font-bold mb-3">{g.label}</h2>
-              <div className="flex gap-3 overflow-x-auto no-scrollbar -mx-4 px-4">
-                {TRACKS.filter((t) => t.genre === g.id && !fb.disliked.includes(t.id)).map((t, i, arr) => (
-                  <button key={t.id} onClick={() => startMix(arr, i)} className="shrink-0 w-36 text-left"><img src={thumb(t)} className="w-36 h-36 rounded-lg object-cover" /><div className="text-sm mt-2 truncate">{t.title}</div><div className="text-xs text-white/60 truncate">{t.artist}</div></button>))}
+
+              <MixHero />
+
+              {/* Compact live status bar */}
+              <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-white/50 tabular-nums">
+                {mixBusy ? (
+                  <span>Atualizando Supermix…</span>
+                ) : mix ? (
+                  <span>Atualizado {ago(mix.at)} • {mix.tracks.length} faixas</span>
+                ) : (
+                  <span>{mixErr ? `Supermix online indisponível: ${mixErr}` : 'Supermix local'}</span>
+                )}
+                {dl ? (
+                  <span className="text-white/75 font-medium">
+                    Baixando {dl.done}/{dl.total} ({currentDownload?.percent || 0}%)
+                  </span>
+                ) : (NATIVE ? nativeDownloads.length > 0 : offlineState() && offlineState()!.at === mix?.at) ? (
+                  <span className="inline-flex items-center gap-1 text-[#1ed760]">
+                    <CheckCircleIcon size={12} /> {library?.summary.done} offline
+                  </span>
+                ) : null}
               </div>
-            </section>))}
-        </>)}
 
-        {tab === 'samples' && (
-          <div className="grid grid-cols-2 gap-2 pt-2">{preview.map((t, i) => (
-            <button key={t.id} onClick={() => startMix(preview, i)} className="relative aspect-[9/16] rounded-xl overflow-hidden text-left">
-              <img src={thumb(t)} className="absolute inset-0 w-full h-full object-cover scale-[1.35]" /><div className="absolute inset-0 bg-gradient-to-t from-black/90 to-transparent" />
-              <div className="absolute bottom-3 left-3 right-3"><div className="font-semibold text-sm truncate">{t.title}</div><div className="text-xs text-white/70 truncate">{t.artist}</div></div>
-              <Play size={18} fill="#fff" className="absolute top-3 right-3" />
-            </button>))}</div>
-        )}
+              {dl && (
+                <div className="mt-2.5 rounded-xl bg-[#121216] border border-white/[0.06] px-3.5 py-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[12px] text-white/65 mb-2">
+                    <span className="truncate">{currentDownload?.title || 'Baixando faixas…'}</span>
+                    <span className="shrink-0 tabular-nums text-white/55">{dl.done}/{dl.total}</span>
+                  </div>
+                  <WaveformProgress
+                    label="Progresso dos downloads"
+                    value={dl.done * 100 + (currentDownload?.percent || 0)}
+                    max={Math.max(1, dl.total) * 100}
+                    active
+                    compact
+                    seed={currentDownload?.id || 'home-dl'}
+                  />
+                </div>
+              )}
 
-        {tab === 'explore' && (<>
-          <div className="flex items-center gap-2 h-11 px-4 rounded-full bg-white/10 mt-2"><Search size={18} className="text-white/60" /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder={online && !libraryError ? 'Pesquisar músicas, artistas' : 'Pesquisar nas baixadas'} className="bg-transparent outline-none flex-1 text-[15px]" /></div>
-          {q ? <div className="mt-3">
-            {filtered.length > 0 && <><h2 className="text-sm font-semibold text-white/60 uppercase tracking-wider mb-1">Na sua biblioteca</h2>
-              {filtered.map((t, i) => <Row key={t.id} t={t} onPlay={() => startMix(filtered, i)} />)}</>}
-            <h2 className="text-sm font-semibold text-white/60 uppercase tracking-wider mt-4 mb-1 flex items-center gap-2">Músicas · YouTube Music {searching && <RefreshCw size={12} className="animate-spin" />}</h2>
-            {hits.map((t, i) => <Row key={t.id} t={t} active={cur?.ytId === t.ytId} onPlay={() => playRadio(t)} />)}
-            {!searching && !hits.length && <div className="text-sm text-white/50 py-3">{searchErr || ((!online || libraryError) ? 'Busca online indisponível' : q.trim().length < 2 ? 'Digite ao menos 2 letras' : 'Nenhuma música encontrada')}</div>}
-          </div> : (<>
-            <h2 className="text-xl font-bold mt-6 mb-3">Humor e gêneros</h2>
-            <div className="grid grid-cols-2 gap-2">{GENRES.map((g) => <button key={g.id} onClick={() => { const l = TRACKS.filter((t) => t.genre === g.id); startMix(l) }} className="h-14 rounded-lg bg-white/[.08] text-left px-3 text-sm font-medium border-l-4" style={{ borderColor: g.color }}>{g.label}</button>)}</div>
-            <h2 className="text-xl font-bold mt-6 mb-2">Em alta</h2>
-            {TRACKS.slice().sort((a, b) => b.energy - a.energy).slice(0, 10).map((t, i, arr) => <Row key={t.id} t={t} onPlay={() => startMix(arr, i)} right={<span className="text-white/50 text-sm w-5">{i + 1}</span>} />)}
-          </>)}
-        </>)}
+              {libraryError && <p className="mt-3 rounded-xl bg-amber-500/10 px-3.5 py-2.5 text-[13px] text-amber-200">{libraryError}</p>}
+              {mixErr && mix && <p className="mt-2 text-[12px] text-amber-300/85">Última atualização falhou: {mixErr}</p>}
+              {!online && (
+                <div className="mt-3 rounded-xl bg-[#16161b] border border-white/[0.07] px-3.5 py-2.5 flex items-center gap-2.5 text-[13px] text-white/80">
+                  <OfflineIcon size={16} className="text-amber-300 shrink-0" />
+                  <span>Sem conexão • {preview.length} faixas baixadas disponíveis</span>
+                </div>
+              )}
 
-        {tab === 'library' && (<>
-          <section className="mt-3 rounded-xl bg-white/[.06] p-4" aria-label="Intervalo entre repetições">
-            <label htmlFor="repeat-days" className="flex justify-between gap-3 text-sm font-medium">
-              <span>Não repetir músicas por</span><output htmlFor="repeat-days">{repeatDays} {repeatDays === 1 ? 'dia' : 'dias'}</output>
-            </label>
-            <input id="repeat-days" type="range" min={1} max={10} step={1} value={repeatDays} aria-valuetext={`${repeatDays} ${repeatDays === 1 ? 'dia' : 'dias'}`} className="mt-4 w-full accent-[#ff0033]" onChange={e => { const days = Number(e.target.value); setRepeatDays(days); setRepeatWindow(days); setTasteRev(r => r + 1) }} />
-            <div className="flex justify-between text-xs text-white/50"><span>1 dia</span><span>10 dias</span></div>
-            <p className="mt-2 text-xs text-white/60">Vale para o Supermix e a reprodução online e offline. Sem músicas elegíveis, a fila para em vez de repetir. A faixa atual continua tocando.</p>
-          </section>
-          <Downloads data={library} error={libraryError} refresh={() => setLibraryRev(r => r + 1)} play={t => startMix([hitToTrack({ ...t, duration: t.duration })])} />
+              <h2 className="text-[18px] font-semibold tracking-[-0.015em] mt-7 mb-2.5">Próximas no Supermix</h2>
+              {!preview.length && (
+                <p role="status" className="my-3 rounded-xl bg-amber-500/10 px-3.5 py-3 text-[13px] text-amber-200">
+                  Nenhuma faixa disponível sem repetir. Busque músicas novas ou ajuste o intervalo na Biblioteca.
+                </p>
+              )}
+              <div className="-mx-2.5 space-y-0.5">
+                {preview.slice(0, 8).map((t, i) => (
+                  <Row
+                    key={t.id}
+                    t={t}
+                    active={cur?.ytId === t.ytId}
+                    playing={playRequested}
+                    onPlay={() => startMix(preview, i)}
+                    right={
+                      hasDownload(t.ytId) ? (
+                        <span className="shrink-0 text-[#1ed760]" aria-label="Baixada">
+                          <CheckCircleIcon size={14} />
+                        </span>
+                      ) : undefined
+                    }
+                  />
+                ))}
+              </div>
 
-          <div onClick={() => liked.length && startMix(liked)} className="flex items-center gap-3 mt-4 py-2"><div className="w-14 h-14 rounded bg-gradient-to-br from-[#ff0033] to-[#7c3aed] grid place-items-center"><ThumbsUp size={22} fill="#fff" /></div><div><div className="font-medium">Músicas curtidas</div><div className="text-sm text-white/60">{liked.length} faixas</div></div></div>
-          <div onClick={() => startMix()} className="flex items-center gap-3 py-2"><div className="w-14 h-14 rounded bg-white/10 grid place-items-center"><Sparkles size={22} color={RED} /></div><div><div className="font-medium">Supermix</div><div className="text-sm text-white/60">{mix ? `Atualizado ${ago(mix.at)}` : 'Local'}</div></div></div>
-          <h2 className="text-lg font-bold mt-5 mb-1">Sua árvore de interesses</h2>
-          <div className="flex flex-wrap gap-1.5 text-xs">{[...profile.genres.map((g) => GENRES.find((x) => x.id === g)!.label), ...profile.subs, ...profile.artists].map((x) => <span key={x} className="px-2.5 py-1 rounded-full bg-white/10">{x}</span>)}</div>
-          <div className="text-xs text-white/50 mt-3">{fb.liked.length} gostei · {fb.disliked.length} não gostei · {fb.played.length} reproduções</div>
-          <button onClick={() => setConfirmOnboardingReset(true)} className="mt-3 text-sm h-9 px-4 rounded-full border border-white/20 flex items-center gap-2"><RefreshCw size={14} /> Refazer onboarding</button>
-          <h2 className="text-lg font-bold mt-6 mb-1">Offline e app</h2>
-          <div className="rounded-xl bg-white/[.06] p-3 space-y-2 text-sm">
-            <div className="flex justify-between text-white/70"><span>Espaço usado</span><span>{storage ? `${(storage.used / 1048576).toFixed(0)} MB${storage.quota ? ` de ${(storage.quota / 1073741824).toFixed(1)} GB` : ''}` : '—'}</span></div>
-            <div className="flex justify-between text-white/70"><span>Faixas offline</span><span>{offlineState()?.ids.length ?? 0}</span></div>
-            <div className="flex justify-between text-white/70"><span>Armazenamento persistente</span><span>{storage?.persisted ? 'Sim' : 'Não'}</span></div>
-            <div className="flex gap-2 pt-1">
-              <button onClick={() => setProfileOpen(true)} className="h-9 px-4 rounded-full border border-white/20 flex items-center gap-2"><Trash2 size={14} /> Limpar cópia do navegador</button>
-              {installEvt && <button onClick={async () => { await installEvt.prompt(); setInstallEvt(null) }} className="h-9 px-4 rounded-full bg-white text-black font-medium flex items-center gap-2"><Smartphone size={14} /> Instalar app</button>}
+              {userGenrePlaylists.map(({ genre: g, tracks: genreTracks }) => (
+                <section key={g.id} className="mt-7">
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <h2 className="text-[18px] font-semibold tracking-[-0.015em]">{g.label}</h2>
+                    <button
+                      type="button"
+                      disabled={loadingGenre === g.id}
+                      onClick={() => void playGenre(g.id, genreTracks.length >= 6 ? genreTracks : undefined)}
+                      className="pressable text-[12px] font-medium text-white/60 hover:text-white px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.11] disabled:opacity-40"
+                    >
+                      {loadingGenre === g.id ? 'Carregando…' : 'Tocar mix'}
+                    </button>
+                  </div>
+                  <div className="flex gap-3 overflow-x-auto no-scrollbar snap-x snap-mandatory -mx-4 px-4 pb-1">
+                    {genreTracks.slice(0, 12).map((t, i, arr) => (
+                      <button
+                        key={t.id}
+                        onClick={() => void playGenre(g.id, arr, i)}
+                        className="group pressable snap-start shrink-0 w-36 text-left"
+                      >
+                        <div className="relative w-36 h-36 rounded-xl overflow-hidden bg-white/[0.06]">
+                          <img src={thumb(t)} alt="" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
+                          <span className="absolute right-2 bottom-2 grid h-9 w-9 place-items-center rounded-full bg-white text-[#0a0a0c] shadow-lg opacity-0 translate-y-1 transition-all duration-200 group-hover:opacity-100 group-hover:translate-y-0">
+                            <PlayIcon size={16} className="ml-0.5" />
+                          </span>
+                        </div>
+                        <div className="text-[14px] font-medium leading-snug mt-2 line-clamp-2 text-white/95">{t.title}</div>
+                        <div className="text-[12px] text-white/55 truncate mt-0.5">{t.artist}</div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              ))}
+            </>
+          )}
+
+          {tab === 'samples' && (
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              {preview.map((t, i) => (
+                <button
+                  key={t.id}
+                  onClick={() => startMix(preview, i)}
+                  className="group pressable relative aspect-[9/15] rounded-2xl overflow-hidden text-left bg-[#141418]"
+                >
+                  <img
+                    src={thumb(t)}
+                    alt=""
+                    className="absolute inset-0 w-full h-full object-cover scale-[1.2] transition-transform duration-500 ease-out group-hover:scale-[1.26]"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-transparent" />
+                  <span className="absolute top-3 right-3 grid h-9 w-9 place-items-center rounded-full bg-black/45 backdrop-blur-md text-white">
+                    <PlayIcon size={15} className="ml-0.5" />
+                  </span>
+                  <div className="absolute bottom-3.5 left-3.5 right-3.5">
+                    <div className="font-semibold text-[14px] leading-snug line-clamp-2 text-white">{t.title}</div>
+                    <div className="text-[12px] text-white/70 truncate mt-0.5">{t.artist}</div>
+                  </div>
+                </button>
+              ))}
             </div>
-          </div>
-          {desktop ? <DesktopUpdates /> : <LocalEngine />}
-          {getMode() === 'audioflow' && <details><summary className="mt-4 text-sm text-white/60">Configuração AudioFlow (legado)</summary>
-          <h2 className="text-lg font-bold mt-6 mb-1">Servidor de stream</h2>
-          <p className="text-xs text-white/50 mb-2">Relay com yt-dlp no seu PC ou no celular (Termux). Vazio = relay embutido.</p>
-          <div className="flex gap-2"><input value={relay} onChange={(e) => setRelayInput(e.target.value)} placeholder="http://192.168.0.10:8787" className="flex-1 h-10 px-3 rounded-lg bg-white/10 outline-none text-sm" />
-            <button onClick={async () => { setRelay(relay); setRelayStatus('Testando…')
-              if (relay) {
-                // The IP typed here may be the AudioFlow API itself: probe it first.
-                const cand = { ...getAudioFlow(), url: afFromHost(relay) }
-                try { const v = await testAudioFlow(cand); setAudioFlow(cand); setAfCfg(cand); setRelayStatus(`OK · AudioFlow em ${cand.url} · ${v}`); if (cur) invalidate(cur.ytId); return } catch (e) { setRelayStatus(`AudioFlow: ${e instanceof Error ? e.message : e} — testando relay…`) }
-              }
-              const r = await resolveAudio('fJ9rUzIMcZQ', 0, true); setRelayStatus(r.real ? `OK · ${r.source} · ${fmt(r.duration ?? 0)}` : `Sem resposta — usando demo${lastAudioFlowError ? ` (${lastAudioFlowError})` : ''}`) }} className="h-10 px-4 rounded-lg bg-white text-black text-sm font-medium">Salvar</button></div>
-          {relayStatus && <div className="text-xs mt-2 text-emerald-300/80">{relayStatus}</div>}
-          <h2 className="text-lg font-bold mt-6 mb-1">AudioFlow API</h2>
-          <p className="text-xs text-white/50 mb-2">Seu backend de extração (pasta audioflow/). Quando ativo, tem prioridade sobre o relay. Lembre de incluir esta origem em CORS_ORIGINS.</p>
-          <div className="space-y-2">
-            <input value={afCfg.url} onChange={(e) => setAfCfg({ ...afCfg, url: e.target.value })} placeholder="http://192.168.0.10:8000" className="w-full h-10 px-3 rounded-lg bg-white/10 outline-none text-sm" />
-            <input value={afCfg.key} onChange={(e) => setAfCfg({ ...afCfg, key: e.target.value })} type="password" autoComplete="off" placeholder="API key (af_…) — vazio se AUTH_ENABLED=false" className="w-full h-10 px-3 rounded-lg bg-white/10 outline-none text-sm" />
-            <div className="flex gap-1.5">{(['original', 'm4a', 'mp3'] as const).map((f) => <button key={f} onClick={() => setAfCfg({ ...afCfg, format: f })} className={`h-8 px-3 rounded-full text-xs ${afCfg.format === f ? 'bg-white text-black' : 'bg-white/10'}`}>{f === 'original' ? 'Original (sem recodificar)' : f}</button>)}</div>
-            <label className="flex items-center gap-2 text-xs text-white/70"><input type="checkbox" checked={afCfg.sponsors} onChange={(e) => setAfCfg({ ...afCfg, sponsors: e.target.checked })} className="accent-[#ff0033]" /> Remover patrocínios (SponsorBlock)</label>
-            <label className="flex items-start gap-2 text-xs text-white/70"><input type="checkbox" checked={afCfg.terms} onChange={(e) => setAfCfg({ ...afCfg, terms: e.target.checked })} className="accent-[#ff0033] mt-0.5" /> Confirmo que tenho o direito de baixar e usar o conteúdo reproduzido.</label>
-            <button onClick={async () => {
-              setAudioFlow(afCfg)
-              if (!afCfg.url) { setAfStatus('Desativada'); return }
-              if (!afCfg.terms) { setAfStatus('Aceite o termo para ativar'); return }
-              setAfStatus('Testando…')
-              try { setAfStatus(`Conectada · ${await testAudioFlow(getAudioFlow())}`); if (cur) invalidate(cur.ytId) } catch (e) { setAfStatus(`Sem conexão: ${e instanceof Error ? e.message : e}`) }
-            }} className="h-10 px-4 rounded-lg bg-white text-black text-sm font-medium">Salvar e testar</button>
-          </div>
-          {afStatus && <div className={`text-xs mt-2 ${afStatus.startsWith('Conectada') ? 'text-emerald-300/80' : 'text-amber-300/80'}`}>{afStatus}</div>}
-          </details>}
-          {liked.length > 0 && <h2 className="text-lg font-bold mt-6 mb-1">Curtidas</h2>}
-          {liked.map((t, i) => <Row key={t.id} t={t} onPlay={() => startMix(liked, i)} />)}
-        </>)}
+          )}
+
+          {tab === 'explore' && (
+            <>
+              <div className="flex items-center gap-2.5 h-12 px-4 rounded-full bg-[#18181f] border border-white/[0.08] focus-within:border-white/25 transition-colors">
+                <ExploreIcon size={18} className="text-white/55 shrink-0" />
+                <input
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitSearch.current?.() }}
+                  enterKeyHint="search"
+                  aria-label="Pesquisar músicas e artistas"
+                  placeholder={online && !libraryError ? 'Pesquisar músicas ou artistas' : 'Pesquisar nas baixadas'}
+                  className="bg-transparent outline-none flex-1 text-[15px] placeholder:text-white/40"
+                />
+                {q && (
+                  <button
+                    type="button"
+                    aria-label="Limpar busca"
+                    onClick={() => setQ('')}
+                    className="pressable grid h-7 w-7 place-items-center rounded-full bg-white/10 text-white/75 hover:bg-white/20"
+                  >
+                    <CloseIcon size={14} />
+                  </button>
+                )}
+              </div>
+
+              {q ? (
+                <div className="mt-4">
+                  {filtered.length > 0 && (
+                    <>
+                      <h2 className="text-[15px] font-semibold text-white/75 mb-2">Na sua biblioteca</h2>
+                      <div className="-mx-2.5 space-y-0.5">
+                        {filtered.map((t, i) => (
+                          <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => startMix(filtered, i)} />
+                        ))}
+                      </div>
+                    </>
+                  )}
+                  <h2 className="text-[15px] font-semibold text-white/75 mt-5 mb-2 flex items-center gap-2">
+                    <span>YouTube Music</span>
+                    {searching && <RefreshIcon size={14} className="animate-spin text-white/60" />}
+                  </h2>
+                  <div className="-mx-2.5 space-y-0.5">
+                    {hits.map((t) => (
+                      <Row
+                        key={t.id}
+                        t={t}
+                        active={cur?.ytId === t.ytId}
+                        playing={playRequested}
+                        onPrepare={() => prepareResult(t)}
+                        onPlay={() => playRadio(t)}
+                      />
+                    ))}
+                  </div>
+                  {!searching && !hits.length && (
+                    <div className="text-[14px] text-white/50 py-4">
+                      {searchErr || ((!online || libraryError) ? 'Busca online indisponível' : q.trim().length < 2 ? 'Digite ao menos 2 letras' : 'Nenhuma música encontrada')}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em] mt-6 mb-3">Gêneros</h2>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {GENRES.map((g) => (
+                      <button
+                        key={g.id}
+                        disabled={loadingGenre === g.id}
+                        onClick={() => void playGenre(g.id)}
+                        className="pressable relative h-20 rounded-2xl p-3.5 text-left text-[15px] font-semibold overflow-hidden disabled:opacity-65"
+                        style={{ background: `linear-gradient(135deg, ${g.color}dd 0%, #141418 100%)` }}
+                      >
+                        <span className="relative z-10 block">{g.label}</span>
+                        {loadingGenre === g.id && (
+                          <span className="relative z-10 mt-1 block text-[11px] font-normal text-white/75">Montando playlist…</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em] mt-7 mb-2.5">Energia do catálogo</h2>
+                  <div className="-mx-2.5 space-y-0.5">
+                    {TRACKS.slice().sort((a, b) => b.energy - a.energy).slice(0, 10).map((t, i, arr) => (
+                      <Row
+                        key={t.id}
+                        t={t}
+                        active={cur?.ytId === t.ytId}
+                        playing={playRequested}
+                        onPlay={() => startMix(arr, i)}
+                        leading={<span className="w-5 text-center text-[13px] font-medium tabular-nums text-white/45 shrink-0">{i + 1}</span>}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+
+          {tab === 'library' && (
+            <>
+              {/* Repeat Interval Card with Toggle Switch */}
+              <section className="rounded-2xl bg-[#121216] border border-white/[0.07] p-4" aria-label="Intervalo entre repetições">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <label htmlFor="repeat-days" className="text-[16px] font-semibold tracking-[-0.01em] block">
+                      Evitar repetições
+                    </label>
+                    <div className="mt-0.5 text-[13px] text-white/60 tabular-nums">
+                      {repeatEnabled ? (
+                        <>Não repetir músicas por <output htmlFor="repeat-days" className="text-white font-medium">{repeatInterval} {repeatInterval === 1 ? 'dia' : 'dias'}</output></>
+                      ) : (
+                        <span>Desativado • músicas podem repetir livremente</span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={repeatEnabled}
+                    aria-label="Ativar intervalo entre repetições"
+                    onClick={handleToggleRepeat}
+                    className="toggle-switch"
+                  />
+                </div>
+
+                <div className={`transition-opacity duration-200 ${repeatEnabled ? 'opacity-100 mt-4' : 'opacity-40 mt-3'}`}>
+                  <input
+                    id="repeat-days"
+                    type="range"
+                    min={1}
+                    max={10}
+                    step={1}
+                    disabled={!repeatEnabled}
+                    value={repeatInterval}
+                    aria-valuetext={`${repeatInterval} ${repeatInterval === 1 ? 'dia' : 'dias'}`}
+                    style={{ ['--p' as string]: repeatSliderPct }}
+                    className="brand-slider w-full disabled:cursor-default"
+                    onChange={e => handleChangeRepeatDays(Number(e.target.value))}
+                  />
+                  <div className="mt-2 flex items-center justify-between text-[12px] tabular-nums text-white/45">
+                    <span>1 dia</span>
+                    <div className="flex gap-1.5">
+                      {[1, 3, 7, 10].map(preset => (
+                        <button
+                          key={preset}
+                          type="button"
+                          disabled={!repeatEnabled}
+                          onClick={() => handleChangeRepeatDays(preset)}
+                          className={`pressable h-6 px-2.5 rounded-full text-[11px] font-medium transition-colors ${
+                            repeatEnabled && repeatInterval === preset
+                              ? 'bg-white text-[#0a0a0c]'
+                              : 'bg-white/[0.08] text-white/70 hover:bg-white/[0.14]'
+                          } disabled:opacity-40`}
+                        >
+                          {preset}d
+                        </button>
+                      ))}
+                    </div>
+                    <span>10 dias</span>
+                  </div>
+                </div>
+              </section>
+
+              <Downloads native={NATIVE} data={library} error={libraryError} refresh={() => setLibraryRev(r => r + 1)} play={t => startMix([hitToTrack(t)])} />
+
+              <div className="mt-4 grid grid-cols-2 gap-2.5">
+                <button
+                  disabled={!liked.length}
+                  onClick={() => startMix(liked)}
+                  className="pressable rounded-2xl bg-[#121216] border border-white/[0.07] p-3.5 text-left flex items-center gap-3 disabled:opacity-45 hover:bg-[#18181e]"
+                >
+                  <div className="w-12 h-12 shrink-0 rounded-xl bg-[#2d1318] text-[#ff4e6b] grid place-items-center">
+                    <ThumbUpIcon size={20} filled />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-semibold truncate">Curtidas</div>
+                    <div className="text-[12px] text-white/55 tabular-nums">{liked.length} faixas</div>
+                  </div>
+                </button>
+                <button
+                  onClick={() => startMix()}
+                  className="pressable rounded-2xl bg-[#121216] border border-white/[0.07] p-3.5 text-left flex items-center gap-3 hover:bg-[#18181e]"
+                >
+                  <div className="w-12 h-12 shrink-0 rounded-xl bg-[#1f1f27] text-[#ff4e6b] grid place-items-center">
+                    <WaveIcon size={20} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-semibold truncate">Supermix</div>
+                    <div className="text-[12px] text-white/55 truncate">{mix ? ago(mix.at) : 'Local'}</div>
+                  </div>
+                </button>
+              </div>
+
+              <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Perfil musical</h2>
+                  <button
+                    onClick={() => setConfirmOnboardingReset(true)}
+                    className="pressable h-8 px-3 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-medium inline-flex items-center gap-1.5"
+                  >
+                    <RefreshIcon size={13} /> Refazer onboarding
+                  </button>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-1.5 text-[12px]">
+                  {[...profile.genres.map((g) => GENRES.find((x) => x.id === g)!.label), ...profile.subs, ...profile.artists].map((x) => (
+                    <span key={x} className="px-2.5 py-1 rounded-full bg-white/[0.07] text-white/80">{x}</span>
+                  ))}
+                </div>
+                <div className="text-[12px] text-white/45 mt-3 tabular-nums">
+                  {fb.liked.length} gostei • {fb.disliked.length} não gostei • {fb.played.length} reproduções
+                </div>
+              </section>
+
+              {!NATIVE && (
+                <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4 space-y-2.5 text-[14px]">
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Offline e app</h2>
+                  <div className="flex justify-between text-[13px] text-white/70 tabular-nums">
+                    <span>Espaço usado</span>
+                    <span>{storage ? `${(storage.used / 1048576).toFixed(0)} MB${storage.quota ? ` de ${(storage.quota / 1073741824).toFixed(1)} GB` : ''}` : '-'}</span>
+                  </div>
+                  <div className="flex justify-between text-[13px] text-white/70 tabular-nums">
+                    <span>Faixas offline</span>
+                    <span>{offlineState()?.ids.length ?? 0}</span>
+                  </div>
+                  <div className="flex justify-between text-[13px] text-white/70">
+                    <span>Armazenamento persistente</span>
+                    <span>{storage?.persisted ? 'Sim' : 'Não'}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button onClick={() => setProfileOpen(true)} className="pressable h-9 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[13px] font-medium inline-flex items-center gap-1.5">
+                      <TrashIcon size={14} /> Limpar cópia do navegador
+                    </button>
+                    {installEvt && (
+                      <button
+                        onClick={async () => { await installEvt.prompt(); setInstallEvt(null) }}
+                        className="pressable h-9 px-4 rounded-full bg-white text-[#0a0a0c] text-[13px] font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <PhoneIcon size={14} /> Instalar app
+                      </button>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {NATIVE ? (
+                <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4 text-[13px] space-y-2">
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em] text-white">Player Android</h2>
+                  <p className="text-white/60 leading-relaxed">Reprodução contínua com tela bloqueada, controles na notificação e normalização de volume com proteção contra picos.</p>
+                </section>
+              ) : (
+                <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4 space-y-3.5 text-[14px]">
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Áudio</h2>
+                  <label className="flex items-center justify-between gap-3 cursor-pointer">
+                    <span className="text-[14px] text-white/85">Reduzir faixas muito altas</span>
+                    <input
+                      type="checkbox"
+                      checked={audioSettings.normalize}
+                      onChange={e => updateAudioSettings({ normalize: e.target.checked })}
+                      className="h-4 w-4 accent-[#e50c16]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span className="text-[14px] text-white/85">Equalização</span>
+                    <select
+                      className="rounded-lg bg-[#1a1a20] border border-white/10 px-3 py-1.5 text-[13px]"
+                      value={audioSettings.eq}
+                      onChange={e => updateAudioSettings({ eq: e.target.value as EqPreset })}
+                    >
+                      <option value="neutro">Neutra</option>
+                      <option value="voz">Voz</option>
+                      <option value="grave">Graves</option>
+                      <option value="brilho">Brilho</option>
+                    </select>
+                  </label>
+                  <div>
+                    <div className="flex items-center justify-between text-[14px] text-white/85 mb-2">
+                      <span>Transição entre músicas</span>
+                      <span className="tabular-nums text-white/60">{audioSettings.crossfade} s</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="brand-slider w-full"
+                      min={0}
+                      max={8}
+                      step={1}
+                      value={audioSettings.crossfade}
+                      style={{ ['--p' as string]: `${(audioSettings.crossfade / 8) * 100}%` }}
+                      aria-label="Duração da transição entre músicas"
+                      onChange={e => updateAudioSettings({ crossfade: Number(e.target.value) })}
+                    />
+                  </div>
+                </section>
+              )}
+
+              {NATIVE ? <AndroidUpdates /> : desktop ? <DesktopUpdates /> : <LocalEngine />}
+
+              {!NATIVE && getMode() === 'audioflow' && (
+                <details className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4">
+                  <summary className="cursor-pointer text-[14px] font-medium text-white/75 select-none">Configuração AudioFlow (legado)</summary>
+                  <h3 className="text-[15px] font-semibold mt-4 mb-1">Servidor de stream</h3>
+                  <div className="flex gap-2 mt-2">
+                    <input value={relay} onChange={(e) => setRelayInput(e.target.value)} placeholder="http://192.168.0.10:8787" className="flex-1 h-10 px-3 rounded-xl bg-[#0a0a0c] border border-white/10 outline-none text-[13px]" />
+                    <button
+                      onClick={async () => {
+                        setRelay(relay); setRelayStatus('Testando…')
+                        if (relay) {
+                          const cand = { ...getAudioFlow(), url: afFromHost(relay) }
+                          try { const v = await testAudioFlow(cand); setAudioFlow(cand); setAfCfg(cand); setRelayStatus(`OK • AudioFlow em ${cand.url} (${v})`); if (cur) invalidate(cur.ytId); return } catch (e) { setRelayStatus(`AudioFlow: ${e instanceof Error ? e.message : e} • testando relay…`) }
+                        }
+                        const r = await resolveAudio('fJ9rUzIMcZQ', 0, true); setRelayStatus(r.real ? `OK • ${r.source} (${fmt(r.duration ?? 0)})` : `Sem resposta • usando demo${lastAudioFlowError ? ` (${lastAudioFlowError})` : ''}`)
+                      }}
+                      className="pressable h-10 px-4 rounded-xl bg-white text-[#0a0a0c] text-[13px] font-semibold"
+                    >
+                      Salvar
+                    </button>
+                  </div>
+                  {relayStatus && <div className="text-[12px] mt-2 text-emerald-300/85">{relayStatus}</div>}
+                  <h3 className="text-[15px] font-semibold mt-5 mb-2">AudioFlow API</h3>
+                  <div className="space-y-2">
+                    <input value={afCfg.url} onChange={(e) => setAfCfg({ ...afCfg, url: e.target.value })} placeholder="http://192.168.0.10:8000" className="w-full h-10 px-3 rounded-xl bg-[#0a0a0c] border border-white/10 outline-none text-[13px]" />
+                    <input value={afCfg.key} onChange={(e) => setAfCfg({ ...afCfg, key: e.target.value })} type="password" autoComplete="off" placeholder="API key (af_…)" className="w-full h-10 px-3 rounded-xl bg-[#0a0a0c] border border-white/10 outline-none text-[13px]" />
+                    <div className="flex gap-1.5">
+                      {(['original', 'm4a', 'mp3'] as const).map((f) => (
+                        <button key={f} onClick={() => setAfCfg({ ...afCfg, format: f })} className={`pressable h-8 px-3 rounded-full text-[12px] font-medium ${afCfg.format === f ? 'bg-white text-[#0a0a0c]' : 'bg-white/10'}`}>
+                          {f === 'original' ? 'Original' : f}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="flex items-center gap-2 text-[12px] text-white/70"><input type="checkbox" checked={afCfg.sponsors} onChange={(e) => setAfCfg({ ...afCfg, sponsors: e.target.checked })} className="accent-[#e50c16]" /> Remover patrocínios (SponsorBlock)</label>
+                    <label className="flex items-start gap-2 text-[12px] text-white/70"><input type="checkbox" checked={afCfg.terms} onChange={(e) => setAfCfg({ ...afCfg, terms: e.target.checked })} className="accent-[#e50c16] mt-0.5" /> Confirmo que tenho o direito de baixar e usar o conteúdo reproduzido.</label>
+                    <button
+                      onClick={async () => {
+                        setAudioFlow(afCfg)
+                        if (!afCfg.url) { setAfStatus('Desativada'); return }
+                        if (!afCfg.terms) { setAfStatus('Aceite o termo para ativar'); return }
+                        setAfStatus('Testando…')
+                        try { setAfStatus(`Conectada • ${await testAudioFlow(getAudioFlow())}`); if (cur) invalidate(cur.ytId) } catch (e) { setAfStatus(`Sem conexão: ${e instanceof Error ? e.message : e}`) }
+                      }}
+                      className="pressable h-10 px-4 rounded-xl bg-white text-[#0a0a0c] text-[13px] font-semibold"
+                    >
+                      Salvar e testar
+                    </button>
+                  </div>
+                  {afStatus && <div className={`text-[12px] mt-2 ${afStatus.startsWith('Conectada') ? 'text-emerald-300/85' : 'text-amber-300/85'}`}>{afStatus}</div>}
+                </details>
+              )}
+
+              {liked.length > 0 && (
+                <>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em] mt-7 mb-2.5">Músicas curtidas</h2>
+                  <div className="-mx-2.5 space-y-0.5">
+                    {liked.map((t, i) => (
+                      <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => startMix(liked, i)} />
+                    ))}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
       </main>
 
-      {toast && !undo && <div role="status" className="absolute left-1/2 -translate-x-1/2 bottom-[calc(140px+env(safe-area-inset-bottom))] z-40 bg-white text-black text-sm px-4 py-2 rounded-lg shadow-xl whitespace-nowrap">{toast}</div>}
-      {undo && <div role="status" className="absolute left-4 right-4 bottom-[calc(140px+env(safe-area-inset-bottom))] z-[60] flex items-center justify-between gap-3 rounded-xl bg-white p-4 text-sm text-black shadow-xl">
-        <span>{undo.message}</span><button className="rounded-lg p-2 font-bold underline" onClick={async () => {
-          if (undoBusy.current || Date.now() >= undo.expires) return
-          undoBusy.current = true
-          try { await undo.action(); setUndo(current => current === undo ? null : current); flash('Ação desfeita') }
-          catch (e) { flash(e instanceof Error ? e.message : 'Não foi possível desfazer.'); setUndo(current => current === undo ? null : current) }
-          finally { undoBusy.current = false }
-        }}>Desfazer</button>
-      </div>}
-      {confirmOnboardingReset && <Confirm title="Refazer onboarding" message="O perfil atual será salvo em backup por sete dias. O app abrirá as escolhas de perfil; curtidas, histórico e downloads serão mantidos." onCancel={() => setConfirmOnboardingReset(false)} onConfirm={async () => {
-        backupTaste()
-        setConfirmOnboardingReset(false)
-        setProfile(null)
-      }} />}
-      {profileOpen && <ProfilePanel likes={new Set([...fb.liked, ...liked.map(t => t.id)]).size} locked={!!dl || mixBusy} onClose={() => setProfileOpen(false)} onUndo={offerUndo} onChanged={() => {
-        setFb(load('ytm.fb', { liked: [], disliked: [], played: [] }))
-        const restored = load<Profile | null>('ytm.profile', null)
-        if (JSON.stringify(restored) !== JSON.stringify(profile)) setProfile(restored)
-        setTasteRev(r => r + 1); setOffRev(r => r + 1)
-      }} />}
+      {toast && !undo && (
+        <div className="pointer-events-none absolute inset-x-4 bottom-[calc(148px+env(safe-area-inset-bottom))] z-40 flex justify-center">
+          <div
+            role="status"
+            className="toast-enter pointer-events-auto max-w-full rounded-2xl bg-white text-[#0a0a0c] text-[13px] font-medium leading-snug text-center whitespace-normal break-words px-4 py-2.5 shadow-2xl"
+          >
+            {toast}
+          </div>
+        </div>
+      )}
+      {undo && (
+        <div role="status" className="absolute left-4 right-4 bottom-[calc(146px+env(safe-area-inset-bottom))] z-[60] flex items-center justify-between gap-3 rounded-2xl bg-white px-4 py-3 text-[14px] text-[#0a0a0c] shadow-2xl">
+          <span className="font-medium">{undo.message}</span>
+          <button
+            className="pressable rounded-full bg-[#0a0a0c]/10 hover:bg-[#0a0a0c]/15 px-3.5 py-1.5 text-[13px] font-semibold"
+            onClick={async () => {
+              if (undoBusy.current || Date.now() >= undo.expires) return
+              undoBusy.current = true
+              try { await undo.action(); setUndo(current => current === undo ? null : current); flash('Ação desfeita') }
+              catch (e) { flash(e instanceof Error ? e.message : 'Não foi possível desfazer.'); setUndo(current => current === undo ? null : current) }
+              finally { undoBusy.current = false }
+            }}
+          >
+            Desfazer
+          </button>
+        </div>
+      )}
 
-      <div className="absolute bottom-0 inset-x-0 z-30">
+      {confirmOnboardingReset && (
+        <Confirm
+          title="Refazer onboarding"
+          message="O perfil atual será salvo em backup por sete dias. O app abrirá as escolhas de perfil; curtidas, histórico e downloads serão mantidos."
+          onCancel={() => setConfirmOnboardingReset(false)}
+          onConfirm={async () => {
+            backupTaste()
+            setConfirmOnboardingReset(false)
+            setProfile(null)
+          }}
+        />
+      )}
+      {profileOpen && (
+        <ProfilePanel
+          likes={new Set([...fb.liked, ...liked.map(t => t.id)]).size}
+          locked={!!dl || mixBusy}
+          onClose={() => setProfileOpen(false)}
+          onUndo={offerUndo}
+          onChanged={() => {
+            if (!localStorage.getItem('ytm.dailyPlan')) { dayPlan.current = null; planClock.current = 0; setMix(null) }
+            setFb(load('ytm.fb', { liked: [], disliked: [], played: [] }))
+            const restored = load<Profile | null>('ytm.profile', null)
+            if (JSON.stringify(restored) !== JSON.stringify(profile)) setProfile(restored)
+            setTasteRev(r => r + 1); setOffRev(r => r + 1)
+          }}
+        />
+      )}
+
+      {/* Floating Dock Mini-Player + Bottom Nav */}
+      <div className="absolute bottom-0 inset-x-0 z-30 pointer-events-none">
         {cur && (
-          <div onClick={() => setFull(true)} className="mx-2 mb-1 rounded-lg bg-[#212121] overflow-hidden">
-            <div className="flex items-center gap-3 p-2">
-              <img src={thumb(cur, 'mq')} className="w-10 h-10 rounded object-cover" />
-              <div className="flex-1 min-w-0"><div className="text-sm truncate">{cur.title}</div><div className="text-xs text-white/60 truncate">{cur.artist}</div></div>
-              <button onClick={(e) => { e.stopPropagation(); react('dislike') }} className="p-2"><ThumbsDown size={20} /></button>
-              <button onClick={(e) => { e.stopPropagation(); react('like') }} className="p-2"><ThumbsUp size={20} fill={isLiked(cur.ytId) ? '#fff' : 'none'} /></button>
-              <button onClick={(e) => { e.stopPropagation(); togglePlay() }} className="p-2">{playing ? <Pause size={24} fill="#fff" /> : <Play size={24} fill="#fff" />}</button>
-              <button onClick={(e) => { e.stopPropagation(); next() }} className="p-2 pr-1"><SkipForward size={22} fill="#fff" /></button>
+          <div
+            onClick={() => setFull(true)}
+            className="pointer-events-auto mx-2.5 mb-2 rounded-2xl border border-white/[0.1] overflow-hidden shadow-2xl transition-colors duration-500"
+            style={{ background: `linear-gradient(135deg, ${ambient.top}f2 0%, ${ambient.mid}f5 100%)` }}
+          >
+            <div className="flex items-center gap-2 p-2">
+              <img src={thumb(cur, 'mq')} alt="" className="w-11 h-11 rounded-lg object-cover shrink-0 shadow-md" />
+              <button
+                aria-label="Abrir player"
+                onClick={(e) => { e.stopPropagation(); setFull(true) }}
+                className="flex-1 min-w-0 text-left pr-1"
+              >
+                <div className="text-[13.5px] font-semibold leading-[1.2] line-clamp-2 text-white">{cur.title}</div>
+                <div className="text-[12px] text-white/65 truncate mt-0.5">{cur.artist}</div>
+              </button>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  aria-label="Não gostei"
+                  onClick={(e) => { e.stopPropagation(); react('dislike') }}
+                  className="pressable grid h-8 w-8 place-items-center rounded-full text-white/75 hover:bg-white/10 hover:text-white"
+                >
+                  <ThumbDownIcon size={17} />
+                </button>
+                <button
+                  aria-label={isLiked(cur.ytId) ? 'Remover curtida' : 'Gostei'}
+                  aria-pressed={isLiked(cur.ytId)}
+                  onClick={(e) => { e.stopPropagation(); react('like') }}
+                  className={`pressable grid h-8 w-8 place-items-center rounded-full hover:bg-white/10 ${isLiked(cur.ytId) ? 'text-[#ff4e6b]' : 'text-white/75 hover:text-white'}`}
+                >
+                  <ThumbUpIcon size={17} filled={isLiked(cur.ytId)} />
+                </button>
+                <button
+                  aria-label={playRequested ? 'Pausar' : 'Reproduzir'}
+                  onClick={(e) => { e.stopPropagation(); togglePlay() }}
+                  className="pressable mx-0.5 grid h-9 w-9 place-items-center rounded-full bg-white text-[#0a0a0c]"
+                >
+                  {playRequested ? <PauseIcon size={18} /> : <PlayIcon size={18} className="ml-0.5" />}
+                </button>
+                <button
+                  aria-label="Próxima faixa"
+                  onClick={(e) => { e.stopPropagation(); next() }}
+                  className="pressable grid h-8 w-8 place-items-center rounded-full text-white/85 hover:bg-white/10"
+                >
+                  <NextIcon size={18} />
+                </button>
+              </div>
             </div>
-            <div className="h-0.5 bg-white/20"><div className="h-full bg-white" style={{ width: pct + '%' }} /></div>
+            <div className="h-[2.5px] bg-white/15">
+              <div className="h-full bg-white transition-[width] duration-150" style={{ width: pct + '%' }} />
+            </div>
           </div>
         )}
-        <nav className="bg-[#030303] border-t border-white/10 pb-safe">
-          <div className="h-14 grid grid-cols-4">
-            {([['home', 'Início', Home], ['samples', 'Amostras', Clapperboard], ['explore', 'Explorar', Compass], ['library', 'Biblioteca', Library]] as const).map(([id, label, Icon]) => (
-              <button key={id} onClick={() => setTab(id)} className={`flex flex-col items-center justify-center gap-0.5 text-[10px] ${tab === id ? 'text-white' : 'text-white/60'}`}><Icon size={22} strokeWidth={tab === id ? 2.5 : 1.8} />{label}</button>))}
+
+        <nav className="pointer-events-auto bg-[#0c0c10]/95 backdrop-blur-xl border-t border-white/[0.07] pb-safe">
+          <div className="h-15 grid grid-cols-4">
+            {([
+              ['home', 'Início', HomeIcon],
+              ['samples', 'Amostras', SamplesIcon],
+              ['explore', 'Explorar', ExploreIcon],
+              ['library', 'Biblioteca', LibraryIcon],
+            ] as const).map(([id, label, Icon]) => {
+              const active = tab === id
+              return (
+                <button
+                  key={id}
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => setTab(id)}
+                  className={`pressable flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+                    active ? 'text-white' : 'text-white/50 hover:text-white/80'
+                  }`}
+                >
+                  <Icon size={22} filled={active} />
+                  <span>{label}</span>
+                </button>
+              )
+            })}
           </div>
         </nav>
       </div>
 
+      {/* Full-Screen Now Playing Sheet */}
       {full && cur && (
-        <div className="absolute inset-0 z-50 slide-up flex flex-col pt-safe pb-safe" style={{ background: 'linear-gradient(180deg,#3a1a22 0%,#121212 55%,#030303 100%)' }}>
-          <div className="h-14 px-4 flex items-center justify-between"><button onClick={() => { setFull(false); setPanel(null) }}><ChevronDown size={28} /></button>
-            <div className="flex bg-black/40 rounded-full p-1 text-xs"><span className="px-3 py-1 rounded-full bg-white/15">Música</span></div></div>
+        <div
+          role="dialog"
+          aria-label="Player"
+          onTouchStart={onPlayerTouchStart}
+          onTouchMove={onPlayerTouchMove}
+          onTouchEnd={onPlayerTouchEnd}
+          className="full-player absolute inset-0 z-50 slide-up flex flex-col pt-safe pb-safe transition-[background] duration-500"
+          style={{
+            background: `linear-gradient(180deg, ${ambient.top} 0%, ${ambient.mid} 48%, #0a0a0c 100%)`,
+            transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
+            transition: dragY > 0 ? 'none' : 'transform 260ms cubic-bezier(0.16, 1, 0.3, 1), background 500ms ease',
+          }}
+        >
+          <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2 shrink-0">
+            <button
+              aria-label="Fechar player"
+              onClick={closeFullPlayer}
+              className="pressable grid h-10 w-10 shrink-0 place-items-center rounded-full text-white/85 hover:bg-white/10"
+            >
+              <ChevronDownIcon size={24} />
+            </button>
+            <div className="flex items-center flex-nowrap rounded-full bg-black/35 border border-white/[0.08] p-1 text-[12px] font-medium">
+              <button
+                type="button"
+                onClick={() => setPanel(null)}
+                className={`whitespace-nowrap shrink-0 px-2.5 sm:px-3.5 py-1 rounded-full transition-colors ${!panel ? 'bg-white/15 text-white' : 'text-white/60 hover:text-white'}`}
+              >
+                Música
+              </button>
+              <button
+                type="button"
+                onClick={() => setPanel(panel === 'queue' ? null : 'queue')}
+                className={`whitespace-nowrap shrink-0 px-2.5 sm:px-3.5 py-1 rounded-full transition-colors inline-flex items-center gap-1 ${panel === 'queue' ? 'bg-white/15 text-white' : 'text-white/60 hover:text-white'}`}
+              >
+                <QueueIcon size={13} className="shrink-0" /> A seguir
+              </button>
+              <button
+                type="button"
+                onClick={() => setPanel(panel === 'lyrics' ? null : 'lyrics')}
+                className={`whitespace-nowrap shrink-0 px-2.5 sm:px-3.5 py-1 rounded-full transition-colors inline-flex items-center gap-1 ${panel === 'lyrics' ? 'bg-white/15 text-white' : 'text-white/60 hover:text-white'}`}
+              >
+                <LyricsIcon size={13} className="shrink-0" /> Letra
+              </button>
+            </div>
+            <div className="hidden sm:block w-10 shrink-0" aria-hidden="true" />
+          </div>
+
           {panel ? (
-            <div className="flex-1 overflow-y-auto no-scrollbar px-5">
-              {panel === 'lyrics' ? <p className="py-6 text-white/60">Letra indisponível para esta faixa.</p> :
-                <>{queue.slice(idx).map((t, i) => <Row key={t.id + i} t={t} active={i === 0} onPlay={() => setIdx(idx + i)}  />)}<div className="text-center text-xs text-white/40 py-4">Fila infinita — novos blocos são gerados automaticamente</div></>}
+            <div key={panel} className="tab-enter flex-1 overflow-y-auto no-scrollbar px-5">
+              {panel === 'lyrics' ? (
+                <Lyrics key={cur.ytId} track={cur} />
+              ) : (
+                <div className="py-2 -mx-2.5 space-y-0.5">
+                  {queue.slice(idx).map((t, i) => (
+                    <Row
+                      key={t.id + i}
+                      t={t}
+                      active={i === 0}
+                      playing={playRequested}
+                      onPlay={() => setIdx(idx + i)}
+                    />
+                  ))}
+                  <div className="text-center text-[12px] text-white/40 py-5">Fila infinita</div>
+                </div>
+              )}
             </div>
           ) : (
-            <div className="flex-1 flex items-center justify-center px-6"><img src={thumb(cur)} className="w-full aspect-square object-cover rounded-lg shadow-2xl" /></div>
+            <div className="player-art flex-1 min-h-0 flex items-center justify-center px-7 py-3">
+              <img
+                src={thumb(cur)}
+                alt=""
+                className="max-h-full max-w-full aspect-square object-cover rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.65)] transition-transform duration-500"
+                style={{
+                  transform: playRequested ? 'scale(1)' : 'scale(0.92)',
+                  transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                }}
+              />
+            </div>
           )}
-          <div className="px-6 pt-4">
-            <div className="flex items-center gap-3">
-              <div className="flex-1 min-w-0"><div className="text-2xl font-bold truncate">{cur.title}</div><div className="text-white/60 truncate">{cur.artist}</div></div>
-            </div>
-            <div className="flex gap-2 mt-3">
-              <button onClick={() => react('dislike')} className="h-9 px-4 rounded-full bg-white/10 flex items-center gap-2 text-sm"><ThumbsDown size={16} /> Não gostei</button>
-              <button onClick={() => react('like')} className={`h-9 px-4 rounded-full flex items-center gap-2 text-sm ${isLiked(cur.ytId) ? 'bg-white text-black' : 'bg-white/10'}`}><ThumbsUp size={16} fill={isLiked(cur.ytId) ? '#000' : 'none'} /> Gostei</button>
 
+          <div className="px-6 pt-3 pb-5 shrink-0">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[21px] font-bold tracking-[-0.02em] leading-[1.2] line-clamp-2 text-white">{cur.title}</div>
+                <div className="text-[15px] text-white/65 truncate mt-0.5">{cur.artist}</div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={() => react('dislike')}
+                  aria-label="Não gostei"
+                  className="pressable grid h-10 w-10 place-items-center rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-white/80"
+                >
+                  <ThumbDownIcon size={19} />
+                </button>
+                <button
+                  onClick={() => react('like')}
+                  aria-label={isLiked(cur.ytId) ? 'Remover curtida' : 'Gostei'}
+                  aria-pressed={isLiked(cur.ytId)}
+                  className={`pressable grid h-10 w-10 place-items-center rounded-full transition-colors ${
+                    isLiked(cur.ytId)
+                      ? 'bg-[#ff4e6b]/20 text-[#ff4e6b]'
+                      : 'bg-white/[0.08] hover:bg-white/[0.15] text-white/85'
+                  }`}
+                >
+                  <ThumbUpIcon size={19} filled={isLiked(cur.ytId)} />
+                </button>
+              </div>
             </div>
-            <input type="range" className="yt w-full mt-5" min={0} max={dur || 1} step={0.5} value={time} style={{ ['--p' as string]: pct + '%' }} onChange={(e) => { if (audio.current) audio.current.currentTime = +e.target.value }} />
-            <div className="flex justify-between text-xs text-white/50 mt-1"><span>{fmt(time)}</span><span className="truncate mx-2 text-emerald-300/70">{source}</span><span>{fmt(dur || cur.dur)}</span></div>
-            <div className="flex items-center justify-between mt-3">
-              <button onClick={prev}><SkipBack size={32} fill="#fff" /></button>
-              <button onClick={() => togglePlay()} className="w-[72px] h-[72px] rounded-full bg-white grid place-items-center">{playing ? <Pause size={32} fill="#000" color="#000" /> : <Play size={32} fill="#000" color="#000" className="ml-1" />}</button>
-              <button onClick={next}><SkipForward size={32} fill="#fff" /></button>
-            </div>
-            {desktop && <div className="mt-3 flex justify-center">
-              <DesktopVolume value={volume} onChange={setVolume} />
-            </div>}
-            <div className="flex justify-around mt-5 mb-3 text-sm font-medium">
-              {(['queue', 'lyrics'] as const).map((p) => <button key={p} onClick={() => setPanel(panel === p ? null : p)} className={`flex items-center gap-1.5 ${panel === p ? 'text-white' : 'text-white/50'}`}>{p === 'queue' ? <><ListMusic size={16} /> A seguir</> : 'Letra'}</button>)}
 
+            <div className="mt-5">
+              <input
+                type="range"
+                aria-label="Posição na música"
+                className="seek-slider w-full"
+                min={0}
+                max={dur || 1}
+                step={0.5}
+                value={time}
+                style={{ ['--p' as string]: pct + '%' }}
+                onChange={(e) => { if (audio.current) audio.current.currentTime = +e.target.value }}
+              />
+              <div className="flex items-center justify-between text-[12px] tabular-nums text-white/50 mt-1.5">
+                <span>{fmt(time)}</span>
+                <span className="truncate mx-3 text-white/45">{source}</span>
+                <span>{fmt(dur || cur.dur)}</span>
+              </div>
             </div>
+
+            <div className="flex items-center justify-center gap-8 mt-4">
+              <button
+                aria-label="Faixa anterior"
+                onClick={prev}
+                className="pressable grid h-12 w-12 place-items-center rounded-full text-white/90 hover:bg-white/10"
+              >
+                <PrevIcon size={28} />
+              </button>
+              <button
+                aria-label={playRequested ? 'Pausar' : 'Reproduzir'}
+                onClick={() => togglePlay()}
+                className="pressable w-[68px] h-[68px] rounded-full bg-white text-[#0a0a0c] grid place-items-center shadow-xl hover:scale-[1.03]"
+              >
+                {playRequested ? <PauseIcon size={28} /> : <PlayIcon size={28} className="ml-1" />}
+              </button>
+              <button
+                aria-label="Próxima faixa"
+                onClick={next}
+                className="pressable grid h-12 w-12 place-items-center rounded-full text-white/90 hover:bg-white/10"
+              >
+                <NextIcon size={28} />
+              </button>
+            </div>
+
+            {desktop && (
+              <div className="mt-4 flex justify-center">
+                <DesktopVolume value={volume} onChange={setVolume} />
+              </div>
+            )}
           </div>
         </div>
       )}

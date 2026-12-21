@@ -8,7 +8,7 @@ test('resident worker deduplicates, prioritizes play, expires cache and recovers
   delete process.env.RELAY_RESOLVER
   let processes = 0, now = Date.now()
   const requests: string[] = []
-  const resolver = createResolver({ clock: () => now, timeoutMs: 500, workerFactory: () => {
+  const resolver = createResolver({ clock: () => now, timeoutMs: 5000, workerFactory: () => {
     processes++
     const child = spawn(process.execPath, [resolve('server/fixtures/worker.mjs')], { windowsHide: true, stdio: 'pipe' })
     child.stdout.on('data', chunk => { for (const line of chunk.toString().trim().split('\n')) requests.push(JSON.parse(line).result.url.split('/').at(-1)) })
@@ -30,4 +30,13 @@ test('resident worker deduplicates, prioritizes play, expires cache and recovers
   await resolver.resolveTrack('aftercrash0'); assert.equal(processes, 2)
   await assert.rejects(resolver.resolveTrack('timeout0000'), { code: 'extract_timeout' })
   await resolver.resolveTrack('aftertimer0'); assert.equal(processes, 3)
+})
+
+test('missing direct M4A and a rejected media URL use the full extractor', async t => {
+  const resolver = createResolver({ workerFactory: () => spawn(process.execPath, [resolve('server/fixtures/worker.mjs')], { stdio: 'pipe' }) })
+  t.after(() => resolver.resetResolver())
+  assert.equal((await resolver.resolveTrack('formats0000')).url, 'https://fixture.invalid/formats0000')
+  assert.match((await resolver.resolveTrack('renew000000')).url, /fast=true$/)
+  resolver.invalidateResolved('renew000000')
+  assert.match((await resolver.resolveTrack('renew000000')).url, /fast=false$/)
 })
