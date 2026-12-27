@@ -96,7 +96,7 @@ jobs:
             VARIANT="Debug"
             APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           fi
-          bash android/gradlew -p android "-PstormusicChannel=$CHANNEL" "assemble$VARIANT"
+          bash android/gradlew -p android --stacktrace "-PstormusicChannel=$CHANNEL" "assemble$VARIANT"
           cp "$APK_PATH" "Stormusic-${CHANNEL}.apk"
           echo "apk=Stormusic-${CHANNEL}.apk" >> "$GITHUB_OUTPUT"
 
