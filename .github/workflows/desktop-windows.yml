@@ -2,7 +2,7 @@ name: Stormusic Windows
 
 on:
   push:
-    branches: [phone-dist]
+    branches: [phone-dist, beta]
     paths:
       - .github/workflows/desktop-windows.yml
       - desktop/**
@@ -12,17 +12,44 @@ on:
       - index.html
       - package*.json
       - vite.config.ts
+      - RELEASE_NOTES.md
   workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Canal de publicação'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - beta
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   windows:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4507dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 20
+
+      - name: Determinar canal
+        id: channel
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ch = "${{ github.event.inputs.channel }}"
+          } elseif ("${{ github.ref_name }}" -eq "beta") {
+            $ch = "beta"
+          } else {
+            $ch = "stable"
+          }
+          "name=$ch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=channel-$ch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -30,9 +57,28 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             desktop/package-lock.json
+
       - run: npm ci
       - run: npm ci --prefix desktop
       - run: npm --prefix desktop test
+
+      - name: Aplicar canal no pacote Desktop
+        shell: pwsh
+        env:
+          CHANNEL: ${{ steps.channel.outputs.name }}
+          SHA: ${{ github.sha }}
+        run: |
+          @'
+          const fs = require('fs');
+          const p = 'desktop/package.json';
+          const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
+          pkg.stormusicChannel = process.env.CHANNEL;
+          if (process.env.CHANNEL === 'beta' && !pkg.version.includes('beta')) {
+            pkg.version = pkg.version + '-beta.' + process.env.SHA.slice(0, 7);
+          }
+          fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
+          '@ | node
+
       - run: npm run package:desktop
       - run: npm --prefix desktop run test:windows
       - name: Abrir o executável portátil
@@ -59,16 +105,117 @@ jobs:
             }
             if (!$launcher.WaitForExit(15000)) { Stop-Process -Id $launcher.Id }
           }
-      - name: Gerar SHA-256
-        working-directory: desktop/build/windows
+
+      - name: Gerar SHA-256 e desktop-manifest.json
+        id: manifest
+        shell: pwsh
+        env:
+          CHANNEL: ${{ steps.channel.outputs.name }}
+          TAG: ${{ steps.channel.outputs.tag }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          $file = 'Stormusic-Windows-x64.exe'
-          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $file" | Out-File -Encoding ascii "${file}.sha256"
+          $srcExe = 'desktop/build/windows/Stormusic-Windows-x64.exe'
+          $channelExe = "Stormusic-Windows-$($env:CHANNEL)-x64.exe"
+          Copy-Item $srcExe "desktop/build/windows/$channelExe" -Force
+          $hash = (Get-FileHash $srcExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Stormusic-Windows-x64.exe" | Out-File -Encoding ascii 'desktop/build/windows/Stormusic-Windows-x64.exe.sha256'
+          "$hash  $channelExe" | Out-File -Encoding ascii "desktop/build/windows/${channelExe}.sha256"
+
+          @'
+          const fs = require('fs');
+          const { execSync } = require('child_process');
+          const channel = process.env.CHANNEL;
+          const tag = process.env.TAG;
+          const repo = process.env.REPO;
+          const sha = process.env.SHA.slice(0, 7);
+          const pkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
+          const exeName = 'Stormusic-Windows-' + channel + '-x64.exe';
+          const exePath = 'desktop/build/windows/' + exeName;
+          const size = fs.statSync(exePath).size;
+          const hash = fs.readFileSync(exePath + '.sha256', 'utf8').trim().split(/\s+/)[0];
+
+          let title = 'Stormusic ' + pkg.version;
+          const notes = [];
+          if (fs.existsSync('RELEASE_NOTES.md')) {
+            const lines = fs.readFileSync('RELEASE_NOTES.md', 'utf8').split(/\r?\n/);
+            let inside = false;
+            for (const line of lines) {
+              if (line.startsWith('## ')) {
+                if (inside) break;
+                inside = true;
+                const heading = line.slice(3).trim();
+                const parts = heading.split(/\s+[—-]\s+/);
+                if (parts.length >= 2 && parts[1].trim()) title = parts[1].trim();
+                continue;
+              }
+              if (inside) {
+                const s = line.trim();
+                if (/^[-*•]\s+/.test(s)) notes.push(s.replace(/^[-*•]\s+/, '').trim());
+              }
+            }
+          }
+          if (!notes.length) {
+            const log = execSync('git log -n 5 --pretty=format:%s', { encoding: 'utf8' });
+            for (const l of log.split(/\r?\n/)) if (l.trim()) notes.push(l.trim());
+          }
+
+          const manifest = {
+            channel,
+            version: pkg.version,
+            versionCode: Number(pkg.stormusicVersionCode) || 0,
+            commit: sha,
+            publishedAt: new Date().toISOString(),
+            title,
+            notes: notes.slice(0, 12),
+            exeUrl: 'https://github.com/' + repo + '/releases/download/' + tag + '/' + exeName,
+            exeSize: size,
+            exeSha256: hash,
+            releaseUrl: 'https://github.com/' + repo + '/releases/tag/' + tag,
+          };
+          fs.writeFileSync('desktop/build/windows/desktop-manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+          const body = [
+            '### ' + title + ' (v' + pkg.version + ' • canal ' + channel + ')',
+            '',
+            ...notes.slice(0, 12).map(n => '- ' + n),
+            '',
+            '<!-- versionCode: ' + manifest.versionCode + ' -->',
+          ].join('\n') + '\n';
+          fs.writeFileSync('desktop/build/windows/release-body.md', body);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'exe=' + exePath + '\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'sha=' + exePath + '.sha256\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'title=Stormusic ' + pkg.version + ' (' + (channel === 'beta' ? 'Beta' : 'Estável') + ')\n');
+          '@ | node
+
+      - name: Publicar executável e desktop-manifest.json na release do canal
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.channel.outputs.tag }}
+          CHANNEL: ${{ steps.channel.outputs.name }}
+          EXE: ${{ steps.manifest.outputs.exe }}
+          SHA_FILE: ${{ steps.manifest.outputs.sha }}
+          TITLE: ${{ steps.manifest.outputs.title }}
+        run: |
+          $exists = $true
+          gh release view "$env:TAG" 2>$null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload "$env:TAG" "$env:EXE" "$env:SHA_FILE" desktop/build/windows/desktop-manifest.json --clobber
+          } else {
+            $argsList = @('release', 'create', $env:TAG, $env:EXE, $env:SHA_FILE, 'desktop/build/windows/desktop-manifest.json', '--title', $env:TITLE, '--notes-file', 'desktop/build/windows/release-body.md')
+            if ($env:CHANNEL -eq 'beta') { $argsList += '--prerelease' }
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) {
+              gh release upload "$env:TAG" "$env:EXE" "$env:SHA_FILE" desktop/build/windows/desktop-manifest.json --clobber
+            }
+          }
+
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: Stormusic-Windows-x64
           path: |
             desktop/build/windows/Stormusic-Windows-x64.exe
             desktop/build/windows/Stormusic-Windows-x64.exe.sha256
+            desktop/build/windows/desktop-manifest.json
           if-no-files-found: error

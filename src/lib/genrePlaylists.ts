@@ -252,6 +252,22 @@ export async function loadGenrePlaylist(
   return work
 }
 
+export function purgeUnplayableFromGenrePlaylists(ids: string[], now = Date.now()) {
+  if (!ids.length) return
+  const bad = new Set(ids)
+  const day = localDayKey(now)
+  const store = loadStore(day)
+  let dirty = false
+  for (const entry of Object.values(store.byGenre)) {
+    const filtered = entry.tracks.filter(t => !bad.has(t.ytId))
+    if (filtered.length !== entry.tracks.length) {
+      entry.tracks = filtered
+      dirty = true
+    }
+  }
+  if (dirty) saveStore(store)
+}
+
 /** Synchronous read of today's rotating playlist for any genre (respecting repeat policy & dislikes). */
 export function getGenrePlaylist(
   genreId: string,

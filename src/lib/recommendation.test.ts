@@ -108,3 +108,30 @@ test('daily genre rotation is deterministic within a day and rotates across cale
   )
   assert.ok(queriesAcrossWeek.size >= 3, 'genre search queries should rotate across days')
 })
+
+test('likedTracks preserves all liked songs regardless of removed downloads or quarantine', async t => {
+  const map = new Map<string, string>()
+  const prevStorage = globalThis.localStorage
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v) },
+      removeItem: (k: string) => { map.delete(k) },
+    },
+  })
+  t.after(() => { Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage }) })
+
+  const { likedTracks, record, reloadTaste } = await import('./taste.ts')
+  const { markUnplayable, rememberRemovedDownloads } = await import('./listeningPolicy.ts')
+  reloadTaste()
+  const likedA = makeTrack('likedtrack1', 'Minha Curtida 1', 'Artista A')
+  const likedB = makeTrack('likedtrack2', 'Minha Curtida 2', 'Artista B')
+  record(likedA, 'like', 1000)
+  record(likedB, 'like', 2000)
+  rememberRemovedDownloads([likedA.ytId])
+  markUnplayable(likedB.ytId)
+
+  const ids = likedTracks().map(track => track.ytId)
+  assert.deepEqual(ids, [likedB.ytId, likedA.ytId])
+})

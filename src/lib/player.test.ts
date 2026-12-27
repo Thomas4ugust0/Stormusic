@@ -105,3 +105,60 @@ test('enabling and disabling effects mid-track preserves playback, position and 
   assert.equal(player.effects.level[player.active].gain.value, 1)
   assert.equal(player.effects.timer, undefined)
 })
+
+test('player silently retries transient failures and delegates permanent failures without stopping or warning', async t => {
+  Object.assign(globalThis, { Audio: FakeAudio })
+  const warnings: string[] = []
+  const failed: { id: string; permanent: boolean }[] = []
+  const preparedFailed: string[] = []
+  const player = new Player({
+    state: () => {},
+    time: () => {},
+    source: () => {},
+    ended: () => {},
+    warning: message => warnings.push(message),
+    trackFailed: (id, _message, permanent) => failed.push({ id, permanent }),
+    prepareFailed: id => preparedFailed.push(id),
+  })
+  t.after(() => player.destroy())
+
+  // 1. Transient resolve error retries automatically with forceRefresh = true and plays cleanly
+  player.intent(true)
+  let resolveAttempts = 0
+  await player.load('transient01', async (forceRefresh) => {
+    resolveAttempts++
+    if (!forceRefresh) throw new Error('Conexão temporariamente instável')
+    return source('recovered-url')
+  })
+  assert.equal(resolveAttempts, 2)
+  assert.equal(player.state.status, 'playing')
+  assert.equal(player.audio.src, 'recovered-url')
+  assert.deepEqual(warnings, [])
+  assert.deepEqual(failed, [])
+
+  // 2. Media element onerror silently refreshes once and continues playing
+  const audio = player.audio as unknown as FakeAudio & { onerror?: () => void }
+  resolveAttempts = 0
+  let refreshedUrl = 'refreshed-media-url'
+  await player.load('mediaerr001', async (forceRefresh) => {
+    resolveAttempts++
+    return source(forceRefresh ? refreshedUrl : 'stale-url')
+  })
+  assert.equal(resolveAttempts, 1)
+  ;(player.audio as unknown as { onerror?: () => void }).onerror?.()
+  await new Promise(done => setImmediate(done))
+  assert.equal(resolveAttempts, 2)
+  assert.equal(player.audio.src, refreshedUrl)
+  assert.equal(player.state.status, 'playing')
+  assert.deepEqual(warnings, [])
+
+  // 3. Permanent failure keeps wantPlay=true, emits no warning, and delegates to trackFailed
+  await player.load('permanent01', async () => { throw new Error('Faixa indisponível.') })
+  assert.equal(player.state.wantPlay, true)
+  assert.deepEqual(warnings, [])
+  assert.deepEqual(failed, [{ id: 'permanent01', permanent: true }])
+
+  // 4. prepare() proactively flags permanently unavailable upcoming tracks
+  await player.prepare('brokennext1', async () => { throw new Error('Faixa privada ou indisponível.') })
+  assert.deepEqual(preparedFailed, ['brokennext1'])
+})

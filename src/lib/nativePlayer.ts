@@ -10,6 +10,7 @@ export type NativeSnapshot = {
   status: PlayerState['status']; wantPlay: boolean; trackId: string; position: number; duration: number
   tracks: Track[]; index: number; ended: boolean; error: string; commandError?: string
   playShortcutId?: number
+  unplayableIds?: string[]
   history: Record<string, { at: number; startedAt: number; seconds: number; track: Track }>
 }
 declare global { interface Window { StormusicNative?: { postMessage: (value: string) => void } } }
@@ -54,6 +55,7 @@ export class NativePlayer {
   mutation = 0
   pollGeneration = 0
   sent = 0
+  lastError = ''
   timer: ReturnType<typeof setTimeout> | undefined
   onSnapshot: (snapshot: NativeSnapshot) => void
   visibility = () => { if (!document.hidden) { clearTimeout(this.timer); void this.poll() } }
@@ -90,10 +92,14 @@ export class NativePlayer {
       if (changed) this.hooks.source({ source: 'Player Android', url: '', duration: snapshot.duration })
       // Listening history comes from the service, including time while JS was suspended.
       this.hooks.time(snapshot.position, snapshot.duration)
-      if (snapshot.error) this.hooks.warning(snapshot.error)
+      if (snapshot.error && snapshot.error !== this.lastError) {
+        this.lastError = snapshot.error
+      } else if (!snapshot.error) {
+        this.lastError = ''
+      }
       if (finished) this.hooks.ended()
-    } catch (error) {
-      if (!this.disposed) this.hooks.warning(error instanceof Error ? error.message : 'Falha no player Android.')
+    } catch {
+      /* Service errors recover automatically on next command/poll without disrupting the user. */
     }
   }
   async poll() {
@@ -122,7 +128,8 @@ export class NativePlayer {
     if (!defer && (this.state.trackId || this.pendingTrack)) void this.command({ type: play ? 'play' : 'pause' })
   }
   async load(id: string, _resolve: unknown) {
-    if (this.state.trackId === id || this.pendingTrack === id) return
+    if (this.pendingTrack === id) return
+    if (this.state.trackId === id && this.state.status !== 'error' && !this.ended) return
     this.pendingTrack = id
     await this.command({ type: 'queue', tracks: this.tracks, selected: id, play: this.state.wantPlay, repeatDays: getRepeatDays() })
     if (this.pendingTrack === id) this.pendingTrack = ''

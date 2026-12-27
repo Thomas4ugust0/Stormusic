@@ -1,7 +1,7 @@
 import type { Track } from './data'
 import { localRequest } from './stream'
 export type LibraryTrack = { id: string; title: string; artist: string; album: string; duration: number; status: 'queued' | 'resolving' | 'downloading' | 'done' | 'failed'; bytes: number; total: number; percent: number; attempts: number; error: string | null; updatedAt: number; cleanupEligible?: boolean }
-export type Library = { removedIds?: string[]; tracks: LibraryTrack[]; summary: { done: number; total: number; failed: number; bytes: number; minutes: number; etaSec: number | null; running: boolean; currentId: string | null; nextRunAt: number; windowEndAt: number; lastRunAt: number; lastRunStatus: string; pauseUntil: number } }
+export type Library = { removedIds?: string[]; unplayableIds?: string[]; tracks: LibraryTrack[]; summary: { done: number; total: number; failed: number; bytes: number; minutes: number; etaSec: number | null; running: boolean; currentId: string | null; nextRunAt: number; windowEndAt: number; lastRunAt: number; lastRunStatus: string; pauseUntil: number } }
 export async function libraryRequest(path = '', method = 'GET', body?: unknown) {
   return localRequest('/api/v1/library' + path, { method, headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, 10000)
 }

@@ -272,18 +272,33 @@ async function run(ytId: string, idx: number, live: boolean, onStatus?: (s: stri
 
 export let lastAudioFlowError = ''
 
-export function resolveAudio(ytId: string, idx: number, live: boolean, onStatus?: (s: string) => void, purpose: RequestPurpose = 'play'): Promise<Resolved> {
+export function resolveAudio(ytId: string, idx: number, live: boolean, onStatus?: (s: string) => void, purpose: RequestPurpose = 'play', forceRefresh = false): Promise<Resolved> {
   const key = ytId + live
+  if (forceRefresh) invalidate(ytId)
   const hit = cache.get(key); if (hit && getMode() !== 'local') return Promise.resolve(hit)
   if (!inflight.has(key)) inflight.set(key, run(ytId, idx, live, onStatus, purpose).then((r) => { if (r.real || !live) cache.set(key, r); return r }).finally(() => { inflight.delete(key) }))
   return inflight.get(key)!
 }
 
-// Warm the next tracks so skips are instant.
-export const prefetch = (ids: { ytId: string; idx: number }[], live: boolean) => {
-  if (!ids.length) return
-  if (getMode() === 'local') { void localRequest('/api/v1/prefetch', { method: 'POST', headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: ids.slice(0, 5).map(t => t.ytId) }) }, 10000).catch(() => {}); return }
+// Warm the next tracks so skips are instant and permanently broken tracks are pruned early.
+export const prefetch = async (ids: { ytId: string; idx: number }[], live: boolean): Promise<string[]> => {
+  if (!ids.length) return []
+  if (getMode() === 'local') {
+    try {
+      const response = await localRequest('/api/v1/prefetch', {
+        method: 'POST',
+        headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ids.slice(0, 5).map(t => t.ytId) }),
+      }, 30000)
+      if (response.status === 200) {
+        const body = await response.json().catch(() => null)
+        if (Array.isArray(body?.unplayableIds)) return body.unplayableIds
+      }
+    } catch { /* background warm-up never disrupts playback */ }
+    return []
+  }
   ids.forEach(t => void resolveAudio(t.ytId, t.idx, live, undefined, 'prefetch').catch(() => {}))
+  return []
 }
 export const invalidate = (ytId: string) => {
   const r = cache.get(ytId + true)

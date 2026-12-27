@@ -86,12 +86,27 @@ export function record(t: Track, k: Signal, now = Date.now()) {
   if (k === 'listen' || k === 'skip') store.playedAt[t.ytId] = now
   const event: Ev = { y: t.ytId, k, at: now }
   store.ev.push(event)
-  const dropped = store.ev.slice(0, Math.max(0, store.ev.length - 3000))
-  if (store.ev.length > 3000) store.ev = store.ev.slice(-3000)
+  let dropped: Ev[] = []
+  if (store.ev.length > 3000) {
+    // Always preserve the latest explicit vote per track when trimming listening history.
+    const latestVoteIndex = new Map<string, number>()
+    for (let i = 0; i < store.ev.length; i++) {
+      const ev = store.ev[i]
+      if (ev.k === 'like' || ev.k === 'dislike' || ev.k === 'unlike') latestVoteIndex.set(ev.y, i)
+    }
+    const pinned = new Set(latestVoteIndex.values())
+    const cutoff = store.ev.length - 3000
+    const kept: Ev[] = []
+    for (let i = 0; i < store.ev.length; i++) {
+      if (i >= cutoff || pinned.has(i)) kept.push(store.ev[i])
+      else dropped.push(store.ev[i])
+    }
+    store.ev = kept
+  }
   save()
   return () => {
     if (!store.ev.includes(event)) return
-    store.ev = [...dropped, ...store.ev.filter(e => e !== event)].slice(-3000)
+    store.ev = [...dropped, ...store.ev.filter(e => e !== event)]
     save()
   }
 }
@@ -183,7 +198,11 @@ export const model = (profile: Profile | null, now = Date.now()) => {
 export const isLiked = (ytId: string) => { let v: Signal | undefined; for (const e of store.ev) if (e.y === ytId && (e.k === 'like' || e.k === 'dislike' || e.k === 'unlike')) v = e.k; return v === 'like' }
 export function likedTracks(): Track[] {
   const m = model(null)
-  return [...m.vote].filter(([, v]) => v === 'like').map(([y]) => toTrack(y)).filter((t): t is Track => !!t).reverse()
+  return [...m.vote]
+    .filter(([, v]) => v === 'like')
+    .map(([y]) => toTrack(y))
+    .filter((t): t is Track => !!t)
+    .reverse()
 }
 export const stats = () => { const m = model(null); return { signals: store.ev.length, liked: [...m.vote.values()].filter((v) => v === 'like').length, artists: [...m.artist.values()].filter((v) => v > 0.5).length } }
 
@@ -350,7 +369,7 @@ export function blendCandidates(
 
   // Re-surface validated favourites outside the repeat window as comfort anchors.
   for (const [y, sc] of m.track) {
-    if (isDownloadRemoved(y) || sc < 1 || m.recent.has(y) || avoid.ids.has(y) || pool.has(y) || m.vote.get(y) === 'dislike') continue
+    if (isDownloadRemoved(y) || isUnplayable(y) || sc < 1 || m.recent.has(y) || avoid.ids.has(y) || pool.has(y) || m.vote.get(y) === 'dislike') continue
     const t = toTrack(y)
     if (t && !banned.some(b => sameSong(b, titleKey(t.title)))) {
       comfort.push({ t, s: 0.4 + Math.min(sc, 6) * 0.25 + jitter() * 0.6 })

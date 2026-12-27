@@ -65,8 +65,13 @@ public final class PlaybackService extends MediaLibraryService {
     private static final String RESUME = "stormusic:resume";
     private static final String DOWNLOAD_PREFIX = "stormusic:offline:";
 
+    private static final int MAX_CONSECUTIVE_FAILURES = 6;
+    private static final int STALL_TIMEOUT_TICKS = 12;
+
     private ExoPlayer player;
     private final Set<String> refreshAudio = ConcurrentHashMap.newKeySet();
+    private final Set<String> retriedTracks = new HashSet<>();
+    private final Set<String> reportedUnplayable = ConcurrentHashMap.newKeySet();
     private MediaLibrarySession session;
     private SharedPreferences saved;
     private NativeFeedback feedback;
@@ -79,6 +84,8 @@ public final class PlaybackService extends MediaLibraryService {
     private double listened;
     private long startedAt;
     private int ticks;
+    private int stalledTicks;
+    private int consecutiveFailures;
     private boolean finishedTrack;
     private boolean skippedToEnd;
     private final ExecutorService libraryExecutor = Executors.newSingleThreadExecutor();
@@ -132,8 +139,10 @@ public final class PlaybackService extends MediaLibraryService {
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) finishTrack();
                 finishedTrack = false;
                 skippedToEnd = false;
+                stalledTicks = 0;
                 measuredId = item == null ? "" : item.mediaId; listened = 0; startedAt = System.currentTimeMillis(); lastPosition = player.getCurrentPosition();
                 error = ""; updateButtons(); persist();
+                prefetchUpcoming();
                 if (session != null) {
                     if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) notifyQueueChanged();
                     session.notifyChildrenChanged(RECENT, item == null ? 0 : 1, null);
@@ -146,26 +155,44 @@ public final class PlaybackService extends MediaLibraryService {
                 }
             }
             @Override public void onPlaybackStateChanged(int state) {
-                if (state == Player.STATE_ENDED) finishTrack();
+                if (state == Player.STATE_READY) {
+                    consecutiveFailures = 0;
+                    stalledTicks = 0;
+                    error = "";
+                    MediaItem current = player.getCurrentMediaItem();
+                    if (current != null) retriedTracks.remove(current.mediaId);
+                } else if (state == Player.STATE_ENDED) {
+                    stalledTicks = 0;
+                    finishTrack();
+                }
+            }
+            @Override public void onIsPlayingChanged(boolean isPlaying) {
+                if (isPlaying) {
+                    consecutiveFailures = 0;
+                    stalledTicks = 0;
+                    error = "";
+                }
             }
             @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
                     Player.PositionInfo newPosition, int reason) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) persist();
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    stalledTicks = 0;
+                    persist();
+                }
             }
             @Override public void onPlayerError(PlaybackException failure) {
                 String id = player.getCurrentMediaItem() == null ? null : player.getCurrentMediaItem().mediaId;
-                if (id != null) refreshAudio.add(id);
-                if (offline && player.getPlayWhenReady()) {
-                    recoverOfflinePlayback = true;
-                    refreshDownloads();
-                    return;
-                }
-                error = "Falha no áudio. Confira a conexão e toque em reproduzir para tentar novamente.";
-                player.pause(); persist();
+                int index = player.getCurrentMediaItemIndex();
+                recoverFromTrackFailure(id, index, isPermanentFailure(failure));
             }
             @Override public void onPlayWhenReadyChanged(boolean ready, int reason) {
-                if (ready) error = "";
-                else recoverOfflinePlayback = false;
+                if (ready) {
+                    error = "";
+                    stalledTicks = 0;
+                } else {
+                    recoverOfflinePlayback = false;
+                    stalledTicks = 0;
+                }
                 persist();
             }
         });
@@ -178,9 +205,135 @@ public final class PlaybackService extends MediaLibraryService {
             .build();
         connectivity = getSystemService(ConnectivityManager.class);
         offline = !hasInternet();
-        connectivity.registerDefaultNetworkCallback(networkCallback, handler);
+        if (connectivity != null) {
+            try { connectivity.registerDefaultNetworkCallback(networkCallback, handler); }
+            catch (Exception ignored) { }
+        }
+        syncUnplayableFromEngine();
         refreshDownloads();
         handler.post(tick);
+    }
+
+    private static boolean isPermanentFailure(Throwable failure) {
+        if (failure instanceof PlaybackException playback) {
+            int code = playback.errorCode;
+            if (code == PlaybackException.ERROR_CODE_DECODING_FAILED
+                    || code == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                    || code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                    || code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                    || code == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND) {
+                return true;
+            }
+        }
+        Throwable cause = failure;
+        for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
+            if (cause instanceof LocalEngine.TrackUnavailableException) return true;
+        }
+        return false;
+    }
+
+    private void syncUnplayableFromEngine() {
+        try {
+            libraryExecutor.execute(() -> {
+                JSONArray ids = LocalEngine.unplayableIds(this);
+                for (int i = 0; i < ids.length(); i++) {
+                    String id = ids.optString(i);
+                    if (id.matches("[A-Za-z0-9_-]{11}")) reportedUnplayable.add(id);
+                }
+            });
+        } catch (RejectedExecutionException ignored) { }
+    }
+
+    private void prefetchUpcoming() {
+        if (offline || session == null || player == null) return;
+        int current = player.getCurrentMediaItemIndex();
+        if (current < 0) return;
+        List<String> upcoming = new ArrayList<>(2);
+        for (int i = current + 1; i < player.getMediaItemCount() && upcoming.size() < 2; i++) {
+            String id = player.getMediaItemAt(i).mediaId;
+            if (!reportedUnplayable.contains(id)) upcoming.add(id);
+        }
+        if (upcoming.isEmpty()) return;
+        LocalEngine.prefetchExecutor().execute(() -> {
+            JSONArray failed = LocalEngine.prefetch(this, upcoming);
+            if (failed.length() == 0) return;
+            List<String> badIds = new ArrayList<>(failed.length());
+            for (int i = 0; i < failed.length(); i++) {
+                String bad = failed.optString(i);
+                if (bad.matches("[A-Za-z0-9_-]{11}")) {
+                    reportedUnplayable.add(bad);
+                    badIds.add(bad);
+                }
+            }
+            if (badIds.isEmpty()) return;
+            handler.post(() -> {
+                if (session == null || player == null) return;
+                int playingIndex = player.getCurrentMediaItemIndex();
+                for (int i = player.getMediaItemCount() - 1; i > playingIndex; i--) {
+                    if (badIds.contains(player.getMediaItemAt(i).mediaId)) {
+                        player.removeMediaItem(i);
+                    }
+                }
+            });
+        });
+    }
+
+    private void recoverFromTrackFailure(String id, int index, boolean permanent) {
+        error = "";
+        stalledTicks = 0;
+        boolean wantPlay = player.getPlayWhenReady();
+        if (offline || !hasInternet()) {
+            if (wantPlay) {
+                recoverOfflinePlayback = true;
+                refreshDownloads();
+            } else {
+                player.pause();
+                persist();
+            }
+            return;
+        }
+        if (!permanent && id != null && !retriedTracks.contains(id)) {
+            retriedTracks.add(id);
+            refreshAudio.add(id);
+            long pos = Math.max(0, player.getCurrentPosition());
+            if (index >= 0 && index < player.getMediaItemCount()) player.seekTo(index, pos);
+            player.prepare();
+            player.setPlayWhenReady(wantPlay);
+            persist();
+            return;
+        }
+        consecutiveFailures++;
+        if (id != null) {
+            retriedTracks.remove(id);
+            if (permanent) {
+                reportedUnplayable.add(id);
+                try { libraryExecutor.execute(() -> LocalEngine.markUnplayable(this, id)); }
+                catch (RejectedExecutionException ignored) { }
+            }
+        }
+        int removeAt = (index >= 0 && index < player.getMediaItemCount()
+            && id != null && id.equals(player.getMediaItemAt(index).mediaId))
+            ? index : (id == null ? -1 : indexOf(playlist(), id));
+        if (removeAt >= 0 && removeAt < player.getMediaItemCount()) {
+            player.removeMediaItem(removeAt);
+        }
+        int remaining = player.getMediaItemCount();
+        if (wantPlay && consecutiveFailures < MAX_CONSECUTIVE_FAILURES && remaining > 0) {
+            int nextIndex = removeAt >= 0 ? removeAt : Math.max(0, player.getCurrentMediaItemIndex());
+            if (nextIndex < remaining) {
+                player.seekTo(nextIndex, 0);
+                player.prepare();
+                player.setPlayWhenReady(true);
+            } else {
+                player.pause();
+            }
+        } else if (wantPlay && consecutiveFailures >= MAX_CONSECUTIVE_FAILURES && !downloads.isEmpty()) {
+            recoverOfflinePlayback = true;
+            reconcileOfflineQueue();
+        } else {
+            player.pause();
+        }
+        persist();
     }
 
     private MediaSession.MediaItemsWithStartPosition restoreQueue() {
@@ -389,6 +542,7 @@ public final class PlaybackService extends MediaLibraryService {
     }
 
     private boolean hasInternet() {
+        if (connectivity == null) return true;
         Network network = connectivity.getActiveNetwork();
         NetworkCapabilities capabilities = network == null ? null : connectivity.getNetworkCapabilities(network);
         return capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
@@ -468,7 +622,6 @@ public final class PlaybackService extends MediaLibraryService {
                 player.prepare();
             }
             if (failed && player.getPlayWhenReady()) {
-                error = "Nenhuma outra faixa baixada está disponível para tocar offline.";
                 player.pause();
             }
         }
@@ -525,6 +678,7 @@ public final class PlaybackService extends MediaLibraryService {
             try {
                 long position = player.getCurrentPosition();
                 if (player.isPlaying() && !measuredId.isEmpty()) {
+                    stalledTicks = 0;
                     long delta = position - lastPosition;
                     if (delta > 0 && delta < 2500) listened += delta / 1000.0;
                     if (listened >= 1) {
@@ -535,12 +689,22 @@ public final class PlaybackService extends MediaLibraryService {
                         if (current != null) event.put("track", track(current));
                         history.put(measuredId, event);
                     }
+                } else if (player.getPlayWhenReady() && player.getPlaybackState() == Player.STATE_BUFFERING) {
+                    if (Math.abs(position - lastPosition) < 200) {
+                        if (++stalledTicks >= STALL_TIMEOUT_TICKS) {
+                            String id = player.getCurrentMediaItem() == null ? null : player.getCurrentMediaItem().mediaId;
+                            recoverFromTrackFailure(id, player.getCurrentMediaItemIndex(), false);
+                        }
+                    } else {
+                        stalledTicks = 0;
+                    }
+                } else {
+                    stalledTicks = 0;
                 }
                 lastPosition = position;
-                if (++ticks % 5 == 0) {
-                    persist();
-                    refreshDownloads();
-                }
+                ++ticks;
+                if (ticks % 5 == 0) persist();
+                if (ticks % 15 == 0) refreshDownloads();
             } catch (Exception ignored) { }
             handler.postDelayed(this, 1000);
         }
@@ -597,6 +761,7 @@ public final class PlaybackService extends MediaLibraryService {
             JSONObject track = tracks.getJSONObject(i);
             String id = track.getString("ytId");
             if (!id.matches("[A-Za-z0-9_-]{11}")) throw new IllegalArgumentException("ID de faixa inválido.");
+            if (reportedUnplayable.contains(id)) continue;
             if (!ids.add(id) || (!id.equals(currentId) && (recentlyHeard(id) || "dislike".equals(feedback.kind(id))))) continue;
             items.add(playableTrack(track, id));
         }
@@ -628,20 +793,35 @@ public final class PlaybackService extends MediaLibraryService {
                 if (!selected.equals(currentId) && recentlyHeard(selected)) throw new IllegalArgumentException("Faixa dentro do intervalo sem repetição.");
                 List<MediaItem> incoming = items(input.getJSONArray("tracks"), currentId);
                 int at = indexOf(incoming, selected);
+                if (at < 0 && !preserve && !incoming.isEmpty()) {
+                    at = 0;
+                    selected = incoming.get(0).mediaId;
+                }
                 if (at < 0) throw new IllegalArgumentException("Faixa indisponível nesta fila.");
                 if (preserve && selected.equals(currentId)) {
                     // Keep the decoder and position; replace only future songs.
                     int currentIndex = player.getCurrentMediaItemIndex();
                     player.replaceMediaItems(currentIndex + 1, player.getMediaItemCount(), incoming.subList(at + 1, incoming.size()));
                 } else {
+                    consecutiveFailures = 0;
+                    stalledTicks = 0;
+                    retriedTracks.clear();
                     long position = selected.equals(currentId) ? player.getCurrentPosition() : 0;
                     player.setMediaItems(incoming, at, position); player.prepare();
                     player.setPlayWhenReady(input.optBoolean("play", true));
                 }
                 if (offline && downloadsLoaded) reconcileOfflineQueue();
+                prefetchUpcoming();
                 error = ""; break;
             }
-            case "play": error = ""; if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare(); player.play(); break;
+            case "play":
+                error = "";
+                consecutiveFailures = 0;
+                stalledTicks = 0;
+                if (player.getPlaybackState() == Player.STATE_ENDED) player.seekTo(0);
+                if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
+                player.play();
+                break;
             case "pause": player.pause(); break;
             case "seek": {
                 double seconds = input.getDouble("position");
@@ -658,7 +838,7 @@ public final class PlaybackService extends MediaLibraryService {
     private JSONObject snapshot() throws Exception {
         JSONObject out = new JSONObject(); JSONArray tracks = new JSONArray();
         for (int i = 0; i < player.getMediaItemCount(); i++) tracks.put(track(player.getMediaItemAt(i)));
-        String status = player.getPlayerError() != null ? "error" : player.isPlaying() ? "playing" :
+        String status = (player.getPlayerError() != null && !error.isEmpty()) ? "error" : player.isPlaying() ? "playing" :
             player.getPlaybackState() == Player.STATE_BUFFERING ? "buffering" : "paused";
         out.put("status", status); out.put("wantPlay", player.getPlayWhenReady());
         out.put("trackId", player.getCurrentMediaItem() == null ? "" : player.getCurrentMediaItem().mediaId);
@@ -667,6 +847,7 @@ public final class PlaybackService extends MediaLibraryService {
         out.put("tracks", tracks); out.put("index", player.getCurrentMediaItemIndex());
         out.put("ended", player.getPlaybackState() == Player.STATE_ENDED);
         out.put("history", history); out.put("error", error); out.put("feedback", feedback.snapshot());
+        out.put("unplayableIds", new JSONArray(reportedUnplayable));
         return out;
     }
     private void persist() {
@@ -683,7 +864,10 @@ public final class PlaybackService extends MediaLibraryService {
     @Override public MediaLibrarySession onGetSession(MediaSession.ControllerInfo controller) { return session; }
     @Override public void onDestroy() {
         handler.removeCallbacks(tick); persist();
-        connectivity.unregisterNetworkCallback(networkCallback);
+        if (connectivity != null) {
+            try { connectivity.unregisterNetworkCallback(networkCallback); }
+            catch (Exception ignored) { }
+        }
         libraryExecutor.shutdown();
         if (session != null) {
             session.release();

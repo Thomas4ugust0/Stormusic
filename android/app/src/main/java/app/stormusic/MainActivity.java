@@ -87,6 +87,10 @@ public final class MainActivity extends Activity {
                         reply.postMessage(engineError(id, 400, "Endereço inválido."));
                         return;
                     }
+                    if (path.startsWith("/api/v1/updates/")) {
+                        handleUpdateRequest(id, path, request.optString("method", "GET"), request.optString("body", ""), reply);
+                        return;
+                    }
                     try {
                         LocalEngine.executorFor(path).execute(() -> {
                             String response;
@@ -159,6 +163,33 @@ public final class MainActivity extends Activity {
     private static String engineError(long id, int status, String message) {
         return "{\"requestId\":" + id + ",\"status\":" + status
             + ",\"body\":{\"error\":{\"message\":" + JSONObject.quote(message) + "}}}";
+    }
+
+    private void handleUpdateRequest(long id, String path, String method, String body, androidx.webkit.JavaScriptReplyProxy reply) {
+        new Thread(() -> {
+            String response;
+            try {
+                JSONObject out = new JSONObject().put("requestId", id);
+                if (path.startsWith("/api/v1/updates/check") && "GET".equals(method)) {
+                    String channel = Uri.parse("https://local" + path).getQueryParameter("channel");
+                    out.put("status", 200).put("body", AppUpdater.check(channel));
+                } else if (path.equals("/api/v1/updates/status") && "GET".equals(method)) {
+                    out.put("status", 200).put("body", AppUpdater.status(getApplicationContext()));
+                } else if (path.equals("/api/v1/updates/install") && "POST".equals(method)) {
+                    JSONObject payload = body.isEmpty() ? new JSONObject() : new JSONObject(body);
+                    out.put("status", 202).put("body", AppUpdater.startInstall(getApplicationContext(), payload));
+                } else {
+                    out.put("status", 404).put("body", new JSONObject().put("error", new JSONObject().put("message", "Operação de atualização indisponível.")));
+                }
+                response = out.toString();
+            } catch (IllegalArgumentException bad) {
+                response = engineError(id, 400, bad.getMessage() != null ? bad.getMessage() : "Pedido inválido.");
+            } catch (Exception failure) {
+                response = engineError(id, 502, "Não foi possível verificar atualizações no GitHub.");
+            }
+            String result = response;
+            runOnUiThread(() -> { if (!destroyed) reply.postMessage(result); });
+        }, "stormusic-updater").start();
     }
 
     private void dispatch(String raw) {

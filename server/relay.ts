@@ -127,7 +127,8 @@ export const handler: Connect.NextHandleFunction = async (req, res, next) => {
       if (u.search || Number(req.headers['content-length'] || 0) || req.headers['transfer-encoding']) throw new ApiError('invalid_input', 'Este endpoint não aceita parâmetros.', 400)
       if (u.pathname === '/api/admin/update-status' && req.method === 'GET') return send(res, 200, await healthStatus())
       if (req.method !== 'POST' || req.headers['sec-fetch-site'] !== 'same-origin' || req.headers['x-stormusic'] !== '1') throw new ApiError('forbidden', 'Abra o painel Motor local para atualizar.', 403)
-      if (!['/api/admin/update-ytdlp', '/api/admin/update-app'].includes(u.pathname)) throw new ApiError('not_found', 'Endpoint não encontrado.', 404)
+      if (!['/api/admin/update-ytdlp', '/api/admin/update-app', '/api/admin/update-app-beta'].includes(u.pathname)) throw new ApiError('not_found', 'Endpoint não encontrado.', 404)
+      if (u.pathname === '/api/admin/update-app-beta') return send(res, 202, await startUpdate('app', undefined, 'beta'))
       return send(res, 202, await startUpdate(u.pathname.endsWith('update-app') ? 'app' : 'ytdlp'))
     }
     if (/^\/api\/v1\/(plan|prefetch|library)(\/|$)/.test(u.pathname)) return await libraryApi(req, res, u.pathname)

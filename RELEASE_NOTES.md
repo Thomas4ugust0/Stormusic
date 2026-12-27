@@ -1,0 +1,19 @@
+# Notas da versão — Stormusic
+
+## [1.3.2] — Atualizações automáticas no Android e Windows
+- Detecção automática de novas versões ao abrir o Stormusic (e em segundo plano), exibindo o aviso de atualização e as notas da versão sem precisar verificar manualmente.
+- Suporte completo a atualizações diretas no app Desktop (Windows) com verificação SHA-256, troca automática do executável portátil e toggle Estável/Beta nas duas direções.
+- Restauração completa de todas as músicas curtidas e quarentena segura apenas para falhas permanentes.
+- Rework completo do player: reprodução contínua com retry silencioso, cascata multi-cliente e pré-aquecimento em segundo plano.
+
+## [1.3.1] — Restauração completa de Curtidas & quarentena mais segura
+- Restaurada a exibição de todas as músicas curtidas (curtidas nunca mais são ocultadas por exclusão de downloads offline ou quarentena temporária).
+- Quarentena no Android agora só marca faixas como indisponíveis em falhas permanentes confirmadas, evitando falsos positivos por oscilação de rede.
+- Votos explícitos de curtida/descurtida são preservados permanentemente mesmo quando o histórico de reprodução ultrapassa 3.000 eventos.
+
+## [1.3.0] — Rework do Player & Atualizações no App
+- Reprodução contínua sem interrupções: faixas com erro transitório são re-resolvidas silenciosamente e faixas permanentemente indisponíveis são removidas da fila e colocadas em quarentena automaticamente.
+- Extração multi-cliente mais resiliente (cascata automática entre clientes compatíveis) e pré-aquecimento em segundo plano para resposta mais rápida ao tocar nas músicas.
+- Filtragem completa em todas as listas (Supermix, Busca, Curtidas, Gêneros e Baixadas) para não exibir músicas quebradas ao usuário.
+- Atualizações diretas dentro do app com notas da versão (patch notes) e opção para escolher entre o canal Estável (padrão) e o canal Beta nas configurações da Biblioteca.
+- Correção de travamentos em buffering infinito, retomada ao fim da fila e continuação automática ao tocar faixas baixadas.

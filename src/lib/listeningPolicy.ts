@@ -3,7 +3,7 @@ export const DAY_MS = 86400000
 export const REPEAT_DAYS_KEY = 'ytm.repeatDays'
 export const REPEAT_ENABLED_KEY = 'ytm.repeatEnabled'
 const REMOVED_KEY = 'ytm.removedDownloads'
-const UNPLAYABLE_KEY = 'ytm.unplayable.v1'
+const UNPLAYABLE_KEY = 'ytm.unplayable.v2'
 const UNPLAYABLE_TTL_MS = 7 * DAY_MS
 export function normalizeRepeatDays(value: unknown): number {
   const days = Number(value)
@@ -73,20 +73,31 @@ export const isUnplayable = (id: string, now = Date.now()) => unplayableIds(now)
 
 export function markUnplayable(id: string, now = Date.now()) {
   if (!id) return
+  markUnplayableBatch([id], now)
+}
+
+export function markUnplayableBatch(ids: string[], now = Date.now()): string[] {
+  const valid = [...new Set(ids.filter(id => typeof id === 'string' && id.length > 0))]
+  if (!valid.length) return []
   try {
     const map = loadUnplayableMap(now)
-    map[id] = now
+    const added: string[] = []
+    for (const id of valid) {
+      if (!(id in map)) added.push(id)
+      map[id] = now
+    }
     const entries = Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, 500)
     localStorage.setItem(UNPLAYABLE_KEY, JSON.stringify(Object.fromEntries(entries)))
-  } catch { /* ignore storage quota errors */ }
+    return added
+  } catch { /* ignore storage quota errors */ return [] }
 }
 
 /** True only for track-specific failures (not temporary offline/network/rate-limit errors). */
 export function isPermanentTrackFailure(message: string): boolean {
   const text = (message || '').toLowerCase()
   if (!text) return false
-  if (/recusou esta conex|verifique a conex|sem conex|não respondeu|timeout|429|403|limite de armazenamento|interrompido/.test(text)) {
+  if (/recusou esta conex|verifique a conex|sem conex|não respondeu|timeout|429|403|limite de armazenamento|interrompido|servidor parado/.test(text)) {
     return false
   }
-  return /indisponível|ao vivo|não retornou|inválido|removida|404|private|unavailable|format/.test(text)
+  return /indisponível|ao vivo|não retornou|inválido|removida|privada|restrição de idade|copyright|404|private|unavailable|track_unavailable|live_not_supported|video_private|video_age_restricted|format/.test(text)
 }

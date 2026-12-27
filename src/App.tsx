@@ -8,8 +8,9 @@ import {
   setRepeatLimitEnabled,
   rememberRemovedDownloads,
   isDownloadRemoved,
+  isUnplayable,
   isPermanentTrackFailure,
-  markUnplayable,
+  markUnplayableBatch,
 } from './lib/listeningPolicy'
 import { eligibleTracks, markPlayed, reloadTaste } from './lib/taste'
 import Downloads from './components/Downloads'
@@ -24,7 +25,21 @@ import { buildPlan, type DailyPlan } from './lib/dailyPlan'
 import { libraryRequest, sendPlan, type Library as ServerLibrary } from './lib/libraryClient'
 import { mirrorLibrary } from './lib/offline'
 import { tasteEvents } from './lib/taste'
-import LocalEngine, { AndroidUpdates } from './components/LocalEngine'
+import LocalEngine, { AndroidUpdates, UpdateSheet } from './components/LocalEngine'
+import {
+  channelLabel,
+  checkAppUpdate,
+  dismissUpdateVersion,
+  getAppInstallStatus,
+  getUpdateChannel,
+  hasAppUpdater,
+  isUpdateDismissed,
+  startAppInstall,
+  updateKey,
+  type UpdateChannel,
+  type UpdateCheckResult,
+  type UpdateInstallStatus,
+} from './lib/updates'
 import ProfilePanel from './components/ProfilePanel'
 import ProfileTransfer from './components/ProfileTransfer'
 import Confirm from './components/Confirm'
@@ -61,7 +76,7 @@ import {
 import { TRACKS, GENRES, ARTISTS, MOODS, thumb, fmt, type Track, type Mood } from './lib/data'
 import { buildBlock, type Profile, type Feedback } from './lib/supermix'
 import { generateSupermix, savedMix, radioFrom, extend, record, recordPlayback, likedTracks, isLiked, hitToTrack, type Mix as MixT } from './lib/taste'
-import { absorbSupermixHarvest, getGenrePlaylist, loadGenrePlaylist, syncUserGenrePlaylists } from './lib/genrePlaylists'
+import { absorbSupermixHarvest, getGenrePlaylist, loadGenrePlaylist, purgeUnplayableFromGenrePlaylists, syncUserGenrePlaylists } from './lib/genrePlaylists'
 import { offlineTracks, offlineState, isOffline, storageInfo } from './lib/offline'
 import { resolveAudio, prefetch, invalidate, getRelay, setRelay, getAudioFlow, setAudioFlow, testAudioFlow, afFromHost, lastAudioFlowError, localRequest, cachedSearch, searchMusic, type AudioFlowCfg } from './lib/stream'
 
@@ -342,6 +357,42 @@ export default function App() {
   const [offRev, setOffRev] = useState(0)
   const [storage, setStorage] = useState<{ used: number; quota: number; persisted: boolean } | null>(null)
   const [installEvt, setInstallEvt] = useState<(Event & { prompt: () => Promise<void> }) | null>(null)
+  const [appUpdate, setAppUpdate] = useState<UpdateCheckResult | null>(null)
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updateError, setUpdateError] = useState('')
+  const [updateInstall, setUpdateInstall] = useState<UpdateInstallStatus | null>(null)
+  const [updateSheetOpen, setUpdateSheetOpen] = useState(false)
+  const [updateDismissedKey, setUpdateDismissedKey] = useState('')
+  const lastUpdateCheckAt = useRef(0)
+  const consecutiveWebFailures = useRef(0)
+  const loadedTrackId = useRef<string | null>(null)
+  const warmedIds = useRef(new Set<string>())
+
+  const quarantineTracks = useCallback((ids: string[]) => {
+    const unique = [...new Set(ids.filter(Boolean))]
+    if (!unique.length) return
+    const added = markUnplayableBatch(unique)
+    const bad = new Set(unique)
+    setHits(current => {
+      const nextHits = current.filter(t => !bad.has(t.ytId))
+      return nextHits.length === current.length ? current : nextHits
+    })
+    setMix(current => {
+      if (!current || !current.tracks.some(t => bad.has(t.ytId))) return current
+      const updated = { ...current, tracks: current.tracks.filter(t => !bad.has(t.ytId)) }
+      try { localStorage.setItem('ytm.supermix', JSON.stringify(updated)) } catch { /* ignore */ }
+      return updated
+    })
+    if (dayPlan.current && dayPlan.current.tracks.some(t => bad.has(t.ytId))) {
+      dayPlan.current = { ...dayPlan.current, tracks: dayPlan.current.tracks.filter(t => !bad.has(t.ytId)) }
+      try { localStorage.setItem('ytm.dailyPlan', JSON.stringify(dayPlan.current)) } catch { /* ignore */ }
+    }
+    purgeUnplayableFromGenrePlaylists(unique)
+    if (added.length) {
+      setTasteRev(r => r + 1)
+      setGenreRev(r => r + 1)
+    }
+  }, [])
 
   useEffect(() => {
     const on = () => setOnline(true), off = () => setOnline(false)
@@ -351,6 +402,61 @@ export default function App() {
   }, [])
   const refreshStorage = () => { void storageInfo().then(setStorage) }
   useEffect(refreshStorage, [offRev])
+
+  const canAutoUpdate = NATIVE || hasAppUpdater()
+
+  const runAppUpdateCheck = useCallback(async (targetChannel?: UpdateChannel) => {
+    if (!canAutoUpdate || !navigator.onLine) return
+    lastUpdateCheckAt.current = Date.now()
+    setUpdateChecking(true)
+    setUpdateError('')
+    try {
+      const result = await checkAppUpdate(targetChannel ?? getUpdateChannel())
+      setAppUpdate(result)
+      setUpdateDismissedKey(isUpdateDismissed(updateKey(result)) ? updateKey(result) : '')
+    } catch (error) {
+      setUpdateError(error instanceof Error ? error.message : 'Não foi possível verificar atualizações.')
+    } finally {
+      setUpdateChecking(false)
+    }
+  }, [canAutoUpdate])
+
+  const runAppInstall = useCallback(async () => {
+    if (!canAutoUpdate || !appUpdate?.remote) return
+    setUpdateError('')
+    try {
+      const status = await startAppInstall(appUpdate.remote)
+      setUpdateInstall(status)
+    } catch (error) {
+      setUpdateError(error instanceof Error ? error.message : 'Não foi possível iniciar a atualização.')
+    }
+  }, [canAutoUpdate, appUpdate])
+
+  useEffect(() => {
+    if (!canAutoUpdate || !online) return
+    const timer = setTimeout(() => void runAppUpdateCheck(), 2000)
+    const periodic = setInterval(() => void runAppUpdateCheck(), 30 * 60_000)
+    const onVisible = () => {
+      if (!document.hidden && Date.now() - lastUpdateCheckAt.current >= 15 * 60_000) {
+        void runAppUpdateCheck()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      clearTimeout(timer)
+      clearInterval(periodic)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [canAutoUpdate, online, runAppUpdateCheck])
+
+  useEffect(() => {
+    if (!canAutoUpdate) return
+    if (updateInstall?.state !== 'downloading' && updateInstall?.state !== 'verifying') return
+    const timer = setInterval(() => {
+      void getAppInstallStatus().then(setUpdateInstall).catch(() => {})
+    }, 600)
+    return () => clearInterval(timer)
+  }, [canAutoUpdate, updateInstall?.state])
 
   const refreshMix = useCallback(async (force = false) => {
     const context = latest.current
@@ -443,9 +549,11 @@ export default function App() {
         const data: ServerLibrary = await (await libraryRequest()).json()
         if (disposed) return
         if (data.removedIds?.length) rememberRemovedDownloads(data.removedIds)
+        const brokenIds: string[] = [...(data.unplayableIds || [])]
         for (const t of data.tracks || []) {
-          if (t.status === 'failed' && isPermanentTrackFailure(t.error || '')) markUnplayable(t.id)
+          if (t.status === 'failed' && isPermanentTrackFailure(t.error || '')) brokenIds.push(t.id)
         }
+        if (brokenIds.length) quarantineTracks(brokenIds)
         setLibrary(data); setLibraryError(''); delay = data.summary.running ? 1000 : 10000
         const planned = dayPlan.current?.tracks || latest.current.mix?.tracks || []
         if (!NATIVE) void mirrorLibrary(data.tracks, planned, () => !document.hidden && !['loading', 'buffering'].includes(player.current?.state.status || '')).catch(() => {})
@@ -473,7 +581,7 @@ export default function App() {
       setHits([]); setSearching(false); return
     }
     const tracks = (results: Awaited<ReturnType<typeof searchMusic>>) =>
-      results.filter(h => !isLikelyInstrumental(h.title, h.artist)).map(hitToTrack)
+      results.filter(h => !isLikelyInstrumental(h.title, h.artist) && !isUnplayable(h.id) && !isDownloadRemoved(h.id)).map(hitToTrack)
     const cached = cachedSearch(term)
     if (cached) { setHits(tracks(cached)); setSearching(false); return }
     let active = true
@@ -528,15 +636,30 @@ export default function App() {
   }, [preview, online, libraryError, library, nativeDownloadIds, tasteRev, repeatDays])
 
   const prepareResult = (track: Track) => {
-    if (NATIVE && online && !nativeDownloadIds.has(track.ytId)) {
-      void localRequest(`/api/resolve/${track.ytId}`).catch(() => {})
+    if (NATIVE && online && !nativeDownloadIds.has(track.ytId) && !isUnplayable(track.ytId)) {
+      void localRequest(`/api/resolve/${track.ytId}`).catch(error => {
+        const message = error instanceof Error ? error.message : ''
+        if (isPermanentTrackFailure(message)) quarantineTracks([track.ytId])
+      })
     }
   }
   const playRadio = (t: Track) => {
     if (!online || libraryError) { flash('Busca e rádio indisponíveis. Use as faixas baixadas.'); return }
-    if (!startMix([t], 0)) return
+    const backup = eligibleTracks([...hits.filter(h => h.ytId !== t.ytId), ...preview.slice(0, 6)])
+    const initial = [t, ...backup.filter(x => x.ytId !== t.ytId).slice(0, 4)]
+    if (!startMix(initial, 0)) return
     radioSeed.current = t
     flash('Rádio: ' + t.title)
+    void radioFrom(t, []).then(result => {
+      const radioTail = eligibleTracks(result.tracks).filter(x => x.ytId !== t.ytId)
+      if (!radioTail.length) return
+      setQueue(current => {
+        if (!current.length || current[0]?.ytId !== t.ytId) return current
+        const seen = new Set([t.ytId])
+        const merged = [current[0], ...radioTail.filter(x => !seen.has(x.ytId) && seen.add(x.ytId))]
+        return merged
+      })
+    }).catch(() => {})
   }
 
   const playGenre = useCallback(async (genreId: string, list?: Track[], at = 0) => {
@@ -671,11 +794,14 @@ export default function App() {
   const nativeHeard = useRef<Record<string, number>>({})
   const nativeConsumed = useStoredRef<Record<string, number>>('ytm.nativeConsumed', {})
   const nativeFeedbackConsumed = useStoredRef('ytm.nativeFeedbackConsumed', 0)
-  const callbacks = useRef({ next, cur })
-  callbacks.current = { next, cur }
+  const callbacks = useRef({ next, cur, profile, fb, mood, queue, idx, online, libraryError, quarantineTracks })
+  callbacks.current = { next, cur, profile, fb, mood, queue, idx, online, libraryError, quarantineTracks }
   useEffect(() => {
     const hooks: PlayerHooks = {
-      state: setPlayerState,
+      state: nextState => {
+        if (nextState.status === 'playing') consecutiveWebFailures.current = 0
+        setPlayerState(nextState)
+      },
       time: (ct, duration) => {
         setTime(ct); if (Number.isFinite(duration) && duration > 0) setDur(duration)
         if (NATIVE) return
@@ -686,14 +812,67 @@ export default function App() {
           if (l.sec >= 30 && !l.recorded && !l.suppressed) { recordPlayback(l.t, l.sec, false, l.lastHeardAt); l.recorded = true; setTasteRev(r => r + 1) }
         }
       },
-      ended: (crossfade) => { if (NATIVE) return; const a = player.current?.audio; if (listen.current && (crossfade || (a && Number.isFinite(a.duration) && a.duration - a.currentTime <= 0.3))) listen.current.ended = true; callbacks.current.next() },
+      ended: (crossfade) => {
+        if (NATIVE) {
+          const ctx = callbacks.current
+          if (ctx.online && !ctx.libraryError && ctx.profile && ctx.queue.length > 0 && player.current instanceof NativePlayer) {
+            const seed = ctx.queue
+            const activeProfile = ctx.profile
+            const nextTracks = ctx.mood === 'all'
+              ? extend(seed, activeProfile).then(r => r.tracks).catch(() => buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
+              : Promise.resolve(buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
+            void nextTracks.then(added => {
+              const tail = eligibleTracks(added).filter(t => !seed.some(x => x.ytId === t.ytId))
+              if (tail.length && player.current instanceof NativePlayer) {
+                setQueue(tail); setIdx(0)
+                void player.current.command({ type: 'queue', tracks: tail, selected: tail[0].ytId, play: true, repeatDays: getRepeatDays() })
+              }
+            })
+          }
+          return
+        }
+        const a = player.current?.audio
+        if (listen.current && (crossfade || (a && Number.isFinite(a.duration) && a.duration - a.currentTime <= 0.3))) listen.current.ended = true
+        callbacks.current.next()
+      },
       warning: message => {
-        setSource(message); setToast(message)
         const track = callbacks.current.cur
         if (navigator.onLine && track && isPermanentTrackFailure(message)) {
-          markUnplayable(track.ytId)
-          setTasteRev(r => r + 1)
+          callbacks.current.quarantineTracks([track.ytId])
+          return
         }
+        if (/toque em reproduzir/i.test(message)) flash(message)
+      },
+      trackFailed: (id, _message, permanent) => {
+        if (NATIVE) return
+        if (listen.current?.t.ytId === id) listen.current.suppressed = true
+        if (permanent && navigator.onLine) callbacks.current.quarantineTracks([id])
+        consecutiveWebFailures.current++
+        const ctx = callbacks.current
+        const remaining = ctx.queue.filter(t => t.ytId !== id)
+        const nextEligible = eligibleTracks(remaining.slice(Math.min(ctx.idx, remaining.length)))
+        if (consecutiveWebFailures.current < 6 && nextEligible.length) {
+          const nextIdx = remaining.findIndex(t => t.ytId === nextEligible[0].ytId)
+          loadedTrackId.current = null
+          setQueue(remaining)
+          setIdx(Math.max(0, nextIdx))
+          return
+        }
+        if (consecutiveWebFailures.current < 6 && ctx.online && !ctx.libraryError && ctx.profile) {
+          const extra = buildBlock(ctx.profile, ctx.fb, ctx.mood, [...remaining.map(t => t.id), 'yt:' + id])
+          if (extra.length) {
+            loadedTrackId.current = null
+            setQueue([...remaining, ...extra])
+            setIdx(remaining.length)
+            return
+          }
+        }
+        setQueue(remaining)
+        player.current?.intent(false)
+      },
+      prepareFailed: (id) => {
+        if (navigator.onLine) callbacks.current.quarantineTracks([id])
+        setQueue(current => current.filter((t, i) => i <= callbacks.current.idx || t.ytId !== id))
       },
       source: value => {
         setSource(value.source); const track = callbacks.current.cur
@@ -706,6 +885,9 @@ export default function App() {
       if (snapshot.playShortcutId && snapshot.playShortcutId !== lastPlayShortcut.current) {
         lastPlayShortcut.current = snapshot.playShortcutId
         setPlayShortcutPending(true)
+      }
+      if (snapshot.unplayableIds?.length) {
+        callbacks.current.quarantineTracks(snapshot.unplayableIds)
       }
       let changed = false
       const votes = Object.values(snapshot.feedback?.votes || {}).sort((a, b) => a.revision - b.revision)
@@ -760,15 +942,31 @@ export default function App() {
     if (player.current instanceof NativePlayer) player.current.setQueue(queue, cur?.ytId)
   }, [queue, idx, repeatDays])
   useEffect(() => {
+    if (!cur) {
+      const l = listen.current
+      if (l && l.sec >= 1) markPlayed(l.t, l.lastHeardAt)
+      if (l && !l.recorded && !l.suppressed) { recordPlayback(l.t, l.sec, l.ended, l.lastHeardAt); if (l.sec >= 1 || l.ended) setTasteRev(r => r + 1) }
+      listen.current = null
+      loadedTrackId.current = null
+      player.current?.intent(false)
+      return
+    }
+    // Index shifts caused by pruning earlier broken tracks must never restart the active song.
+    if (loadedTrackId.current === cur.ytId) return
     const l = listen.current
     if (l && l.sec >= 1) markPlayed(l.t, l.lastHeardAt)
     if (l && !l.recorded && !l.suppressed) { recordPlayback(l.t, l.sec, l.ended, l.lastHeardAt); if (l.sec >= 1 || l.ended) setTasteRev(r => r + 1) }
-    listen.current = cur ? { t: cur, sec: 0, last: 0, ended: false } : null
-    if (!cur) { player.current?.intent(false); return }
-    if (!(NATIVE && player.current?.state.trackId === cur.ytId) && !eligibleTracks([cur]).length) { listen.current = null; callbacks.current.next(); return }
+    listen.current = { t: cur, sec: 0, last: 0, ended: false }
+    if (!(NATIVE && player.current?.state.trackId === cur.ytId) && !eligibleTracks([cur]).length) {
+      listen.current = null
+      loadedTrackId.current = null
+      callbacks.current.next()
+      return
+    }
+    loadedTrackId.current = cur.ytId
     setSource('Preparando áudio…'); setTime(0)
     setFb(f => ({ ...f, played: [...f.played.slice(-40), cur.id] }))
-    void player.current?.load(cur.ytId, () => resolveAudio(cur.ytId, TRACKS.indexOf(cur), live))
+    void player.current?.load(cur.ytId, (forceRefresh = false) => resolveAudio(cur.ytId, TRACKS.indexOf(cur), live, undefined, 'play', forceRefresh))
     if (!NATIVE && 'mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: cur.title, artist: cur.artist, album: cur.sub, artwork: [{ src: thumb(cur), sizes: '480x360', type: 'image/jpeg' }] })
   }, [cur?.ytId, idx])
   useEffect(() => {
@@ -792,14 +990,30 @@ export default function App() {
     setPlayShortcutPending(false)
   }, [playShortcutPending, online, library, libraryError, nativeDownloads, preview, repeatDays])
   useEffect(() => {
-    if (NATIVE || !online || libraryError || playerState.status !== 'playing' || playerState.trackId !== cur?.ytId) return
-    prefetch(eligibleTracks(queue.slice(idx + 1, idx + 4)).map(t => ({ ytId: t.ytId, idx: TRACKS.indexOf(t) })), live)
-  }, [queue, idx, online, libraryError, live, playerState.status, playerState.trackId])
+    if (!online || libraryError || playerState.status !== 'playing' || playerState.trackId !== cur?.ytId) return
+    const nextTracks = eligibleTracks(queue.slice(idx + 1, idx + 4)).filter(t => !hasDownload(t.ytId))
+    if (!nextTracks.length) return
+    void prefetch(nextTracks.map(t => ({ ytId: t.ytId, idx: TRACKS.indexOf(t) })), live).then(broken => {
+      if (broken.length) quarantineTracks(broken)
+    })
+  }, [queue, idx, online, libraryError, live, playerState.status, playerState.trackId, quarantineTracks])
+  useEffect(() => {
+    if (!online || libraryError || !preview.length) return
+    const candidates = preview.slice(0, 6).filter(t => !warmedIds.current.has(t.ytId) && !hasDownload(t.ytId) && !isUnplayable(t.ytId)).slice(0, 4)
+    if (!candidates.length) return
+    for (const t of candidates) warmedIds.current.add(t.ytId)
+    const timer = setTimeout(() => {
+      void prefetch(candidates.map(t => ({ ytId: t.ytId, idx: TRACKS.indexOf(t) })), live).then(broken => {
+        if (broken.length) quarantineTracks(broken)
+      })
+    }, 1200)
+    return () => clearTimeout(timer)
+  }, [preview, online, libraryError, live, quarantineTracks])
   const upcoming = !NATIVE && queue.length > idx + 1 ? eligibleTracks(queue.slice(idx + 1))[0] : undefined
   useEffect(() => {
     if (!upcoming) return
     const local = isOffline(upcoming.ytId) || library?.tracks.some(t => t.id === upcoming.ytId && t.status === 'done')
-    if (local || (dur > 0 && (time / dur >= 0.4 || dur - time <= 30))) void player.current?.prepare(upcoming.ytId, () => resolveAudio(upcoming.ytId, TRACKS.indexOf(upcoming), live, undefined, 'prefetch'))
+    if (local || (dur > 0 && (time / dur >= 0.4 || dur - time <= 30))) void player.current?.prepare(upcoming.ytId, (forceRefresh = false) => resolveAudio(upcoming.ytId, TRACKS.indexOf(upcoming), live, undefined, 'prefetch', forceRefresh))
   }, [upcoming?.ytId, time, dur, library])
   useEffect(() => {
     if (NATIVE || !('mediaSession' in navigator)) return
@@ -816,8 +1030,15 @@ export default function App() {
     const tracks = online && !libraryError ? [...TRACKS, ...available, ...(mix?.tracks || [])] : available
     const query = term.toLowerCase()
     return [...new Map(tracks.map(t => [t.ytId, t])).values()].filter(t =>
+      !isUnplayable(t.ytId) && !isDownloadRemoved(t.ytId) &&
       (t.title + t.artist + t.genre).toLowerCase().includes(query))
-  }, [tab, term, nativeDownloads, online, libraryError, mix, offRev])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, term, nativeDownloads, online, libraryError, mix, offRev, tasteRev])
+
+  const catalogEnergy = useMemo(() =>
+    eligibleTracks(TRACKS.slice().sort((a, b) => b.energy - a.energy)).slice(0, 10)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  , [tasteRev, repeatDays, offRev])
 
   const userGenrePlaylists = useMemo(() => {
     if (!profile) return []
@@ -1008,6 +1229,45 @@ export default function App() {
 
           {tab === 'home' && (
             <>
+              {canAutoUpdate && appUpdate?.status === 'available' && appUpdate.remote && updateDismissedKey !== updateKey(appUpdate) && (
+                <div className="mb-4 rounded-2xl bg-[#16161b] border border-white/[0.08] p-3.5 flex items-center gap-3">
+                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[#2a1417] text-[#ff4e6b]">
+                    <DownloadIcon size={18} />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateSheetOpen(true)}
+                    className="flex-1 min-w-0 text-left"
+                  >
+                    <div className="text-[14px] font-semibold leading-snug text-white line-clamp-1">
+                      Atualização v{appUpdate.remote.version} ({channelLabel(appUpdate.remote.channel)})
+                    </div>
+                    <div className="text-[12px] text-white/60 truncate mt-0.5">
+                      {appUpdate.remote.notes[0] || 'Toque para ver as novidades e atualizar'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateSheetOpen(true)}
+                    className="pressable shrink-0 h-8 rounded-full bg-[#e50c16] hover:bg-[#f01923] px-3.5 text-[12px] font-semibold text-white"
+                  >
+                    Atualizar
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dispensar aviso de atualização"
+                    onClick={() => {
+                      const key = updateKey(appUpdate)
+                      dismissUpdateVersion(key)
+                      setUpdateDismissedKey(key)
+                    }}
+                    className="pressable grid h-8 w-8 shrink-0 place-items-center rounded-full text-white/50 hover:bg-white/[0.08] hover:text-white"
+                  >
+                    <CloseIcon size={14} />
+                  </button>
+                </div>
+              )}
+
               {/* Spotify-style Quick Access 2-column compact shelf */}
               <div className="grid grid-cols-2 gap-2.5 mb-5">
                 <button
@@ -1273,7 +1533,7 @@ export default function App() {
                   </div>
                   <h2 className="text-[18px] font-semibold tracking-[-0.015em] mt-7 mb-2.5">Energia do catálogo</h2>
                   <div className="-mx-2.5 space-y-0.5">
-                    {TRACKS.slice().sort((a, b) => b.energy - a.energy).slice(0, 10).map((t, i, arr) => (
+                    {catalogEnergy.map((t, i, arr) => (
                       <Row
                         key={t.id}
                         t={t}
@@ -1354,7 +1614,7 @@ export default function App() {
                 </div>
               </section>
 
-              <Downloads native={NATIVE} data={library} error={libraryError} refresh={() => setLibraryRev(r => r + 1)} play={t => startMix([hitToTrack(t)])} />
+              <Downloads native={NATIVE} data={library} error={libraryError} refresh={() => setLibraryRev(r => r + 1)} play={(_t, list, i) => startMix(list.map(hitToTrack), i)} />
 
               <div className="mt-4 grid grid-cols-2 gap-2.5">
                 <button
@@ -1485,7 +1745,26 @@ export default function App() {
                 </section>
               )}
 
-              {NATIVE ? <AndroidUpdates /> : desktop ? <DesktopUpdates /> : <LocalEngine />}
+              {NATIVE ? (
+                <AndroidUpdates
+                  updateCheck={appUpdate}
+                  checking={updateChecking}
+                  checkError={updateError}
+                  installState={updateInstall}
+                  onCheck={(ch) => void runAppUpdateCheck(ch)}
+                  onInstall={() => void runAppInstall()}
+                  onOpenProfile={() => setProfileOpen(true)}
+                />
+              ) : desktop ? (
+                <DesktopUpdates
+                  updateCheck={appUpdate}
+                  checking={updateChecking}
+                  checkError={updateError}
+                  installState={updateInstall}
+                  onCheck={hasAppUpdater() ? (ch) => void runAppUpdateCheck(ch) : undefined}
+                  onInstall={hasAppUpdater() ? () => void runAppInstall() : undefined}
+                />
+              ) : <LocalEngine />}
 
               {!NATIVE && getMode() === 'audioflow' && (
                 <details className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4">
@@ -1593,6 +1872,15 @@ export default function App() {
           }}
         />
       )}
+      {updateSheetOpen && appUpdate?.remote && (
+        <UpdateSheet
+          update={appUpdate}
+          installState={updateInstall}
+          onInstall={() => void runAppInstall()}
+          onClose={() => setUpdateSheetOpen(false)}
+        />
+      )}
+
       {profileOpen && (
         <ProfilePanel
           likes={new Set([...fb.liked, ...liked.map(t => t.id)]).size}

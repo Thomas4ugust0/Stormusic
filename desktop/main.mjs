@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { accessHeader, startRelay } from './relay.mjs'
 import { downloadVerified, windowsExtractor } from './tool-download.mjs'
+import { createDesktopUpdater, readDesktopMetadata } from './updater.mjs'
 
 const releases = 'https://github.com/Thomas4ugust0/Stormusic/releases'
 const desktopDir = fileURLToPath(new URL('.', import.meta.url))
@@ -73,12 +74,42 @@ async function openWindow() {
   webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   webContents.on('will-frame-navigate', event => {
     event.preventDefault()
-    if (event.isMainFrame && event.url === releases) void shell.openExternal(releases).catch(console.error)
+    if (event.isMainFrame && (event.url === releases || event.url.startsWith(`${releases}/`))) {
+      void shell.openExternal(event.url).catch(console.error)
+    }
   })
   webContents.on('will-redirect', event => event.preventDefault())
 
+  const isTrusted = event =>
+    event.sender === webContents && event.senderFrame === webContents.mainFrame && event.senderFrame.url === `${relay.origin}/`
+
+  const desktopMeta = await readDesktopMetadata(desktopDir)
+  const updater = createDesktopUpdater({
+    meta: desktopMeta,
+    updatesDir: join(app.getPath('userData'), 'updates'),
+    onQuit: () => app.quit(),
+    onReveal: (filePath) => shell.showItemInFolder(filePath),
+  })
+
+  ipcMain.handle('stormusic:app-info', (event) => {
+    if (!isTrusted(event)) return null
+    return desktopMeta
+  })
+  ipcMain.handle('stormusic:update-check', (event, channel) => {
+    if (!isTrusted(event)) throw new Error('Origem não autorizada.')
+    return updater.check(channel)
+  })
+  ipcMain.handle('stormusic:update-install', (event, remote) => {
+    if (!isTrusted(event)) throw new Error('Origem não autorizada.')
+    return updater.startInstall(remote)
+  })
+  ipcMain.handle('stormusic:update-status', (event) => {
+    if (!isTrusted(event)) return null
+    return updater.getStatus()
+  })
+
   ipcMain.handle('stormusic:set-compact', (event, compact) => {
-    if (event.sender !== webContents || event.senderFrame !== webContents.mainFrame || event.senderFrame.url !== `${relay.origin}/` || typeof compact !== 'boolean') return false
+    if (!isTrusted(event) || typeof compact !== 'boolean') return false
     if (compact && !expanded) {
       expanded = { bounds: window.getNormalBounds(), maximized: window.isMaximized() }
       if (expanded.maximized) window.unmaximize()

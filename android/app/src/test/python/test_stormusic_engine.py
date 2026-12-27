@@ -8,7 +8,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from stormusic_engine import Engine, EngineError, FormatUnavailable, apply_source_loudness
+from stormusic_engine import (
+    ClientBlocked,
+    Engine,
+    EngineError,
+    FormatUnavailable,
+    NetworkError,
+    TrackUnavailable,
+    apply_source_loudness,
+)
 
 
 FIRST = "offline0001"
@@ -229,3 +237,60 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(result["status"], 200)
         self.assertNotIn("url", result["body"])
         self.assertEqual(self.request("/api/admin/update-app", "POST")["status"], 404)
+
+    def test_multi_client_fallback_recovers_and_quarantines_permanent_failures(self):
+        # visionos client blocked -> default format missing -> android_vr succeeds
+        responses = [ClientBlocked("403"), FormatUnavailable("missing"), {"url": URL, "duration": 180}]
+        with patch.object(self.engine, "extract", side_effect=responses) as extract:
+            resolved = self.engine.resolve(FIRST)
+            self.assertEqual(resolved["url"], URL)
+        self.assertEqual(extract.call_count, 3)
+        self.assertEqual(extract.call_args_list[2].kwargs["extractor_args"]["youtube"]["player_client"], ["android_vr"])
+
+        # Network errors never quarantine a track
+        with patch.object(self.engine, "extract", side_effect=NetworkError("offline")):
+            with self.assertRaises(NetworkError):
+                self.engine.resolve(SECOND)
+        self.assertFalse(self.engine.is_unplayable(SECOND))
+
+        # Permanent failure quarantines across reloads and filters search/plan/downloads
+        with patch.object(self.engine, "extract", side_effect=TrackUnavailable("private")):
+            with self.assertRaises(TrackUnavailable):
+                self.engine.resolve(SECOND)
+        self.assertTrue(self.engine.is_unplayable(SECOND))
+        reloaded = Engine(self.path, "qjs")
+        self.assertTrue(reloaded.is_unplayable(SECOND))
+        self.assertIn(SECOND, reloaded.snapshot()["unplayableIds"])
+        self.assertEqual(reloaded.put_plan({"tracks": [{"id": FIRST}, {"id": SECOND}]})["accepted"], 1)
+        with patch.object(reloaded, "extract", return_value={"entries": [
+            {"id": SECOND, "title": "Broken", "channel": "Artist - Topic"},
+            {"id": "deadvideo01", "title": "[Deleted video]", "channel": "Artist - Topic"},
+            {"id": FIRST, "title": "Healthy", "channel": "Artist - Topic"},
+        ]}):
+            found = reloaded.search("search", "Artist", 10)
+        self.assertEqual([item["id"] for item in found], [FIRST])
+
+    def test_prefetch_and_download_purge_permanent_failures_silently(self):
+        broken = "broken00001"
+        self.engine.put_plan({"tracks": [{"id": broken, "title": "Broken"}, {"id": FIRST, "title": "Good"}]})
+
+        def fake_extract(url, **kwargs):
+            if broken in url:
+                raise TrackUnavailable("removed")
+            return {"url": URL, "duration": 180}
+
+        with patch.object(self.engine, "extract", side_effect=fake_extract), patch(
+                "stormusic_engine.open_audio", return_value=Response(b"audio", 5)):
+            self.engine.run_queue(retry_failed=False)
+        snap = self.engine.snapshot()
+        self.assertEqual([t["id"] for t in snap["tracks"]], [FIRST])
+        self.assertEqual(snap["summary"]["failed"], 0)
+        self.assertIn(broken, snap["unplayableIds"])
+
+        # Prefetch returns newly quarantined IDs without failing the HTTP call
+        broken2 = "broken00002"
+        with patch.object(self.engine, "extract", side_effect=lambda url, **kw: (_ for _ in ()).throw(TrackUnavailable("gone")) if broken2 in url else {"url": URL}):
+            res = self.request("/api/v1/prefetch", "POST", {"ids": [broken2, FIRST]})
+        self.assertEqual(res["status"], 200)
+        self.assertEqual(res["body"]["unplayableIds"], [broken2])
+        self.assertTrue(self.engine.is_unplayable(broken2))
