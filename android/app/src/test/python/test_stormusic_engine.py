@@ -16,6 +16,8 @@ from stormusic_engine import (
     NetworkError,
     TrackUnavailable,
     apply_source_loudness,
+    is_audience_info,
+    is_likely_live_or_audience,
 )
 
 
@@ -91,7 +93,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(extract.call_count, 3)
         fast, fallback, refresh = extract.call_args_list
         self.assertIn("visionos", fast.kwargs["extractor_args"]["youtube"]["player_client"])
-        self.assertNotIn("extractor_args", fallback.kwargs)
+        self.assertEqual(fallback.kwargs["extractor_args"]["youtube"]["player_client"], ["android_vr"])
         self.assertEqual(fallback, refresh)
 
     def test_download_ignores_partial_and_resolves_offline_after_restart(self):
@@ -239,13 +241,14 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.request("/api/admin/update-app", "POST")["status"], 404)
 
     def test_multi_client_fallback_recovers_and_quarantines_permanent_failures(self):
-        # visionos client blocked -> default format missing -> android_vr succeeds
+        # visionos client blocked -> android_vr format missing -> tv succeeds before slow default
         responses = [ClientBlocked("403"), FormatUnavailable("missing"), {"url": URL, "duration": 180}]
         with patch.object(self.engine, "extract", side_effect=responses) as extract:
             resolved = self.engine.resolve(FIRST)
             self.assertEqual(resolved["url"], URL)
         self.assertEqual(extract.call_count, 3)
-        self.assertEqual(extract.call_args_list[2].kwargs["extractor_args"]["youtube"]["player_client"], ["android_vr"])
+        self.assertEqual(extract.call_args_list[1].kwargs["extractor_args"]["youtube"]["player_client"], ["android_vr"])
+        self.assertEqual(extract.call_args_list[2].kwargs["extractor_args"]["youtube"]["player_client"], ["tv"])
 
         # Network errors never quarantine a track
         with patch.object(self.engine, "extract", side_effect=NetworkError("offline")):
@@ -294,3 +297,47 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(res["status"], 200)
         self.assertEqual(res["body"]["unplayableIds"], [broken2])
         self.assertTrue(self.engine.is_unplayable(broken2))
+
+    def test_audience_and_live_tracks_are_rejected_and_quarantined_immediately(self):
+        # Search filters out live/crowd/DVD/album-live tracks and prefers Topic studio masters
+        with patch.object(self.engine, "extract", return_value={"entries": [
+            {"id": "live0000001", "title": "Evidências (Ao Vivo)", "channel": "Artista - Topic", "duration": 240},
+            {"id": "live0000002", "title": "Cheia de Manias", "album": "DVD Ao Vivo no Morro", "channel": "Raça Negra - Topic", "duration": 220},
+            {"id": "live0000003", "title": "Song Name", "channel": "KEXP", "duration": 210},
+            {"id": "live0000004", "title": "Archived Stream", "was_live": True, "channel": "Band - Topic", "duration": 200},
+            {"id": "vid00000001", "title": "O Show Tem Que Continuar", "channel": "Fundo de Quintal", "duration": 180},
+            {"id": "top00000001", "title": "O Show Tem Que Continuar", "channel": "Fundo de Quintal - Topic", "duration": 180},
+            {"id": "studio00001", "title": "Applause", "album": "ARTPOP", "channel": "Lady Gaga - Topic", "duration": 212},
+            {"id": "studio00002", "title": "Live Forever", "album": "Definitely Maybe", "channel": "Oasis - Topic", "duration": 276},
+        ]}):
+            found = self.engine.search("search", "classics", 10)
+        self.assertEqual([item["id"] for item in found], ["top00000001", "studio00001", "studio00002"])
+
+        # Full-metadata inspection during resolve catches hidden live/DVD/crowd tracks on attempt #1 without fallback retries
+        hidden_cases = [
+            ("hiddenlive1", {"url": URL, "title": "Infiel", "was_live": True}),
+            ("hiddenlive2", {"url": URL, "title": "Infiel", "description": "Provided to YouTube by Som Livre\n\nInfiel · Marília Mendonça\n\nRealidade (Ao Vivo em Manaus)\n\n℗ 2017"}),
+            ("hiddenlive3", {"url": URL, "title": "Atrasadinha", "tags": ["sertanejo", "dvd ao vivo"]}),
+            ("hiddenlive4", {"url": URL, "title": "Louvor", "chapters": [{"title": "Intro"}, {"title": "Ministração e Aplausos"}]}),
+            ("hiddenlive5", {"url": URL, "title": "Clássico", "description": "Vídeo gravado ao vivo na Arena São Paulo em 2024."}),
+        ]
+        for ident, payload in hidden_cases:
+            with patch.object(self.engine, "extract", return_value=payload) as extract:
+                with self.assertRaises(TrackUnavailable):
+                    self.engine.resolve(ident)
+                self.assertEqual(extract.call_count, 1, f"{ident} should fail fast on first client")
+            self.assertTrue(self.engine.is_unplayable(ident))
+
+        # Studio tracks with safe mentions in description pass cleanly
+        self.assertFalse(is_likely_live_or_audience("The Show Must Go On", "Queen", "Innuendo"))
+        self.assertFalse(is_audience_info({"title": "Blinding Lights", "album": "After Hours", "description": "See us live on tour! Tickets at example.com"}))
+
+    def test_resolve_budget_aborts_slow_fallback_cascade_quickly(self):
+        # Simulate first strategy taking longer than the resolve budget: must stop immediately without trying remaining clients
+        clock_values = iter([100.0, 120.0, 120.0])
+        with patch("stormusic_engine.time.monotonic", side_effect=lambda: next(clock_values)), \
+             patch.object(self.engine, "extract", side_effect=FormatUnavailable("slow")) as extract:
+            with self.assertRaises(FormatUnavailable):
+                self.engine.resolve("slowbudget1")
+        self.assertEqual(extract.call_count, 1)
+        self.assertFalse(self.engine.is_unplayable("slowbudget1"))

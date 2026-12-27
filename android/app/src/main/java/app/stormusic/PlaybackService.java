@@ -8,6 +8,7 @@ import android.net.Uri;
 import java.io.File;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.ResolvingDataSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import android.content.Intent;
@@ -66,7 +67,7 @@ public final class PlaybackService extends MediaLibraryService {
     private static final String DOWNLOAD_PREFIX = "stormusic:offline:";
 
     private static final int MAX_CONSECUTIVE_FAILURES = 6;
-    private static final int STALL_TIMEOUT_TICKS = 12;
+    private static final int STALL_TIMEOUT_TICKS = 6;
 
     private ExoPlayer player;
     private final Set<String> refreshAudio = ConcurrentHashMap.newKeySet();
@@ -113,7 +114,7 @@ public final class PlaybackService extends MediaLibraryService {
         repeatDays = saved.getInt("repeatDays", 1);
         var renderers = new MusicRenderers(this);
         var sources = new ResolvingDataSource.Factory(new DefaultDataSource.Factory(this,
-            new DefaultHttpDataSource.Factory().setConnectTimeoutMs(15000).setReadTimeoutMs(30000)), data -> {
+            new DefaultHttpDataSource.Factory().setConnectTimeoutMs(6000).setReadTimeoutMs(10000)), data -> {
                 String id = data.uri.getLastPathSegment();
                 if (!"stormusic".equals(data.uri.getScheme()) || id == null || !id.matches("[A-Za-z0-9_-]{11}"))
                     throw new java.io.IOException("Faixa inválida");
@@ -183,7 +184,7 @@ public final class PlaybackService extends MediaLibraryService {
             @Override public void onPlayerError(PlaybackException failure) {
                 String id = player.getCurrentMediaItem() == null ? null : player.getCurrentMediaItem().mediaId;
                 int index = player.getCurrentMediaItemIndex();
-                recoverFromTrackFailure(id, index, isPermanentFailure(failure));
+                recoverFromTrackFailure(id, index, isPermanentFailure(failure), alreadyExhaustedExtraction(failure));
             }
             @Override public void onPlayWhenReadyChanged(boolean ready, int reason) {
                 if (ready) {
@@ -228,6 +229,15 @@ public final class PlaybackService extends MediaLibraryService {
         Throwable cause = failure;
         for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
             if (cause instanceof LocalEngine.TrackUnavailableException) return true;
+            if (cause instanceof HttpDataSource.InvalidResponseCodeException http && http.responseCode == 404) return true;
+        }
+        return false;
+    }
+
+    private static boolean alreadyExhaustedExtraction(Throwable failure) {
+        Throwable cause = failure;
+        for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
+            if (cause instanceof LocalEngine.ExtractionFailedException) return true;
         }
         return false;
     }
@@ -248,8 +258,8 @@ public final class PlaybackService extends MediaLibraryService {
         if (offline || session == null || player == null) return;
         int current = player.getCurrentMediaItemIndex();
         if (current < 0) return;
-        List<String> upcoming = new ArrayList<>(2);
-        for (int i = current + 1; i < player.getMediaItemCount() && upcoming.size() < 2; i++) {
+        List<String> upcoming = new ArrayList<>(3);
+        for (int i = current + 1; i < player.getMediaItemCount() && upcoming.size() < 3; i++) {
             String id = player.getMediaItemAt(i).mediaId;
             if (!reportedUnplayable.contains(id)) upcoming.add(id);
         }
@@ -278,7 +288,7 @@ public final class PlaybackService extends MediaLibraryService {
         });
     }
 
-    private void recoverFromTrackFailure(String id, int index, boolean permanent) {
+    private void recoverFromTrackFailure(String id, int index, boolean permanent, boolean skipRetry) {
         error = "";
         stalledTicks = 0;
         boolean wantPlay = player.getPlayWhenReady();
@@ -292,7 +302,7 @@ public final class PlaybackService extends MediaLibraryService {
             }
             return;
         }
-        if (!permanent && id != null && !retriedTracks.contains(id)) {
+        if (!permanent && !skipRetry && id != null && !retriedTracks.contains(id)) {
             retriedTracks.add(id);
             refreshAudio.add(id);
             long pos = Math.max(0, player.getCurrentPosition());
@@ -324,6 +334,7 @@ public final class PlaybackService extends MediaLibraryService {
                 player.seekTo(nextIndex, 0);
                 player.prepare();
                 player.setPlayWhenReady(true);
+                prefetchUpcoming();
             } else {
                 player.pause();
             }
@@ -693,7 +704,7 @@ public final class PlaybackService extends MediaLibraryService {
                     if (Math.abs(position - lastPosition) < 200) {
                         if (++stalledTicks >= STALL_TIMEOUT_TICKS) {
                             String id = player.getCurrentMediaItem() == null ? null : player.getCurrentMediaItem().mediaId;
-                            recoverFromTrackFailure(id, player.getCurrentMediaItemIndex(), false);
+                            recoverFromTrackFailure(id, player.getCurrentMediaItemIndex(), false, false);
                         }
                     } else {
                         stalledTicks = 0;

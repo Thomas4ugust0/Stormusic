@@ -5,9 +5,10 @@ from pathlib import Path
 from itertools import chain, islice
 import re
 import ssl
-from concurrent.futures import Future
-from threading import RLock, Thread
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import RLock, Thread, local as thread_local
 import time
+import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
@@ -33,7 +34,78 @@ UNWANTED_INSTRUMENTAL_RE = re.compile(
     r"sem (?:voz|vocal)|minus one|beat only|instrumental version|versao instrumental|"
     r"instrumental cover|karaoke version)(?:$|[^a-z])"
 )
+AUDIENCE_EXPLICIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(ao vivo|gravad[oa] ao vivo|gravacao ao vivo|gravacao do dvd|do dvd|no dvd|"
+    r"dvd oficial|dvd completo|clipe do dvd|video oficial do dvd|faixa do dvd|parte do dvd|"
+    r"com plateia|com publico|plateia cantando|publico cantando|galera cantando|multidao cantando|"
+    r"torcida cantando|palmas da plateia|no show|em show|show ao vivo|show completo|pocket show|"
+    r"acustico mtv|mtv ao vivo|luau mtv|mtv unplugged|unplugged|ministracao|espontaneo|pregacao|"
+    r"sermao|testemunho|culto ao vivo|conferencia ao vivo|oracao ao vivo|palavra ao vivo|louvor ao vivo|"
+    r"live at|live from|live in|live on|live @|live performance|live version|live concert|"
+    r"live recording|live session|live acoustic|live set|live show|live tour|live video|live audio|"
+    r"official live|live medley|live jam|live rip|live broadcast|live studio audience|in concert|"
+    r"concert version|concert film|concert recording|full concert|full show|full set|tiny desk|"
+    r"live lounge|vevo live|audiotree live|live on kexp|jools holland|later with jools|"
+    r"saturday night live|snl performance|jimmy fallon|jimmy kimmel|stephen colbert|graham norton|"
+    r"james corden|halftime show|crowd singing|audience singing|with crowd|with audience|crowd noise|"
+    r"crowd reaction|sing[- ]?along|fancam|fan cam|bootleg|soundboard|en vivo|en directo|"
+    r"grabado en vivo|sesion en vivo|desde el estadio|desde el auditorio|podcast|entrevista|"
+    r"interview|reagindo|reaction to|reacting to|reacao a|comentando|falando sobre|bastidores|"
+    r"behind the scenes|making of|soundcheck|passagem de som|rehearsal|ensaio|radio rip|dj talk|"
+    r"intro talk|audiobook)(?:$|[^a-z0-9])"
+)
+QUALIFIER_AUDIENCE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(live|dvd|show|concert|concierto|plateia|publico|aplausos|applause|palmas|"
+    r"clapping|cheering|crowd|audience|encore|fancam|bootleg|acustico (?:em|no|na|do|da|barzinho|buteco|boteco)|"
+    r"barzinho|buteco|boteco|churrasquinho|tardezinha|rock in rio|lollapalooza|glastonbury|coachella|"
+    r"woodstock|wembley|madison square garden|royal albert hall|red rocks|budokan|maracana|allianz parque|"
+    r"villa mix|festeja|garota vip|barretos|credicard hall|citibank hall|tom brasil|vivo rio|"
+    r"espaco das americas|espaco unimed|canecao|movistar arena|auditorio nacional|luna park|vina del mar|"
+    r"reading festival|bonnaroo|tomorrowland|ultra music festival|festival|estadio|stadium|arena|tour|"
+    r"turne|snl|kexp|bbc radio 1|npr music|react|reaction|reacao|speech|discurso|palestra|cortes|"
+    r"snippet|trecho|teaser|trailer|recorded at|filmed at|gravado em|gravado no|gravado na|"
+    r"phone recording|fan video)(?:$|[^a-z0-9])"
+)
+ALBUM_AUDIENCE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(ao vivo|en vivo|en directo|dvd|unplugged|acustico mtv|in concert|concierto|"
+    r"buteco|boteco|churrasquinho|tardezinha|plateia|publico|aplausos|crowd|audience|tour|turne|"
+    r"festival|estadio|stadium|arena|rock in rio|lollapalooza|glastonbury|coachella|wembley|"
+    r"madison square garden|royal albert hall|maracana|allianz parque|villa mix|festeja|garota vip|"
+    r"barretos|tiny desk|live lounge|kexp|bootleg|soundboard|podcast|entrevista)(?:$|[^a-z0-9])"
+)
+ALBUM_LIVE_RE = re.compile(
+    r"(?:^|[\s(\[-])live(?:\s*(?:at|from|in|on|@|\d{2,4}|album|version|session|concert|recording|"
+    r"performance|ep|lp|set|show|tour|acoustic)|[\s)\]]*$)"
+)
+CHANNEL_AUDIENCE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(npr music|tiny desk|kexp|bbc radio 1|audiotree|jam in the van|the tonight show|"
+    r"jimmy fallon|jimmy kimmel|late show|stephen colbert|saturday night live|mtv unplugged|vevo live|"
+    r"rock in rio|lollapalooza|podcast|podpah|flow podcast|cortes d[eao])(?:$|[^a-z0-9])"
+)
+DESCRIPTION_LIVE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(gravad[oa] ao vivo|gravacao ao vivo|gravad[oa] no show|gravad[oa] em show|"
+    r"gravacao do dvd|extraid[oa] do dvd|parte do dvd|faixa do dvd|video oficial do dvd|"
+    r"clipe oficial do dvd|show gravado|dvd gravado|com participacao da plateia|"
+    r"recorded live (?:at|in|from|on)|filmed live (?:at|in|from|on)|captured live (?:at|in|from|on)|"
+    r"performed live (?:at|in|from|on)|live performance from|live recording (?:from|at)|"
+    r"grabado en vivo|from the live album|from the dvd|do album ao vivo)(?:$|[^a-z0-9])"
+)
+LIVE_TAGS = {
+    "ao vivo", "dvd ao vivo", "show ao vivo", "gravacao ao vivo", "live performance",
+    "live concert", "live version", "live session", "live recording", "en vivo", "en directo",
+    "mtv unplugged", "acustico mtv", "tiny desk", "tiny desk concert", "fancam", "fan cam",
+    "bootleg", "plateia", "com plateia", "crowd singing", "audience singing", "pocket show",
+}
+CHAPTER_AUDIENCE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(aplausos|applause|plateia|crowd|cheering|fala|discurso|speech|talking|"
+    r"interview|entrevista|ministracao|oracao|palestra|encore|banter|audience)(?:$|[^a-z0-9])"
+)
+BRACKETED_QUALIFIER_RE = re.compile(r"\(([^)]+)\)|\[([^\]]+)\]|\{([^}]+)\}")
+TRAILING_QUALIFIER_RE = re.compile(r"\s(?:[-–—|/:])\s(.+)$")
 DEAD_TITLE_RE = re.compile(r"^\[(deleted|private) video\]$", re.I)
+
+RESOLVE_BUDGET_PLAY_SEC = 9.0
+RESOLVE_BUDGET_PREFETCH_SEC = 5.0
 
 
 class EngineError(Exception):
@@ -61,14 +133,82 @@ class NetworkError(EngineError):
         super().__init__(message, status=503)
 
 
-def is_unwanted_instrumental(title, artist=""):
-    import unicodedata
-    combined = f"{title} {artist}"
-    normalized = "".join(
-        ch for ch in unicodedata.normalize("NFD", combined)
+def normalize_text(value):
+    if not isinstance(value, str) or not value:
+        return ""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", value)
         if unicodedata.category(ch) != "Mn"
     ).lower()
-    return bool(UNWANTED_INSTRUMENTAL_RE.search(normalized))
+
+
+def is_unwanted_instrumental(title, artist=""):
+    return bool(UNWANTED_INSTRUMENTAL_RE.search(normalize_text(f"{title} {artist}")))
+
+
+def is_likely_live_or_audience(title="", artist="", album=""):
+    norm_title = normalize_text(title)
+    norm_artist = normalize_text(artist)
+    norm_album = normalize_text(album)
+    if norm_title and AUDIENCE_EXPLICIT_RE.search(norm_title):
+        return True
+    if norm_artist and CHANNEL_AUDIENCE_RE.search(norm_artist):
+        return True
+    if norm_album and (
+        AUDIENCE_EXPLICIT_RE.search(norm_album)
+        or ALBUM_AUDIENCE_RE.search(norm_album)
+        or ALBUM_LIVE_RE.search(norm_album)
+    ):
+        return True
+    if norm_title:
+        for match in BRACKETED_QUALIFIER_RE.finditer(norm_title):
+            qualifier = match.group(1) or match.group(2) or match.group(3) or ""
+            if qualifier and QUALIFIER_AUDIENCE_RE.search(qualifier):
+                return True
+        without_brackets = BRACKETED_QUALIFIER_RE.sub(" ", norm_title)
+        trailing = TRAILING_QUALIFIER_RE.search(without_brackets)
+        if trailing and QUALIFIER_AUDIENCE_RE.search(trailing.group(1)):
+            return True
+    return False
+
+
+def is_audience_info(info):
+    if not isinstance(info, dict):
+        return False
+    if info.get("is_live") or info.get("was_live") or info.get("live_status") in ("is_live", "is_upcoming", "was_live", "post_live"):
+        return True
+    title = info.get("title") or ""
+    channel = info.get("channel") or info.get("uploader") or ""
+    album = info.get("album") or ""
+    if is_likely_live_or_audience(title, channel, album):
+        return True
+    description = info.get("description")
+    if isinstance(description, str) and description:
+        if description.startswith("Provided to YouTube by "):
+            blocks = [part.strip() for part in re.split(r"\r?\n\s*\r?\n", description) if part.strip()]
+            if len(blocks) >= 3 and not re.match(r"^(?:℗|©|released on:|auto-generated)", blocks[2], re.I):
+                if is_likely_live_or_audience("", "", blocks[2]):
+                    return True
+        if DESCRIPTION_LIVE_RE.search(normalize_text(description[:1800])):
+            return True
+    tags = info.get("tags")
+    if isinstance(tags, list):
+        for raw_tag in tags:
+            if isinstance(raw_tag, str) and normalize_text(raw_tag).strip() in LIVE_TAGS:
+                return True
+    chapters = info.get("chapters")
+    if isinstance(chapters, list):
+        for chapter in chapters:
+            chapter_title = chapter.get("title") if isinstance(chapter, dict) else ""
+            if isinstance(chapter_title, str) and chapter_title and CHAPTER_AUDIENCE_RE.search(normalize_text(chapter_title)):
+                return True
+    return False
+
+
+def song_dedup_key(title, artist):
+    base_title = re.sub(r"[^a-z0-9]+", " ", TRAILING_QUALIFIER_RE.sub(" ", BRACKETED_QUALIFIER_RE.sub(" ", normalize_text(title)))).strip()
+    base_artist = re.sub(r"[^a-z0-9]+", " ", re.split(r",|&| feat\.?| ft\.?", normalize_text(artist))[0]).strip()
+    return f"{base_artist}::{base_title}" if base_title and base_artist else ""
 
 
 class Quiet:
@@ -157,7 +297,7 @@ def open_audio(source):
 
     context = ssl.create_default_context(cafile=certifi.where())
     return build_opener(HTTPSHandler(context=context), AudioRedirect()).open(
-        Request(source["url"], headers=source["headers"]), timeout=20)
+        Request(source["url"], headers=source["headers"]), timeout=15)
 
 
 class Engine:
@@ -166,6 +306,7 @@ class Engine:
         self.directory.mkdir(exist_ok=True)
         self.quickjs = quickjs
         self.lock = RLock()
+        self._thread_clients = thread_local()
         self.resolving = {}
         self.state_path = self.directory / "library.json"
         self.tracks = {}
@@ -265,12 +406,50 @@ class Engine:
                                          lastRunAt=self.last_run, lastRunStatus=self.run_status)), encoding="utf-8")
         os.replace(draft, self.state_path)
 
+    def _get_youtube_client(self, cache_key, options):
+        from yt_dlp import YoutubeDL
+
+        pool = getattr(self._thread_clients, "pool", None)
+        if pool is None:
+            pool = self._thread_clients.pool = {}
+        client = pool.get(cache_key)
+        if client is None:
+            client = YoutubeDL(dict(quiet=True, logger=Quiet(), skip_download=True,
+                                    socket_timeout=6, retries=0, extractor_retries=0,
+                                    js_runtimes={"quickjs": {"path": self.quickjs}}, **options),
+                               auto_init=False)
+            client.add_info_extractor(youtube_audio_extractor())
+            pool[cache_key] = client
+        return client
+
+    def _map_extract_error(self, failure):
+        reason = str(failure).lower()
+        if re.search(r"timed out|name or service not known|temporary failure in name resolution|network is unreachable|connection reset|connection refused|failed to establish a new connection|urlopen error|nodename nor servname|getaddrinfo", reason):
+            return NetworkError("Não foi possível conectar ao YouTube. Verifique a conexão.")
+        if re.search(r"video unavailable|video is unavailable|this video isn't available|private video|this video is not available|this video is private|this video has been removed|video is no longer available|removed by the uploader|uploader has not made this video available|account associated with this video has been terminated|copyright|members-only|join this channel|requires payment|not available in your country|blocked it in your country|video has been removed|premieres in|live event will begin|live stream recording is not available|upcoming live event", reason):
+            return TrackUnavailable("Faixa indisponível.")
+        if re.search(r"sign in to confirm your age|age-restricted", reason):
+            return FormatUnavailable("Faixa com restrição de idade neste cliente.")
+        if re.search(r"403|429|not a bot|po token", reason):
+            return ClientBlocked("O YouTube recusou esta conexão. Tente outra rede.")
+        if re.search(r"requested format|no video formats|signature|challenge|unsupported client|sabr|nsig", reason):
+            return FormatUnavailable("Áudio indisponível. Verifique se há uma atualização do Stormusic.")
+        return EngineError("Não foi possível obter dados do YouTube. Verifique a conexão e tente de novo.")
+
     def extract(self, url, extractor=None, **options):
         from yt_dlp import YoutubeDL
         from yt_dlp.utils import DownloadError, ExtractorError
 
+        if extractor == "Youtube":
+            cache_key = json.dumps(options, sort_keys=True, default=str)
+            client = self._get_youtube_client(cache_key, options)
+            try:
+                return client.extract_info(url, download=False, ie_key=extractor)
+            except (DownloadError, ExtractorError) as failure:
+                raise self._map_extract_error(failure) from failure
+
         with YoutubeDL(dict(quiet=True, logger=Quiet(), skip_download=True,
-                            socket_timeout=12, retries=1, extractor_retries=1,
+                            socket_timeout=8, retries=0, extractor_retries=0,
                             js_runtimes={"quickjs": {"path": self.quickjs}}, **options),
                        auto_init=extractor is None) as client:
             try:
@@ -283,20 +462,9 @@ class Engine:
                     return {"entries": list(islice(listing["entries"], options["playlistend"]))}
                 return client.extract_info(url, download=False, ie_key=extractor)
             except (DownloadError, ExtractorError) as failure:
-                reason = str(failure).lower()
-                if re.search(r"timed out|name or service not known|temporary failure in name resolution|network is unreachable|connection reset|connection refused|failed to establish a new connection|urlopen error|nodename nor servname|getaddrinfo", reason):
-                    raise NetworkError("Não foi possível conectar ao YouTube. Verifique a conexão.") from failure
-                if re.search(r"video unavailable|private video|this video is not available|removed by the uploader|account associated with this video has been terminated|copyright|members-only|join this channel|requires payment|not available in your country|blocked it in your country|video has been removed|premieres in|live event will begin|live stream recording is not available", reason):
-                    raise TrackUnavailable("Faixa indisponível.") from failure
-                if re.search(r"sign in to confirm your age|age-restricted", reason):
-                    raise FormatUnavailable("Faixa com restrição de idade neste cliente.") from failure
-                if re.search(r"403|429|not a bot|po token", reason):
-                    raise ClientBlocked("O YouTube recusou esta conexão. Tente outra rede.") from failure
-                if re.search(r"requested format|no video formats|signature|challenge|unsupported client|sabr|nsig", reason):
-                    raise FormatUnavailable("Áudio indisponível. Verifique se há uma atualização do Stormusic.") from failure
-                raise EngineError("Não foi possível obter dados do YouTube. Verifique a conexão e tente de novo.") from failure
+                raise self._map_extract_error(failure) from failure
 
-    def resolve(self, ident, refresh=False, local_only=False):
+    def resolve(self, ident, refresh=False, local_only=False, fast_only=False):
         if not valid_id(ident):
             raise EngineError("ID inválido.", 400)
         with self.lock:
@@ -321,15 +489,25 @@ class Engine:
         if pending is not None:
             return pending.result()
         try:
-            strategies = (
-                [(False, None), (False, "android_vr"), (False, "tv")]
-                if refresh
-                else [(True, None), (False, None), (False, "android_vr"), (False, "tv")]
-            )
+            # Order fastest innertube JSON clients first; keep slow webpage+JS fallback last.
+            if fast_only:
+                strategies = [(True, None), (False, "android_vr")]
+                budget = RESOLVE_BUDGET_PREFETCH_SEC
+            elif refresh:
+                strategies = [(False, "android_vr"), (False, "tv"), (False, None)]
+                budget = RESOLVE_BUDGET_PLAY_SEC
+            else:
+                strategies = [(True, None), (False, "android_vr"), (False, "tv"), (False, None)]
+                budget = RESOLVE_BUDGET_PLAY_SEC
+            deadline = time.monotonic() + budget
             result = None
             last_error = None
             format_failures = 0
+            tried = 0
             for fast, client in strategies:
+                if tried > 0 and time.monotonic() >= deadline:
+                    break
+                tried += 1
                 try:
                     result = self.extract_audio(ident, fast=fast, client=client)
                     break
@@ -344,7 +522,7 @@ class Engine:
                 except EngineError as failure:
                     last_error = failure
             if result is None:
-                if format_failures == len(strategies):
+                if not fast_only and tried == len(strategies) and format_failures == len(strategies):
                     self.mark_unplayable(ident)
                     raise TrackUnavailable("Faixa indisponível.") from last_error
                 raise last_error or EngineError("Não foi possível resolver esta faixa.")
@@ -366,9 +544,11 @@ class Engine:
     def extract_audio(self, ident, fast=False, client=None):
         # Media3 can decode progressive AAC and Opus directly, including existing M4A downloads.
         if client == "android_vr":
-            options = {"extractor_args": {"youtube": {"player_client": ["android_vr"], "skip": ["dash", "hls"]}}}
+            options = {"extractor_args": {"youtube": {"player_client": ["android_vr"], "skip": ["dash", "hls"],
+                                                      "player_skip": ["initial_data"]}}}
         elif client == "tv":
-            options = {"extractor_args": {"youtube": {"player_client": ["tv"], "skip": ["dash", "hls"]}}}
+            options = {"extractor_args": {"youtube": {"player_client": ["tv"], "skip": ["dash", "hls"],
+                                                      "player_skip": ["initial_data"]}}}
         elif fast:
             options = {"extractor_args": {"youtube": {"player_client": ["visionos"], "skip": ["dash", "hls"],
                                                       "player_skip": ["initial_data"]}}}
@@ -376,8 +556,10 @@ class Engine:
             options = {}
         info = self.extract("https://www.youtube.com/watch?v=" + ident, extractor="Youtube",
                             noplaylist=True, format="bestaudio[protocol=https][ext~='^(m4a|webm)$']/bestaudio[protocol=https]/bestaudio[vcodec=none][protocol^=http]", **options)
-        if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        if info.get("is_live") or info.get("was_live") or info.get("live_status") in ("is_live", "is_upcoming", "was_live", "post_live"):
             raise TrackUnavailable("Transmissões ao vivo não são suportadas.")
+        if is_audience_info(info):
+            raise TrackUnavailable("Faixa ao vivo ou com plateia ignorada.")
         url = info.get("url", "")
         if not url or not audio_url(url):
             raise FormatUnavailable("A fonte não retornou áudio compatível.")
@@ -387,25 +569,27 @@ class Engine:
                     headers=dict(info.get("http_headers", {})), expires=(int(expires) if expires.isdecimal() else time.time() + 600) - 60)
 
     def search(self, kind, value, limit):
+        fetch_window = min(max(limit * 3, 25), 60)
         if kind == "search":
-            urls = ["https://music.youtube.com/search?q=" + quote(value) + "#songs", f"ytsearch{limit * 2}:{value}"]
+            urls = ["https://music.youtube.com/search?q=" + quote(value) + "#songs", f"ytsearch{fetch_window}:{value}"]
         else:
             urls = [f"https://music.youtube.com/watch?v={value}&list=RDAMVM{value}",
                     f"https://www.youtube.com/watch?v={value}&list=RD{value}"]
         seen = {value} if kind == "related" else set()
         results = []
+        by_song = {}
         last_error = None
         for index, url in enumerate(urls):
             try:
                 songs = kind == "search" and index == 0
                 if songs:
-                    params = dict(extractor="YoutubeMusicSearchURL", extract_flat=True, playlistend=limit)
+                    params = dict(extractor="YoutubeMusicSearchURL", extract_flat=True, playlistend=fetch_window)
                     try:
                         data = self.extract(url, extractor_args={"youtubetab": {"skip": ["webpage"]}}, **params)
                     except EngineError:
                         data = self.extract(url, **params)
                 else:
-                    data = self.extract(url, extract_flat=True, playlistend=limit * 2)
+                    data = self.extract(url, extract_flat=True, playlistend=fetch_window)
                 entries = data.get("entries") or []
                 last_error = None
             except EngineError as failure:
@@ -417,29 +601,40 @@ class Engine:
                 ident = entry.get("id")
                 title = text(entry.get("title")).strip()
                 channel = text(entry.get("channel") or entry.get("uploader"))
+                album = text(entry.get("album")) or None
                 availability = entry.get("availability")
                 duration = positive_number(entry.get("duration"))
                 if (not valid_id(ident) or ident in seen or ident in self.removed or self.is_unplayable(ident)
                         or not title or DEAD_TITLE_RE.match(title)
-                        or entry.get("is_live")
-                        or entry.get("live_status") in ("is_live", "is_upcoming")
+                        or entry.get("is_live") or entry.get("was_live")
+                        or entry.get("live_status") in ("is_live", "is_upcoming", "was_live", "post_live")
                         or availability in ("private", "premium_only", "subscriber_only", "needs_auth", "unlisted")
                         or (duration and (duration < 45 or duration > 720))
-                        or is_unwanted_instrumental(title, channel)):
+                        or is_unwanted_instrumental(title, channel)
+                        or is_likely_live_or_audience(title, channel, album or "")):
                     continue
-                if index and not (channel.endswith(" - Topic") or "vevo" in channel.lower()):
+                is_topic = channel.endswith(" - Topic")
+                if index and not (is_topic or "vevo" in channel.lower()):
                     continue
                 artist = ", ".join(artist for artist in (entry.get("artists") or []) if isinstance(artist, str))
-                results.append(dict(id=ident, title=title, artist=text(artist) or re.sub(r" - Topic$|VEVO$", "", channel, flags=re.I).strip(),
-                                    album=text(entry.get("album")) or None, duration=duration or None))
+                clean_artist = text(artist) or re.sub(r" - Topic$|VEVO$", "", channel, flags=re.I).strip()
+                item = dict(id=ident, title=title, artist=clean_artist, album=album, duration=duration or None)
                 seen.add(ident)
-                if len(results) == limit:
-                    return results
+                key = song_dedup_key(title, clean_artist)
+                existing = by_song.get(key) if key else None
+                if existing is not None:
+                    if is_topic and not results[existing][1]:
+                        results[existing] = (item, True)
+                    continue
+                if len(results) < limit:
+                    if key:
+                        by_song[key] = len(results)
+                    results.append((item, is_topic))
             if results:
-                return results
+                return [item for item, _ in results]
         if last_error:
             raise last_error
-        return results
+        return [item for item, _ in results]
 
     @staticmethod
     def metadata(track):
@@ -465,6 +660,7 @@ class Engine:
             incoming = {track["id"]: self.metadata(track) for track in raw
                         if track["id"] not in self.removed
                         and not self.is_unplayable(track["id"])
+                        and not is_likely_live_or_audience(text(track.get("title")), text(track.get("artist")), text(track.get("album")))
                         and (self.repeat_days == 0 or self.retired.get(track["id"], 0) <= cutoff)}
             self.plan = list(incoming)
             for ident in list(self.tracks):
@@ -632,9 +828,12 @@ class Engine:
 
     def prefetch(self, ids):
         failed = []
+        to_check = []
+        seen = set()
         for ident in ids[:6]:
-            if not valid_id(ident):
+            if not valid_id(ident) or ident in seen:
                 continue
+            seen.add(ident)
             with self.lock:
                 if ident in self.removed:
                     continue
@@ -647,14 +846,33 @@ class Engine:
                 cached = self.cache.get(ident)
                 if cached and cached["expires"] > time.time():
                     continue
+            to_check.append(ident)
+
+        if not to_check:
+            return failed
+
+        def probe_one(ident):
             try:
-                self.resolve(ident)
+                self.resolve(ident, fast_only=True)
+                return ("ok", ident)
             except TrackUnavailable:
-                failed.append(ident)
+                return ("unplayable", ident)
             except NetworkError:
-                break
+                return ("network", ident)
             except Exception:
-                pass
+                return ("transient", ident)
+
+        # Validate upcoming tracks concurrently so a slow/broken track never blocks warming the next valid one.
+        with ThreadPoolExecutor(max_workers=min(2, len(to_check))) as pool:
+            futures = [pool.submit(probe_one, ident) for ident in to_check]
+            for fut in futures:
+                status, ident = fut.result()
+                if status == "unplayable":
+                    failed.append(ident)
+                elif status == "network":
+                    for rest in futures:
+                        rest.cancel()
+                    break
         return failed
 
     def prefetch_ids_json(self, ids_json):

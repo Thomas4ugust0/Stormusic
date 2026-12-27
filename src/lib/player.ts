@@ -13,6 +13,9 @@ export type PlayerHooks = {
   trackFailed?: (id: string, message: string, permanent: boolean) => void
   prepareFailed?: (id: string, message: string) => void
 }
+const STALL_TIMEOUT_MS = 5000
+const isTimeoutMessage = (message: string) => /demorou demais|timeout|timed out|tempo esgotado|abort/i.test(message)
+
 /** Owns both audio elements. React never resolves or starts a stale element. */
 export class Player {
   state = initialPlayer
@@ -54,8 +57,7 @@ export class Player {
       element.onpause = () => { const pending = this.internalPauses.get(element) || 0; if (pending) { this.internalPauses.set(element, pending - 1); return } if (element === this.audio && !element.ended && element.dataset.ready === '1' && element.paused) this.dispatch({ type: 'AUDIO_PAUSED' }) }
       element.onwaiting = () => {
         if (element !== this.audio || !this.state.wantPlay) return
-        this.dispatch({ type: 'AUDIO_WAITING' }); this.clearWaiting()
-        this.waiting = setTimeout(() => { if (!this.state.wantPlay) return; this.advance() }, 8000)
+        this.dispatch({ type: 'AUDIO_WAITING' }); this.armWaiting()
       }
       element.ontimeupdate = () => {
         if (element !== this.audio) return
@@ -181,7 +183,7 @@ export class Player {
       } catch (firstError) {
         if (requestId !== this.state.requestId) return
         const firstMsg = firstError instanceof Error ? firstError.message : ''
-        if (isPermanentTrackFailure(firstMsg)) throw firstError
+        if (isPermanentTrackFailure(firstMsg) || isTimeoutMessage(firstMsg)) throw firstError
         this.retriedTrack = id
         source = await resolve(true)
       }
@@ -189,7 +191,10 @@ export class Player {
       this.audio.src = source.url; this.effects.ensure(source.url); this.effects.resetLevel(this.active); this.effects.setFade(this.active, 1)
       this.audio.dataset.ready = '1'; this.hooks.source(source)
       this.dispatch({ type: 'RESOLVED', requestId })
-      if (this.state.wantPlay) await this.play()
+      if (this.state.wantPlay) {
+        this.armWaiting()
+        await this.play()
+      }
     } catch (error) {
       if (requestId !== this.state.requestId) return
       const message = error instanceof Error ? error.message : 'Não foi possível tocar a faixa.'
@@ -213,6 +218,14 @@ export class Player {
       if (isPermanentTrackFailure(message)) this.hooks.prepareFailed?.(id, message)
     }
     finally { if (generation === this.generation) this.preparing = '' }
+  }
+  armWaiting() {
+    this.clearWaiting()
+    const expectedId = this.state.requestId
+    this.waiting = setTimeout(() => {
+      if (!this.state.wantPlay || this.state.requestId !== expectedId || this.state.status === 'playing') return
+      this.advance()
+    }, STALL_TIMEOUT_MS)
   }
   clearWaiting() { clearTimeout(this.waiting); this.waiting = undefined }
   setAudioSettings(settings: AudioSettings) {

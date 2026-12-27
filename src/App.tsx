@@ -19,7 +19,7 @@ import WaveformProgress from './components/WaveformProgress'
 import { Player, type PlayerHooks } from './lib/player'
 import { NativePlayer, hasNativePlayer, type NativeSnapshot } from './lib/nativePlayer'
 import { getAudioSettings, saveAudioSettings, type AudioSettings, type EqPreset } from './lib/audioEffects'
-import { isLikelyInstrumental } from './lib/musicFilter'
+import { isUnwantedTrack } from './lib/musicFilter'
 import { initialPlayer } from './lib/playerMachine'
 import { buildPlan, type DailyPlan } from './lib/dailyPlan'
 import { libraryRequest, sendPlan, type Library as ServerLibrary } from './lib/libraryClient'
@@ -367,6 +367,8 @@ export default function App() {
   const consecutiveWebFailures = useRef(0)
   const loadedTrackId = useRef<string | null>(null)
   const warmedIds = useRef(new Set<string>())
+  const activeIndexRef = useRef(0)
+  activeIndexRef.current = idx
 
   const quarantineTracks = useCallback((ids: string[]) => {
     const unique = [...new Set(ids.filter(Boolean))]
@@ -376,6 +378,11 @@ export default function App() {
     setHits(current => {
       const nextHits = current.filter(t => !bad.has(t.ytId))
       return nextHits.length === current.length ? current : nextHits
+    })
+    setQueue(current => {
+      const currentIdx = activeIndexRef.current
+      if (!current.some((t, i) => i > currentIdx && bad.has(t.ytId))) return current
+      return current.filter((t, i) => i <= currentIdx || !bad.has(t.ytId))
     })
     setMix(current => {
       if (!current || !current.tracks.some(t => bad.has(t.ytId))) return current
@@ -581,7 +588,7 @@ export default function App() {
       setHits([]); setSearching(false); return
     }
     const tracks = (results: Awaited<ReturnType<typeof searchMusic>>) =>
-      results.filter(h => !isLikelyInstrumental(h.title, h.artist) && !isUnplayable(h.id) && !isDownloadRemoved(h.id)).map(hitToTrack)
+      results.filter(h => !isUnwantedTrack(h.title, h.artist, '', h.album || '', h.id) && !isUnplayable(h.id) && !isDownloadRemoved(h.id)).map(hitToTrack)
     const cached = cachedSearch(term)
     if (cached) { setHits(tracks(cached)); setSearching(false); return }
     let active = true
@@ -1031,6 +1038,7 @@ export default function App() {
     const query = term.toLowerCase()
     return [...new Map(tracks.map(t => [t.ytId, t])).values()].filter(t =>
       !isUnplayable(t.ytId) && !isDownloadRemoved(t.ytId) &&
+      !isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId) &&
       (t.title + t.artist + t.genre).toLowerCase().includes(query))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, term, nativeDownloads, online, libraryError, mix, offRev, tasteRev])

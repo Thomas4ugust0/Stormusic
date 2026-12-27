@@ -1,5 +1,9 @@
 # Notas da versão — Stormusic
 
+## [1.3.3] — Filtro anti-plateia e validador de faixas mais rápido
+- Detecção aprimorada de faixas ao vivo e com plateia: o app agora filtra apresentações com público batendo palma, cantando junto, falas por cima, DVDs, podcasts e reações em todas as camadas (busca, Supermix, playlists de gênero, plano diário e validação de metadados completos), priorizando versões de estúdio oficiais.
+- Validador de faixas muito mais ágil: timeouts mais curtos, clientes rápidos priorizados antes do fallback lento, reutilização do extrator, pré-validação paralela das próximas faixas e troca imediata para a próxima música válida sem repetições desnecessárias.
+
 ## [1.3.2] — Atualizações automáticas no Android e Windows
 - Detecção automática de novas versões ao abrir o Stormusic (e em segundo plano), exibindo o aviso de atualização e as notas da versão sem precisar verificar manualmente.
 - Suporte completo a atualizações diretas no app Desktop (Windows) com verificação SHA-256, troca automática do executável portátil e toggle Estável/Beta nas duas direções.

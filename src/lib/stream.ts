@@ -23,7 +23,8 @@ export async function localRequest(path: string, init: RequestInit = {}, timeout
 }
 type RequestPurpose = 'play' | 'prefetch' | 'download'
 async function localAudio(id: string, purpose: RequestPurpose = 'play'): Promise<Resolved> {
-  const r = await (await localRequest(`/api/resolve/${id}`, { headers: { 'X-Stormusic-Purpose': purpose } })).json()
+  const timeout = purpose === 'prefetch' ? 10000 : purpose === 'play' ? 15000 : 30000
+  const r = await (await localRequest(`/api/resolve/${id}`, { headers: { 'X-Stormusic-Purpose': purpose } }, timeout)).json()
   if (r.duration) rememberDuration(id, r.duration)
   return { ...r, url: r.url ?? '', real: true }
 }
@@ -289,7 +290,7 @@ export const prefetch = async (ids: { ytId: string; idx: number }[], live: boole
         method: 'POST',
         headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: ids.slice(0, 5).map(t => t.ytId) }),
-      }, 30000)
+      }, 12000)
       if (response.status === 200) {
         const body = await response.json().catch(() => null)
         if (Array.isArray(body?.unplayableIds)) return body.unplayableIds

@@ -8,7 +8,7 @@ import { getRepeatDays, DAY_MS, isDownloadRemoved, isUnplayable, removedDownload
 // artists) and blended with an adaptive ~70% validated / ~30% exploratory ratio that smoothly
 // expands discovery when strict repeat cooldowns narrow the validated pool.
 import { GENRES, TRACKS, type Track } from './data.ts'
-import { isLikelyInstrumental } from './musicFilter.ts'
+import { isUnwantedTrack } from './musicFilter.ts'
 import { relatedMusic, type SearchHit } from './stream.ts'
 import type { Profile } from './supermix.ts'
 
@@ -150,7 +150,7 @@ export function eligibleTracks(tracks: Track[], now = Date.now()): Track[] {
   }
   const seen = new Set<string>()
   return tracks.filter(t => {
-    if (isLikelyInstrumental(t.title, t.artist, t.genre, t.ytId) || seen.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || broken.has(t.ytId)) return false
+    if (isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId) || seen.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || broken.has(t.ytId)) return false
     const heard = heardByArtist.get(artistKey(t.artist))
     if (heard) {
       const title = titleKey(t.title)
@@ -353,7 +353,7 @@ export function blendCandidates(
     const y = c.t.ytId
     const key = titleKey(c.t.title)
     const aff = m.artist.get(artistKey(c.t.artist)) ?? 0
-    if (isLikelyInstrumental(c.t.title, c.t.artist, c.t.genre, y) || isDownloadRemoved(y) || isUnplayable(y) || avoid.ids.has(y) || m.recent.has(y) || m.vote.get(y) === 'dislike' || aff < -1.5) continue
+    if (isUnwantedTrack(c.t.title, c.t.artist, c.t.genre, c.t.sub, y) || isDownloadRemoved(y) || isUnplayable(y) || avoid.ids.has(y) || m.recent.has(y) || m.vote.get(y) === 'dislike' || aff < -1.5) continue
     if ((m.track.get(y) ?? 0) < -0.5) continue
     if (banned.some((b) => sameSong(b, key))) continue
 
@@ -371,7 +371,7 @@ export function blendCandidates(
   for (const [y, sc] of m.track) {
     if (isDownloadRemoved(y) || isUnplayable(y) || sc < 1 || m.recent.has(y) || avoid.ids.has(y) || pool.has(y) || m.vote.get(y) === 'dislike') continue
     const t = toTrack(y)
-    if (t && !banned.some(b => sameSong(b, titleKey(t.title)))) {
+    if (t && !isUnwantedTrack(t.title, t.artist, t.genre, t.sub, y) && !banned.some(b => sameSong(b, titleKey(t.title)))) {
       comfort.push({ t, s: 0.4 + Math.min(sc, 6) * 0.25 + jitter() * 0.6 })
     }
   }

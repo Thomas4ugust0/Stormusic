@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { GENRES, TRACKS, type Track } from './data.ts'
-import { isLikelyInstrumental } from './musicFilter.ts'
+import { isLikelyInstrumental, isLikelyLiveOrAudience, isUnwantedTrack } from './musicFilter.ts'
 import { blendCandidates, scoreTaste, type Cand } from './taste.ts'
 import { dailyGenreQuery, dailyRotate, localDayKey } from './genrePlaylists.ts'
 
@@ -25,11 +25,59 @@ test('all 20 genres have subgenres, rotating queries, and playable seed tracks',
     const seeds = TRACKS.filter(t => t.genre === genre.id)
     assert.ok(seeds.length >= 3, `${genre.id} should have >= 3 seed tracks`)
     for (const seed of seeds) {
-      assert.equal(isLikelyInstrumental(seed.title, seed.artist, seed.genre, seed.ytId), false, `${seed.title} in ${genre.id} must not be blocked`)
+      assert.equal(isUnwantedTrack(seed.title, seed.artist, seed.genre, seed.sub, seed.ytId), false, `${seed.title} in ${genre.id} must not be blocked`)
     }
   }
   assert.equal(isLikelyInstrumental('Bohemian Rhapsody (Karaoke Version)', 'Karaoke King', 'rock'), true)
   assert.equal(isLikelyInstrumental('Song Name (Backing Track)', 'Band', 'pop'), true)
+})
+
+test('audience and live detector blocks crowd/DVD/live/talking tracks without false positives on studio songs', () => {
+  const blocked: [string, string, string][] = [
+    ['Evidências (Ao Vivo)', 'Chitãozinho & Xororó', ''],
+    ['Atrasadinha - Ao Vivo em São Paulo', 'Felipe Araújo', ''],
+    ['Bohemian Rhapsody (Live Aid 1985)', 'Queen', ''],
+    ['Bohemian Rhapsody', 'Queen', "Live at Wembley '86"],
+    ['Cheia de Manias', 'Raça Negra', 'DVD Ao Vivo'],
+    ['Infiel - Vídeo Oficial do DVD', 'Marília Mendonça', ''],
+    ['Come As You Are (MTV Unplugged)', 'Nirvana', ''],
+    ['Ainda Gosto Dela', 'Skank', 'Acústico MTV'],
+    ['Fix You (Live in Buenos Aires)', 'Coldplay', ''],
+    ['Wonderwall - Live', 'Oasis', ''],
+    ['Despacito (En Vivo)', 'Luis Fonsi', ''],
+    ['Song Name | NPR Music Tiny Desk Concert', 'Artist', ''],
+    ['Song Name', 'KEXP', ''],
+    ['Song Name (Plateia Cantando)', 'Artist', ''],
+    ['Song Name (Crowd Singing)', 'Artist', ''],
+    ['Song Name (Fancam)', 'Artist', ''],
+    ['Lugar Secreto (Ministração)', 'Gabriela Rocha', ''],
+    ['Reagindo a Evidências', 'Canal React', ''],
+    ['Podcast com Artista', 'Podpah', ''],
+    ['Piseiro', 'Grupo', 'Churrasquinho do Menos É Mais'],
+    ['Música Sertaneja', 'Gusttavo Lima', 'Buteco em Goiânia'],
+    ['Pagode', 'Thiaguinho', 'Tardezinha 2'],
+    ['Song (Rock in Rio 2024)', 'Artist', ''],
+  ]
+  for (const [title, artist, album] of blocked) {
+    assert.equal(isLikelyLiveOrAudience(title, artist, album), true, `expected audience/live rejection for: ${title} / ${artist} / ${album}`)
+  }
+
+  const allowed: [string, string, string][] = [
+    ['O Show Tem Que Continuar', 'Fundo de Quintal', 'Samba de Raiz'],
+    ['The Show Must Go On', 'Queen', 'Innuendo'],
+    ['Live Forever', 'Oasis', 'Definitely Maybe'],
+    ['Live Your Life', 'T.I.', 'Paper Trail'],
+    ['Applause', 'Lady Gaga', 'ARTPOP'],
+    ['Festival', 'Sigur Rós', 'Með suð í eyrum'],
+    ['Creep (Acoustic)', 'Radiohead', 'Pablo Honey'],
+    ['Ainda Gosto Dela', 'Skank', 'Acústico'],
+    ['Alive', 'Pearl Jam', 'Ten'],
+    ['Evidências', 'Chitãozinho & Xororó', 'Cowboy do Asfalto'],
+    ['Live Through This', 'Hole', 'Live Through This'],
+  ]
+  for (const [title, artist, album] of allowed) {
+    assert.equal(isLikelyLiveOrAudience(title, artist, album), false, `must not falsely reject studio track: ${title} / ${artist} / ${album}`)
+  }
 })
 
 test('blendCandidates maintains ~70/30 validated vs exploratory ratio without back-to-back artists', () => {

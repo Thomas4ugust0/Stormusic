@@ -21,6 +21,12 @@ final class LocalEngine {
         }
     }
 
+    static final class ExtractionFailedException extends IOException {
+        ExtractionFailedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     private static final Executor REQUESTS = executor(2, 32);
     private static final Executor RESOLVE = executor(2, 16);
     private static final Executor PREFETCH = new ThreadPoolExecutor(
@@ -80,7 +86,11 @@ final class LocalEngine {
             if (message != null && message.contains("TrackUnavailable")) {
                 throw new TrackUnavailableException("Faixa indisponível", failure);
             }
-            throw new IOException("Faixa indisponível no motor Android", failure);
+            if (message != null && message.contains("NetworkError")) {
+                throw new IOException("Falha de rede no motor Android", failure);
+            }
+            // The Python engine already exhausted its multi-client fallback cascade.
+            throw new ExtractionFailedException("Faixa não pôde ser resolvida no motor Android", failure);
         }
     }
 

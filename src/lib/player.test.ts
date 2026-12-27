@@ -49,9 +49,9 @@ test('prepared audio swaps without resolving twice; waiting advance fires once a
   await player.load('next', async () => { throw new Error('must use reserve') })
   assert.notEqual(player.audio, old); assert.equal(player.audio.src, 'next'); assert.equal(player.state.status, 'playing')
   const audio = player.audio as unknown as FakeAudio
-  audio.onwaiting?.(); t.mock.timers.tick(7999); assert.equal(advances, 0)
+  audio.onwaiting?.(); t.mock.timers.tick(4999); assert.equal(advances, 0)
   player.intent(false); t.mock.timers.tick(1); assert.equal(advances, 0)
-  player.intent(true); audio.onwaiting?.(); t.mock.timers.tick(8000); assert.equal(advances, 1)
+  player.intent(true); audio.onwaiting?.(); t.mock.timers.tick(5000); assert.equal(advances, 1)
   audio.onended?.(); assert.equal(advances, 1)
 })
 
@@ -161,4 +161,22 @@ test('player silently retries transient failures and delegates permanent failure
   // 4. prepare() proactively flags permanently unavailable upcoming tracks
   await player.prepare('brokennext1', async () => { throw new Error('Faixa privada ou indisponível.') })
   assert.deepEqual(preparedFailed, ['brokennext1'])
+
+  // 5. Timeout errors fail fast without doubling latency via a second resolve attempt
+  let timeoutAttempts = 0
+  await player.load('slowtrack01', async () => {
+    timeoutAttempts++
+    throw new Error('Resolução demorou demais. Tente novamente.')
+  })
+  assert.equal(timeoutAttempts, 1)
+  assert.deepEqual(failed.at(-1), { id: 'slowtrack01', permanent: false })
+
+  // 6. Audience/live rejections are treated as permanent and never retried
+  let audienceAttempts = 0
+  await player.load('livetrack01', async () => {
+    audienceAttempts++
+    throw new Error('Faixa ao vivo ou com plateia ignorada.')
+  })
+  assert.equal(audienceAttempts, 1)
+  assert.deepEqual(failed.at(-1), { id: 'livetrack01', permanent: true })
 })

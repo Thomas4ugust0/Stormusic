@@ -99,5 +99,5 @@ export function isPermanentTrackFailure(message: string): boolean {
   if (/recusou esta conex|verifique a conex|sem conex|não respondeu|timeout|429|403|limite de armazenamento|interrompido|servidor parado/.test(text)) {
     return false
   }
-  return /indisponível|ao vivo|não retornou|inválido|removida|privada|restrição de idade|copyright|404|private|unavailable|track_unavailable|live_not_supported|video_private|video_age_restricted|format/.test(text)
+  return /indisponível|ao vivo|plateia|público|publico|audience_not_supported|não retornou|inválido|removida|privada|restrição de idade|copyright|404|private|unavailable|track_unavailable|live_not_supported|video_private|video_age_restricted|format/.test(text)
 }

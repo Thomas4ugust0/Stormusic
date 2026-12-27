@@ -39,6 +39,8 @@ test('missing direct M4A and a rejected media URL use the full extractor', async
   assert.equal((await resolver.resolveTrack('blocked0000')).url, 'https://fixture.invalid/blocked0000')
   await assert.rejects(resolver.resolveTrack('deadtrack00'), { code: 'track_unavailable' })
   assert.equal(resolver.isUnplayable('deadtrack00'), true)
+  await assert.rejects(resolver.resolveTrack('audiencetrk'), { code: 'audience_not_supported' })
+  assert.equal(resolver.isUnplayable('audiencetrk'), true)
   assert.match((await resolver.resolveTrack('renew000000')).url, /fast=true$/)
   resolver.invalidateResolved('renew000000')
   assert.match((await resolver.resolveTrack('renew000000')).url, /fast=false$/)

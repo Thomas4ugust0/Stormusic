@@ -3,12 +3,13 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { ApiError, extract, videoId } from './runtime.ts'
 import { noteCache, noteExtraction } from './metrics.ts'
+import { isAudienceTrackInfo } from './music.ts'
 
 export type Purpose = 'play' | 'prefetch' | 'download'
 export type Resolved = { url: string; headers?: Record<string, string>; duration: number; source: string; mime: string; bitrate: number; expires: number }
 type Job = { id: string; priority: number; run: () => Promise<void> }
 const UNPLAYABLE_TTL_MS = 7 * 86400_000
-const PERMANENT_CODES = new Set(['track_unavailable', 'live_not_supported', 'video_private', 'video_age_restricted'])
+const PERMANENT_CODES = new Set(['track_unavailable', 'live_not_supported', 'audience_not_supported', 'video_private', 'video_age_restricted'])
 export function createResolver(options: { workerFactory?: () => ChildProcessWithoutNullStreams; timeoutMs?: number; clock?: () => number } = {}) {
 const clock = options.clock || Date.now
 const priorities = { play: 0, prefetch: 1, download: 2 }
@@ -66,7 +67,7 @@ function boot() {
 function request(id: string, fast: boolean): Promise<any> {
   return new Promise((resolve, reject) => {
     const child = boot(), requestId = ++serial
-    const timer = setTimeout(() => { answer = undefined; if (worker === child) worker = undefined; child.kill(); reject(new ApiError('extract_timeout', 'Resolução demorou demais. Tente novamente.', 504, true)) }, options.timeoutMs ?? 20000)
+    const timer = setTimeout(() => { answer = undefined; if (worker === child) worker = undefined; child.kill(); reject(new ApiError('extract_timeout', 'Resolução demorou demais. Tente novamente.', 504, true)) }, options.timeoutMs ?? 12000)
     answer = { id: requestId, done: value => {
       clearTimeout(timer)
       if (!value.error) { resolve(value.result); return }
@@ -75,9 +76,11 @@ function request(id: string, fast: boolean): Promise<any> {
         ? 'O YouTube recusou a extração. O lote fará uma pausa.'
         : value.error === 'live_not_supported'
           ? 'Transmissões ao vivo não são suportadas.'
-          : value.error === 'track_unavailable'
-            ? 'Faixa indisponível.'
-            : 'Não foi possível resolver esta faixa.'
+          : value.error === 'audience_not_supported'
+            ? 'Faixa ao vivo ou com plateia ignorada.'
+            : value.error === 'track_unavailable'
+              ? 'Faixa indisponível.'
+              : 'Não foi possível resolver esta faixa.'
       reject(new ApiError(value.error, message, permanent ? 404 : 502, !permanent))
     }, fail: error => { clearTimeout(timer); reject(error) } }
     child.stdin.write(JSON.stringify({ id: requestId, video: id, fast }) + '\n')
@@ -122,9 +125,11 @@ function resolveTrack(id: string, purpose: Purpose = 'play'): Promise<Resolved> 
         try { j = await extractAudio(id, fast, purpose) }
         catch (error) {
           if (!fast || !(error instanceof ApiError) || !['format_unavailable', 'source_blocked'].includes(error.code)) throw error
+          if (purpose === 'prefetch' && error.code === 'source_blocked') throw error
           j = await extractAudio(id, false, purpose)
         }
-        if (j.is_live || ['is_live', 'is_upcoming'].includes(j.live_status)) throw new ApiError('live_not_supported', 'Transmissões ao vivo não são suportadas.', 404, false)
+        if (j.is_live || j.was_live || ['is_live', 'is_upcoming', 'was_live', 'post_live'].includes(j.live_status)) throw new ApiError('live_not_supported', 'Transmissões ao vivo não são suportadas.', 404, false)
+        if (isAudienceTrackInfo(j)) throw new ApiError('audience_not_supported', 'Faixa ao vivo ou com plateia ignorada.', 404, false)
         const url = new URL(j.url)
         if (url.protocol !== 'https:' && url.protocol !== 'http:') throw failure()
         const expires = Math.min(clock() + 5 * 3600000, (Number(url.searchParams.get('expire')) * 1000 || Infinity) - 60000)
