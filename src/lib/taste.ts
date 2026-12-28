@@ -50,7 +50,7 @@ export function rememberArtistSeed(artist: string, track: Track) {
     title: track.title,
     artist: track.artist,
     dur: knownDuration(track.ytId, track.dur),
-    sub: track.sub || 'Música',
+    sub: track.sub && track.sub !== 'Música' && track.sub !== 'Music' ? track.sub : '',
     genre: track.genre !== 'yt' ? track.genre : store.meta[track.ytId]?.genre,
   }
   save()
@@ -92,9 +92,9 @@ export function rememberDuration(id: string, duration: number, track?: Track) {
   const previous = store.meta[id]
   if (previous || t) {
     store.meta[id] = {
-      title: previous?.title || t!.title,
-      artist: previous?.artist || t!.artist,
-      sub: previous?.sub || t!.sub,
+      title: previous?.title || t?.title || '',
+      artist: previous?.artist || t?.artist || '',
+      sub: previous?.sub || t?.sub || '',
       genre: previous?.genre || (t && t.genre !== 'yt' ? t.genre : undefined),
       dur: duration || previous?.dur || 0,
     }
@@ -224,21 +224,36 @@ export function eligibleTracks(tracks: Track[], now = Date.now()): Track[] {
   if (!tracks.length) return []
   const events = tasteEvents(), recent = recentIds(events, now), disliked = dislikedIds(store.ev), removed = new Set(removedDownloads()), broken = unplayableIds(now)
   const heardByArtist = new Map<string, string[]>()
+  const heardGenericTitles: string[] = []
   for (const id of recent) {
     const meta = store.meta[id]
     if (!meta) continue
+    const title = titleKey(meta.title)
+    if (!title) continue
     const artist = artistKey(meta.artist)
-    const titles = heardByArtist.get(artist) ?? []
-    titles.push(titleKey(meta.title))
-    heardByArtist.set(artist, titles)
+    if (!artist || ['desconhecido', 'unknown', 'artista', 'various artists'].includes(artist)) {
+      heardGenericTitles.push(title)
+    } else {
+      const titles = heardByArtist.get(artist) ?? []
+      titles.push(title)
+      heardByArtist.set(artist, titles)
+    }
   }
   const seen = new Set<string>()
+  const seenByArtist = new Map<string, string[]>()
   return tracks.filter(t => {
     if (isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId) || seen.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || broken.has(t.ytId)) return false
-    const heard = heardByArtist.get(artistKey(t.artist))
-    if (heard) {
-      const title = titleKey(t.title)
-      if (heard.some(previous => sameSong(previous, title))) return false
+    const ak = artistKey(t.artist)
+    const title = titleKey(t.title)
+    if (title) {
+      const heard = heardByArtist.get(ak)
+      if (heard && heard.some(previous => sameSong(previous, title))) return false
+      if (heardGenericTitles.some(previous => sameSong(previous, title))) return false
+      const key = ak || '__generic__'
+      const alreadyInList = seenByArtist.get(key) ?? []
+      if (alreadyInList.some(prev => sameSong(prev, title))) return false
+      alreadyInList.push(title)
+      seenByArtist.set(key, alreadyInList)
     }
     seen.add(t.ytId); return true
   })
@@ -368,7 +383,8 @@ export const stats = () => { const m = model(null); return { signals: store.ev.l
 function toTrack(y: string): Track | null {
   const local = TRACKS.find((t) => t.ytId === y); if (local) return { ...local, dur: knownDuration(y, local.dur) }
   const m = store.meta[y]; if (!m) return null
-  return { id: 'yt:' + y, ytId: y, title: m.title, artist: m.artist, genre: m.genre || inferGenre({ artist: m.artist, genre: 'yt' }), sub: m.sub || 'Música', moods: [], energy: 0.5, dur: m.dur }
+  const cleanSub = m.sub && !/^(m[uú]sica|music|spotify)$/i.test(m.sub.trim()) ? m.sub : ''
+  return { id: 'yt:' + y, ytId: y, title: m.title, artist: m.artist, genre: m.genre || inferGenre({ artist: m.artist, genre: 'yt' }), sub: cleanSub, moods: [], energy: 0.5, dur: m.dur }
 }
 const ARTIST_TITLE_SPLIT_RE = /^(.{2,60}?)\s+(?:-|–|—)\s+(.{2,})$/
 const INVALID_ARTIST_RE = /^(?:desconhecido|unknown|various artists|topic|music)$/i
@@ -392,7 +408,9 @@ function resolveArtistAndTitleFromHit(h: SearchHit): { artist: string; title: st
 
 export const hitToTrack = (h: SearchHit): Track => {
   const { artist, title } = resolveArtistAndTitleFromHit(h)
-  return { id: 'yt:' + h.id, ytId: h.id, title, artist, genre: inferGenre({ artist, genre: 'yt' }), sub: h.album || 'Música', moods: [], energy: 0.5, dur: knownDuration(h.id, h.duration ?? 0) }
+  const rawAlbum = (h.album || '').trim()
+  const sub = rawAlbum && !/^(m[uú]sica|music|spotify)$/i.test(rawAlbum) ? rawAlbum : ''
+  return { id: 'yt:' + h.id, ytId: h.id, title, artist, genre: inferGenre({ artist, genre: 'yt' }), sub, moods: [], energy: 0.5, dur: knownDuration(h.id, h.duration ?? 0) }
 }
 export const hitToGenreTrack = (h: SearchHit, genreHint: string): Track => {
   const track = hitToTrack(h)

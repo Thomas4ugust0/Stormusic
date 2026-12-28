@@ -137,7 +137,7 @@ public final class PlaybackService extends MediaLibraryService {
         player.setRepeatMode(Player.REPEAT_MODE_OFF);
         player.addListener(new Player.Listener() {
             @Override public void onMediaItemTransition(MediaItem item, int reason) {
-                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) finishTrack();
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) finishTrack();
                 finishedTrack = false;
                 skippedToEnd = false;
                 stalledTicks = 0;
@@ -671,8 +671,8 @@ public final class PlaybackService extends MediaLibraryService {
                     String album = download.optString("album");
                     JSONObject track = new JSONObject().put("id", "yt:" + id).put("ytId", id)
                         .put("title", download.optString("title", id))
-                        .put("artist", artist.isEmpty() ? "Desconhecido" : artist)
-                        .put("genre", "yt").put("sub", album.isEmpty() ? "Música" : album)
+                        .put("artist", artist.isEmpty() ? "Artista" : artist)
+                        .put("genre", "yt").put("sub", album)
                         .put("moods", new JSONArray()).put("energy", 0.5)
                         .put("dur", download.optDouble("duration", 0));
                     items.add(playableTrack(track, id));
@@ -760,20 +760,66 @@ public final class PlaybackService extends MediaLibraryService {
         for (int i = 0; i < items.size(); i++) if (items.get(i).mediaId.equals(id)) return i;
         return -1;
     }
+    private static String normalizeSongKey(String title, String artist) {
+        if (title == null || title.isEmpty()) return "";
+        String t = java.text.Normalizer.normalize(title, java.text.Normalizer.Form.NFD)
+            .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+            .toLowerCase(java.util.Locale.ROOT)
+            .replaceAll("\\(.*?\\)|\\[.*?\\]|\\{.*?\\}", " ")
+            .replaceAll("\\s[-–—|:]\\s.*$", " ")
+            .replaceAll("\\b(remaster(ed)?|\\d{4}\\s+remaster|official|oficial|audio|video|lyrics?|edit|version)\\b", " ")
+            .replaceAll("[^a-z0-9]+", " ").trim();
+        if (t.isEmpty()) return "";
+        String a = artist == null ? "" : java.text.Normalizer.normalize(artist, java.text.Normalizer.Form.NFD)
+            .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+            .toLowerCase(java.util.Locale.ROOT)
+            .split(",|&| feat\\.?| ft\\.?")[0]
+            .replaceAll("[^a-z0-9]+", " ").trim();
+        if (a.isEmpty() || "desconhecido".equals(a) || "artista".equals(a) || "unknown".equals(a)) return "::" + t;
+        return a + "::" + t;
+    }
     private boolean recentlyHeard(String id) {
+        return recentlyHeard(id, null, null);
+    }
+    private boolean recentlyHeard(String id, String title, String artist) {
         if (repeatDays <= 0) return false;
-        JSONObject event = history.optJSONObject(id);
-        return event != null && event.optLong("at") > System.currentTimeMillis() - repeatDays * 86400000L;
+        long cutoff = System.currentTimeMillis() - repeatDays * 86400000L;
+        JSONObject direct = history.optJSONObject(id);
+        if (direct != null && direct.optLong("at") > cutoff) return true;
+        String targetKey = normalizeSongKey(title, artist);
+        if (targetKey.isEmpty()) return false;
+        String targetTitleOnly = targetKey.contains("::") ? targetKey.substring(targetKey.indexOf("::") + 2) : "";
+        Iterator<String> keys = history.keys();
+        while (keys.hasNext()) {
+            JSONObject ev = history.optJSONObject(keys.next());
+            if (ev == null || ev.optLong("at") <= cutoff) continue;
+            JSONObject tr = ev.optJSONObject("track");
+            if (tr == null) continue;
+            String histKey = normalizeSongKey(tr.optString("title"), tr.optString("artist"));
+            if (histKey.isEmpty()) continue;
+            if (histKey.equals(targetKey)) return true;
+            if ((histKey.startsWith("::") || targetKey.startsWith("::")) && !targetTitleOnly.isEmpty()
+                    && histKey.endsWith("::" + targetTitleOnly)) return true;
+        }
+        return false;
     }
     private List<MediaItem> items(JSONArray tracks, String currentId) throws Exception {
+        return items(tracks, currentId, false);
+    }
+    private List<MediaItem> items(JSONArray tracks, String currentId, boolean ignoreRepeat) throws Exception {
         if (tracks.length() > 200) throw new IllegalArgumentException("Fila acima de 200 faixas.");
-        List<MediaItem> items = new ArrayList<>(); Set<String> ids = new HashSet<>();
+        List<MediaItem> items = new ArrayList<>(); Set<String> ids = new HashSet<>(); Set<String> songs = new HashSet<>();
         for (int i = 0; i < tracks.length(); i++) {
             JSONObject track = tracks.getJSONObject(i);
             String id = track.getString("ytId");
+            String title = track.optString("title");
+            String artist = track.optString("artist");
             if (!id.matches("[A-Za-z0-9_-]{11}")) throw new IllegalArgumentException("ID de faixa inválido.");
             if (reportedUnplayable.contains(id)) continue;
-            if (!ids.add(id) || (!id.equals(currentId) && (recentlyHeard(id) || "dislike".equals(feedback.kind(id))))) continue;
+            if (!ids.add(id)) continue;
+            if (!ignoreRepeat && !id.equals(currentId) && (recentlyHeard(id, title, artist) || "dislike".equals(feedback.kind(id)))) continue;
+            String songKey = normalizeSongKey(title, artist);
+            if (!ignoreRepeat && !id.equals(currentId) && !songKey.isEmpty() && !songs.add(songKey)) continue;
             items.add(playableTrack(track, id));
         }
         return items;
@@ -798,11 +844,12 @@ public final class PlaybackService extends MediaLibraryService {
                 String currentId = player.getCurrentMediaItem() == null ? "" : player.getCurrentMediaItem().mediaId;
                 String selected = input.getString("selected");
                 boolean preserve = input.optBoolean("preserve");
+                boolean ignoreRepeat = input.optBoolean("ignoreRepeat");
                 // A response delayed by a suspended web view must not rewind an autonomous transition.
                 if (preserve && !currentId.equals(input.optString("expected"))) return;
                 repeatDays = Math.max(0, Math.min(10, input.optInt("repeatDays", repeatDays)));
-                if (!selected.equals(currentId) && recentlyHeard(selected)) throw new IllegalArgumentException("Faixa dentro do intervalo sem repetição.");
-                List<MediaItem> incoming = items(input.getJSONArray("tracks"), currentId);
+                if (!ignoreRepeat && !selected.equals(currentId) && recentlyHeard(selected)) throw new IllegalArgumentException("Faixa dentro do intervalo sem repetição.");
+                List<MediaItem> incoming = items(input.getJSONArray("tracks"), currentId, ignoreRepeat);
                 int at = indexOf(incoming, selected);
                 if (at < 0 && !preserve && !incoming.isEmpty()) {
                     at = 0;

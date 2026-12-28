@@ -1,0 +1,4 @@
+FIRST_ERR:TypeError: Cannot read properties of undefined (reading 'sub')
+    at rememberDuration (file:///data/data/com.termux/files/home/stormusic/.tmp-ui-HK64gq/lib/taste.mjs:100:37)
+    at localAudio (file:///data/data/com.termux/files/home/stormusic/.tmp-ui-HK64gq/lib/stream.mjs:30:9)
+    at async Player.load (file:///data/data/com.termux/files/home/stormusic/.tmp-ui-HK64gq/lib/player.mjs:242:26)

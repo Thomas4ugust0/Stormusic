@@ -475,6 +475,13 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
   )
 }
 
+const cleanTrackSub = (t: Track): string => {
+  const sub = (t.sub || '').trim()
+  if (!sub || /^(m[uú]sica|music|spotify)$/i.test(sub)) return ''
+  if (sub.toLowerCase() === t.title.trim().toLowerCase() || sub.toLowerCase() === t.artist.trim().toLowerCase()) return ''
+  return sub
+}
+
 function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPlaylist }: {
   t: Track
   active?: boolean
@@ -486,6 +493,7 @@ function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPla
   onAddToPlaylist?: () => void
 }) {
   const duration = knownDuration(t.ytId, t.dur)
+  const subLabel = cleanTrackSub(t)
   if (onAddToPlaylist) {
     return (
       <div className={`track-row w-full flex items-center gap-2 ${active ? 'bg-white/[0.07]' : ''}`}>
@@ -507,7 +515,7 @@ function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPla
           </div>
           <div className="flex-1 min-w-0">
             <div className={`line-clamp-2 text-[15px] font-medium leading-[1.3] ${active ? 'text-[#ff4e6b]' : 'text-white/95'}`}>{t.title}</div>
-            <div className="truncate text-[13px] text-white/55 mt-0.5">{t.artist}{t.sub ? ` • ${t.sub}` : ''}</div>
+            <div className="truncate text-[13px] text-white/55 mt-0.5">{t.artist}{subLabel ? ` • ${subLabel}` : ''}</div>
           </div>
           {duration > 0 && <span className="text-white/45 text-[12px] tabular-nums shrink-0">{fmt(duration)}</span>}
           {right}
@@ -542,7 +550,7 @@ function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPla
       </div>
       <div className="flex-1 min-w-0">
         <div className={`line-clamp-2 text-[15px] font-medium leading-[1.3] ${active ? 'text-[#ff4e6b]' : 'text-white/95'}`}>{t.title}</div>
-        <div className="truncate text-[13px] text-white/55 mt-0.5">{t.artist}{t.sub ? ` • ${t.sub}` : ''}</div>
+        <div className="truncate text-[13px] text-white/55 mt-0.5">{t.artist}{subLabel ? ` • ${subLabel}` : ''}</div>
       </div>
       {duration > 0 && <span className="text-white/45 text-[12px] tabular-nums shrink-0">{fmt(duration)}</span>}
       {right}
@@ -758,16 +766,19 @@ export default function App() {
       const expectedDuration = (tracks: Track[]) => totalDuration(NATIVE
         ? tracks.filter(track => !failed.has(track.ytId))
         : tracks)
-      const makePlan = (candidates: Track[]) => {
+      const makePlan = (candidates: Track[], preferFresh = false) => {
         const withDurations = (tracks: Track[]) => tracks.map(track => ({
           ...track, dur: durations.get(track.ytId) || knownDuration(track.ytId, track.dur),
         }))
-        if (!NATIVE) return buildPlan({ previous, events, candidates: withDurations(candidates), now })
-        const pending = withDurations([...(previous?.tracks || []), ...candidates])
+        if (!NATIVE) return buildPlan({ previous: preferFresh ? null : previous, events, candidates: withDurations(candidates), now })
+        const pending = withDurations(preferFresh ? [...candidates, ...(previous?.tracks || [])] : [...(previous?.tracks || []), ...candidates])
         const options = { previous: null, events, now, size: 1 }
-        const available = eligibleTracks([
-          ...downloads, ...pending.filter(track => !failed.has(track.ytId)), ...pending.filter(track => failed.has(track.ytId)),
-        ])
+        const freshPool = pending.filter(track => !failed.has(track.ytId))
+        const available = eligibleTracks(
+          preferFresh
+            ? [...freshPool, ...downloads, ...pending.filter(track => failed.has(track.ytId))]
+            : [...downloads, ...freshPool, ...pending.filter(track => failed.has(track.ytId))],
+        )
         const plan = buildPlan({ ...options, candidates: available })
         if (expectedDuration(plan.tracks) >= OFFLINE_TARGET_SECONDS || available.length <= plan.tracks.length) return plan
         const longer = buildPlan({ ...options, candidates: [...available].sort((a, b) =>
@@ -775,7 +786,7 @@ export default function App() {
         return expectedDuration(longer.tracks) > expectedDuration(plan.tracks) ? longer : plan
       }
       let candidates = context.mix?.tracks || []
-      let plan = makePlan(candidates)
+      let plan = makePlan(candidates, false)
       if (force || (!NATIVE && plan.tracks.length < 25) || expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
         try {
           const generated = await generateSupermix(context.profile, 40)
@@ -784,9 +795,9 @@ export default function App() {
           setGenreRev(r => r + 1)
         }
         catch { setMixErr('Não foi possível buscar novas músicas. O intervalo e as remoções continuam sendo respeitados.') }
-        plan = makePlan(candidates)
+        plan = makePlan(candidates, force)
         if (NATIVE && expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
-          plan = makePlan([...candidates, ...buildBlock(context.profile, context.fb, 'all', plan.tracks.map(track => track.id), 40)])
+          plan = makePlan([...candidates, ...buildBlock(context.profile, context.fb, 'all', plan.tracks.map(track => track.id), 40)], force)
         }
       }
       plan.tracks = eligibleTracks(plan.tracks)
@@ -943,6 +954,7 @@ export default function App() {
       if (found >= 0) startIndex = found
     }
     radioSeed.current = null
+    if (player.current instanceof NativePlayer) player.current.ignoreRepeatNext = true
     setQueue(ordered)
     setIdx(startIndex)
     player.current?.intent(true, player.current.state.trackId !== ordered[startIndex]?.ytId)

@@ -1,5 +1,12 @@
 # Notas da versão — Stormusic
 
+## [1.4.4] — Migração do Spotify, Playlists completas, busca de artistas e anti-repetição reforçado
+- Migração completa do Spotify: importe o pacote oficial ("Baixe seus dados" em .zip ou .json, Dados da conta e Histórico ampliado) para calibrar recomendações do Supermix com o seu gosto e mesclar sua biblioteca direto nas Curtidas, ou traga playlists públicas instantaneamente por link (`open.spotify.com/playlist/...`).
+- Nova aba dedicada **Playlists** no lugar de Amostras: concentra Supermix, Músicas baixadas, Curtidas, playlists criadas e playlists migradas do Spotify, com busca integrada dentro da própria playlist para adicionar músicas com um toque.
+- Busca livre e dedicada de artistas no Onboarding (YouTube Music + Deezer) com equilíbrio anti-monopólio para manter o Supermix variado e fiel ao seu gosto.
+- Metadados completos nas buscas do YouTube Music (eliminando "Desconhecido" e o rótulo repetitivo "• Música"), cabeçalho com nome Stormusic em branco e foco limpo sem borda vermelha nos campos de busca.
+- Reforço no intervalo anti-repetição do Supermix: agora bloqueia também versões alternativas/remasterizadas da mesma música com ID diferente, aposenta faixas puladas dos downloads automáticos e prioriza faixas inéditas ao atualizar o Supermix.
+
 ## [1.4.3] — Busca dentro de playlists e refinamento de interface
 - Busca integrada diretamente dentro de cada playlist: pesquise músicas sem sair da playlist e adicione ou remova faixas com um toque.
 - No Onboarding, pressionar Enter ao pesquisar um artista agora recolhe o teclado e exibe os artistas encontrados para seleção, sem adicionar texto digitado automaticamente.

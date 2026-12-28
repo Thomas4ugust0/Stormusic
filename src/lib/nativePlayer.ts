@@ -49,6 +49,7 @@ export class NativePlayer {
   disposed = false
   appliedSignature = ''
   repeatDays = getRepeatDays()
+  ignoreRepeatNext = false
   feedbackRevision = 0
   feedbackSignature = ''
   received = 0
@@ -131,7 +132,16 @@ export class NativePlayer {
     if (this.pendingTrack === id) return
     if (this.state.trackId === id && this.state.status !== 'error' && !this.ended) return
     this.pendingTrack = id
-    await this.command({ type: 'queue', tracks: this.tracks, selected: id, play: this.state.wantPlay, repeatDays: getRepeatDays() })
+    const ignoreRepeat = this.ignoreRepeatNext
+    this.ignoreRepeatNext = false
+    await this.command({
+      type: 'queue',
+      tracks: this.tracks,
+      selected: id,
+      play: this.state.wantPlay,
+      repeatDays: getRepeatDays(),
+      ...(ignoreRepeat ? { ignoreRepeat: true } : {}),
+    })
     if (this.pendingTrack === id) this.pendingTrack = ''
   }
   async prepare(_id: string, _resolve: unknown) { /* Native playlist handles next-track loading. */ }

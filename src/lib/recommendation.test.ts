@@ -239,4 +239,31 @@ test('hitToTrack extracts artist from title separators and avoids Desconhecido',
 
   const noArtist = hitToTrack({ id: '12345678901', title: 'Instrumental Piece', artist: '', album: null, duration: 180 })
   assert.notEqual(noArtist.artist, 'Desconhecido')
+  assert.equal(noArtist.sub, '')
+})
+
+test('eligibleTracks blocks remastered/alternate ytId variations of recently heard songs and deduplicates them', async t => {
+  const map = new Map<string, string>()
+  const prevStorage = globalThis.localStorage
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v) },
+      removeItem: (k: string) => { map.delete(k) },
+    },
+  })
+  t.after(() => { Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage }) })
+
+  const { eligibleTracks, markPlayed, reloadTaste } = await import('./taste.ts')
+  reloadTaste()
+  const now = 20_000_000_000
+  const original = makeTrack('origsand001', 'Enter Sandman', 'Metallica')
+  const remaster = makeTrack('remasand002', 'Enter Sandman (Remastered)', 'Metallica')
+  const another1 = makeTrack('oneorig0001', 'One', 'Metallica')
+  const another2 = makeTrack('onerem00002', 'One (Remastered)', 'Metallica')
+  markPlayed(original, now - 60_000)
+
+  const out = eligibleTracks([remaster, another1, another2], now)
+  assert.deepEqual(out.map(x => x.ytId), ['oneorig0001'])
 })
