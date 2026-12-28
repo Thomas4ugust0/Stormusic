@@ -267,8 +267,16 @@ export function PlusIcon({ size = 18, ...props }: IconProps) {
   )
 }
 
-export function PlaylistIcon({ size = 18, ...props }: IconProps) {
-  return (
+export function PlaylistIcon({ size = 18, filled, ...props }: IconProps) {
+  return filled ? (
+    <svg {...base(size, props)}>
+      <rect x="3.5" y="5" width="14.5" height="2.4" rx="1.2" fill="currentColor" />
+      <rect x="3.5" y="10.2" width="10.5" height="2.4" rx="1.2" fill="currentColor" />
+      <rect x="3.5" y="15.4" width="7.5" height="2.4" rx="1.2" fill="currentColor" />
+      <circle cx="16.8" cy="16.5" r="3" fill="currentColor" />
+      <path stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" d="M18.8 16.5V9.5l2.7-.75" />
+    </svg>
+  ) : (
     <svg {...base(size, props)}>
       <path stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" d="M4 6.5h14M4 11.5h10M4 16.5h7" />
       <circle cx="17" cy="16.5" r="2.25" stroke="currentColor" strokeWidth="1.8" />

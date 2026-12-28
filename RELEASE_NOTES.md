@@ -1,5 +1,11 @@
 # Notas da versão — Stormusic
 
+## [1.4.1] — Aba Playlists dedicada, busca livre de artistas no onboarding e correções
+- Nova aba **Playlists** no lugar de Amostras: reúne em um só lugar o **Supermix**, **Músicas baixadas**, **Curtidas**, suas playlists criadas e playlists migradas do Spotify — deixando a aba **Biblioteca** limpa e focada em preferências, perfil musical, áudio e atualizações.
+- Busca livre de artistas no Onboarding: pesquise e adicione qualquer artista (ex.: Bon Jovi, Djavan…) além das sugestões por gênero; o algoritmo usa seus artistas escolhidos para guiar a proximidade musical do Supermix com limite anti-monopólio (sem inundar a fila com um único artista).
+- Corrigido o transbordamento do seletor de abas no modal **Importar do Spotify** em telas estreitas.
+- Importação do pacote oficial do Spotify (.zip / .json) e links de playlists públicas, com mesclagem direta nas Curtidas e seletor nativo de arquivos no Android.
+
 ## [1.4.0] — Migração do Spotify e Playlists
 - Importação do pacote oficial do Spotify ("Baixe seus dados" em .zip ou .json, incluindo Dados da conta e Histórico ampliado): o Stormusic analisa histórico, artistas seguidos, buscas, inferências e faixas curtidas para calibrar o Supermix com o seu gosto desde o primeiro minuto.
 - Importação instantânea de playlists públicas do Spotify por link (`open.spotify.com/playlist/...`), sem precisar esperar o pacote de dados.

@@ -10,7 +10,7 @@ import { getRepeatDays, DAY_MS, isDownloadRemoved, isUnplayable, removedDownload
 import { GENRES, TRACKS, type Track } from './data.ts'
 import { isUnwantedTrack } from './musicFilter.ts'
 import { loadSpotifyTaste } from './spotifyImport.ts'
-import { relatedMusic, type SearchHit } from './stream.ts'
+import { relatedMusic, searchMusic, type SearchHit } from './stream.ts'
 import type { Profile } from './supermix.ts'
 
 export type Signal = 'listen' | 'skip' | 'like' | 'dislike' | 'unlike'
@@ -25,6 +25,60 @@ const HALF_LIFE_MS = 21 * 24 * 3600_000
 const W: Record<Signal, number> = { like: 4, listen: 1, skip: -1, dislike: -6, unlike: -4 }
 const KEY = 'ytm.taste'
 const MIX_KEY = 'ytm.supermix'
+const ARTIST_SEEDS_KEY = 'ytm.artistSeeds.v1'
+
+export function loadArtistSeeds(): Record<string, Track> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ARTIST_SEEDS_KEY) || '{}')
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+export function rememberArtistSeed(artist: string, track: Track) {
+  const ak = artistKey(artist)
+  if (!ak || !track?.ytId) return
+  const seeds = loadArtistSeeds()
+  seeds[ak] = { ...track }
+  const keys = Object.keys(seeds)
+  if (keys.length > 120) {
+    for (const oldKey of keys.slice(0, keys.length - 120)) delete seeds[oldKey]
+  }
+  try { localStorage.setItem(ARTIST_SEEDS_KEY, JSON.stringify(seeds)) } catch { /* quota safe */ }
+  store.meta[track.ytId] = {
+    title: track.title,
+    artist: track.artist,
+    dur: knownDuration(track.ytId, track.dur),
+    sub: track.sub || 'Música',
+    genre: track.genre !== 'yt' ? track.genre : store.meta[track.ytId]?.genre,
+  }
+  save()
+}
+
+async function resolveMissingArtistSeeds(profile: Profile | null, maxLookups = 3) {
+  if (!profile?.artists?.length) return
+  const existing = loadArtistSeeds()
+  const missing: string[] = []
+  for (const name of profile.artists) {
+    const ak = artistKey(name)
+    if (!ak || existing[ak]) continue
+    if (TRACKS.some(t => artistKey(t.artist) === ak)) continue
+    missing.push(name)
+    if (missing.length >= maxLookups) break
+  }
+  if (!missing.length) return
+  await mapBounded(missing, 2, async (name) => {
+    const hits = await searchMusic(name)
+    const target = artistKey(name)
+    const match = hits.find(h =>
+      !isUnwantedTrack(h.title, h.artist, '', h.album || '', h.id) &&
+      !isUnplayable(h.id) &&
+      (artistKey(h.artist) === target || artistKey(h.artist).includes(target) || target.includes(artistKey(h.artist))),
+    ) || hits.find(h => !isUnwantedTrack(h.title, h.artist, '', h.album || '', h.id) && !isUnplayable(h.id))
+    if (match) rememberArtistSeed(name, hitToTrack(match))
+  })
+}
 
 const load = (): Store => { try { const s = JSON.parse(localStorage.getItem(KEY) || ''); return { ev: s.ev ?? [], meta: s.meta ?? {}, playedAt: s.playedAt ?? {} } } catch { return { ev: [], meta: {}, playedAt: {} } } }
 let store = load()
@@ -329,17 +383,40 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
     return true
   }
 
-  // 1. Ensure genre diversity across the user's chosen genres (rotated daily).
+  // 1. Balanced representation for user's chosen/searched artists (max 1 seed per artist, rotated daily).
+  // This lets searched artists (e.g. Bon Jovi) steer musical proximity without monopolizing the mix.
+  const dayOffset = Math.floor(Date.now() / DAY_MS)
+  const customSeeds = loadArtistSeeds()
+  const chosenArtists = profile?.artists?.length ? profile.artists : []
+  if (chosenArtists.length) {
+    const rotatedArtists = chosenArtists.map((_, i) => chosenArtists[(i + dayOffset) % chosenArtists.length])
+    const maxArtistSeeds = Math.min(3, Math.max(1, Math.floor(n / 2)))
+    let addedFromArtists = 0
+    for (const artistName of rotatedArtists) {
+      if (addedFromArtists >= maxArtistSeeds || out.length >= n) break
+      const ak = artistKey(artistName)
+      if (!ak || per.has(ak)) continue
+      const positiveByArtist = pos.filter(x => artistKey(x.t.artist) === ak).sort((a, b) => b.s - a.s)[0]?.t
+      const catalogByArtist = TRACKS.filter(x => artistKey(x.artist) === ak && m.vote.get(x.ytId) !== 'dislike')
+      const pick = positiveByArtist
+        ?? customSeeds[ak]
+        ?? (catalogByArtist.length ? catalogByArtist[dayOffset % catalogByArtist.length] : undefined)
+      if (pick && m.vote.get(pick.ytId) !== 'dislike' && !isUnplayable(pick.ytId)) {
+        if (addSeed(pick)) addedFromArtists++
+      }
+    }
+  }
+
+  // 2. Ensure genre diversity across the user's chosen genres (rotated daily).
   // When the user already has rich personal taste tracks (including Spotify-imported seeds),
   // avoid crowding out their personal tracks with generic catalog seeds.
-  const dayOffset = Math.floor(Date.now() / DAY_MS)
   const chosenGenres = profile?.genres?.length ? profile.genres : []
   const maxCatalogFallback = pos.length >= 4 ? 1 : Math.min(n, 4)
   let catalogFallbacksUsed = 0
   if (chosenGenres.length) {
     const rotated = chosenGenres.map((_, i) => chosenGenres[(i + dayOffset) % chosenGenres.length])
     for (const gid of rotated) {
-      if (out.length >= Math.min(n, 4)) break
+      if (out.length >= Math.min(n, 5)) break
       const positiveInGenre = pos.filter(x => x.t.genre === gid).sort((a, b) => b.s - a.s)
       if (positiveInGenre.length) {
         addSeed(positiveInGenre[0].t)
@@ -355,7 +432,7 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
     }
   }
 
-  // 2. Weighted sampling over positive tracks (max 2 per artist) for validated taste depth.
+  // 3. Weighted sampling over positive tracks (max 2 per artist) for validated taste depth.
   const remaining = pos.filter(x => !out.some(o => o.ytId === x.t.ytId))
   while (out.length < n && remaining.length) {
     const total = remaining.reduce((a, x) => a + x.s, 0)
@@ -366,10 +443,11 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
     addSeed(x.t)
   }
 
-  // 3. Cold start: onboarding artists, then chosen genre catalog.
+  // 4. Cold start fallback: remaining onboarding artists, then chosen genre catalog.
   if (out.length < Math.min(n, 4)) {
-    for (const a of [...(profile?.artists ?? [])].sort(() => Math.random() - 0.5)) {
-      const t = TRACKS.filter((x) => x.artist === a).sort(() => Math.random() - 0.5)[0]
+    for (const a of [...chosenArtists].sort(() => Math.random() - 0.5)) {
+      const ak = artistKey(a)
+      const t = customSeeds[ak] || TRACKS.filter((x) => artistKey(x.artist) === ak).sort(() => Math.random() - 0.5)[0]
       if (t) addSeed(t)
       if (out.length >= n) break
     }
@@ -480,26 +558,27 @@ export function blendCandidates(
     return t
   }
 
-  const maxC = Math.max(2, Math.ceil(size / 12))
+  const maxC = Math.max(2, Math.min(3, Math.ceil(size / 14)))
   // Ideal ~70% validated / ~30% discovery cadence: discovery slots at positions 2, 5, 8 (mod 10).
   const isDiscoverySlot = (pos: number) => pos % 10 === 2 || pos % 10 === 5 || pos % 10 === 8
 
   while (out.length < size) {
     const wantDisc = isDiscoverySlot(out.length)
-    const favOrder: [typeof disc, number, Kind][] = [
-      [comfort, maxC, 'fav'],
-      [comfort, maxC * 2, 'fav'],
+    // Anti-monopoly rule: cap any single favorite artist to maxC (2–3 songs) before expanding
+    // into high-consensus adjacent artists (disc), so choosing one favorite artist steers musical
+    // proximity without flooding the entire playlist.
+    const favPrimary: [typeof disc, number, Kind][] = [[comfort, maxC, 'fav']]
+    const favOverflow: [typeof disc, number, Kind][] = [
+      [comfort, maxC + 2, 'fav'],
       [comfort, Infinity, 'fav'],
     ]
     const discOrder: [typeof disc, number, Kind][] = [
       [disc, 1, 'disc'],
       [disc, 2, 'disc'],
     ]
-    // When comfort is exhausted by repeat restrictions, gracefully fall back to high-consensus
-    // discovery instead of returning a starved/empty mix.
     const order: [typeof disc, number, Kind][] = wantDisc
-      ? [...discOrder, ...favOrder]
-      : [...favOrder, ...discOrder]
+      ? [...discOrder, ...favPrimary, ...favOverflow]
+      : [...favPrimary, ...discOrder, ...favOverflow]
 
     let t: Track | null = null
     for (const [list, max, kind] of order) {
@@ -514,6 +593,7 @@ export function blendCandidates(
 
 /** Full Supermix: genre-balanced seeds across the taste profile. */
 export async function generateSupermix(profile: Profile | null, size = 30): Promise<Mix> {
+  await resolveMissingArtistSeeds(profile, 3)
   const m = model(profile)
   const seeds = pickSeeds(profile, m, 6)
   const { pool, byGenre } = await candidates(seeds)

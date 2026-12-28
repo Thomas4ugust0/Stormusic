@@ -183,3 +183,50 @@ test('likedTracks preserves all liked songs regardless of removed downloads or q
   const ids = likedTracks().map(track => track.ytId)
   assert.deepEqual(ids, [likedB.ytId, likedA.ytId])
 })
+
+test('custom onboarding artist steers taste proximity without monopolizing the mix', () => {
+  const now = 10_000_000_000
+  const pool = new Map<string, Cand>()
+  const bonJoviSongs = [
+    'Livin On A Prayer', 'Its My Life', 'You Give Love A Bad Name', 'Always',
+    'Wanted Dead Or Alive', 'Bed Of Roses', 'Runaway', 'Bad Medicine',
+  ]
+  bonJoviSongs.forEach((title, i) => {
+    const id = `bonjovi000${i}`.slice(0, 11)
+    pool.set(id, { t: makeTrack(id, title, 'Bon Jovi'), rank: 0.98 - i * 0.01, votes: 2 })
+  })
+  const adjacentArtists = [
+    ['Journey', 'Dont Stop Believin'],
+    ['Aerosmith', 'Dream On'],
+    ['Scorpions', 'Wind Of Change'],
+    ['Def Leppard', 'Pour Some Sugar On Me'],
+    ['Bryan Adams', 'Summer Of 69'],
+    ['Guns N Roses', 'Sweet Child O Mine'],
+    ['Whitesnake', 'Here I Go Again'],
+    ['Europe', 'The Final Countdown'],
+    ['Foreigner', 'I Want To Know What Love Is'],
+    ['Toto', 'Africa'],
+    ['Kiss', 'I Was Made For Lovin You'],
+    ['Van Halen', 'Jump'],
+    ['AC DC', 'Back In Black'],
+    ['Heart', 'Alone'],
+    ['Survivor', 'Eye Of The Tiger'],
+    ['Boston', 'More Than A Feeling'],
+    ['Kansas', 'Carry On Wayward Son'],
+    ['Queen', 'Dont Stop Me Now'],
+  ]
+  adjacentArtists.forEach(([artist, title], i) => {
+    const id = `adjrock${String(i).padStart(4, '0')}`
+    pool.set(id, { t: makeTrack(id, title, artist), rank: 0.85 - i * 0.01, votes: 2 })
+  })
+
+  const profile = { genres: ['rock'], subs: ['Clássico'], artists: ['Bon Jovi'] }
+  const m = scoreTaste(profile, [], {}, now)
+  const { tracks } = blendCandidates(pool, m, 20, { ids: new Set(), keys: [] }, [], undefined, () => 0.1)
+  assert.equal(tracks.length, 20)
+  const bonJoviCount = tracks.filter(t => t.artist === 'Bon Jovi').length
+  assert.ok(bonJoviCount >= 2 && bonJoviCount <= 3, `expected 2–3 Bon Jovi tracks (no monopoly), got ${bonJoviCount}`)
+  for (let i = 1; i < tracks.length; i++) {
+    assert.notEqual(tracks[i].artist, tracks[i - 1].artist, 'adjacent tracks must not repeat artist')
+  }
+})

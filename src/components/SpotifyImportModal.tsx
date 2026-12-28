@@ -358,26 +358,28 @@ export default function SpotifyImportModal({
       </div>
 
       {/* Mode Switcher */}
-      <div className="mt-4 flex items-center gap-1 rounded-full bg-[#0a0a0c] border border-white/[0.08] p-1">
+      <div className="mt-4 grid grid-cols-2 gap-1 rounded-full bg-[#0a0a0c] border border-white/[0.08] p-1">
         <button
           type="button"
           disabled={importing}
           onClick={() => { setMode('package'); setError('') }}
-          className={`flex-1 whitespace-nowrap shrink-0 h-9 px-3 rounded-full text-[13px] font-medium transition-colors inline-flex items-center justify-center gap-1.5 ${
+          className={`min-w-0 h-9 px-2.5 rounded-full text-[12.5px] font-medium transition-colors inline-flex items-center justify-center gap-1.5 ${
             mode === 'package' ? 'bg-white text-[#0a0a0c]' : 'text-white/65 hover:text-white'
           }`}
         >
-          <UploadIcon size={15} /> Dados da conta (.zip)
+          <UploadIcon size={14} className="shrink-0" />
+          <span className="truncate">Pacote .zip</span>
         </button>
         <button
           type="button"
           disabled={importing}
           onClick={() => { setMode('link'); setError('') }}
-          className={`flex-1 whitespace-nowrap shrink-0 h-9 px-3 rounded-full text-[13px] font-medium transition-colors inline-flex items-center justify-center gap-1.5 ${
+          className={`min-w-0 h-9 px-2.5 rounded-full text-[12.5px] font-medium transition-colors inline-flex items-center justify-center gap-1.5 ${
             mode === 'link' ? 'bg-white text-[#0a0a0c]' : 'text-white/65 hover:text-white'
           }`}
         >
-          <LinkIcon size={15} /> Link de playlist
+          <LinkIcon size={14} className="shrink-0" />
+          <span className="truncate">Link público</span>
         </button>
       </div>
 

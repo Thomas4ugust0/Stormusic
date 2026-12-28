@@ -154,7 +154,7 @@ export default function PlaylistView({
           onClick={() => { abortRef.current?.abort(); onBack() }}
           className="pressable inline-flex items-center gap-1.5 h-9 px-3 -ml-2 rounded-full text-[13px] font-medium text-white/80 hover:bg-white/[0.08] hover:text-white"
         >
-          <ArrowLeftIcon size={18} /> Biblioteca
+          <ArrowLeftIcon size={18} /> Playlists
         </button>
         <div className="flex items-center gap-1.5">
           {playlist.items.length > 1 && (

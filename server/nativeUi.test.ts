@@ -108,7 +108,7 @@ test('native UI restores service queue and history without browser audio or rest
   await act(async () => {
     document.querySelector('[aria-label="Fechar player"]')?.dispatchEvent(new w.MouseEvent('click', { bubbles: true }))
     await settle()
-    const library = [...document.querySelectorAll('button')].find(button => button.textContent?.startsWith('Baixadas ·'))
+    const library = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Biblioteca')
     assert.ok(library)
     library.click()
     await settle()
