@@ -20,6 +20,11 @@ async function launch() {
   return application.firstWindow({ timeout: 120000 })
 }
 
+async function openDownloads(page) {
+  await page.getByRole('button', { name: 'Playlists', exact: true }).click()
+  await page.getByRole('button', { name: /^Músicas baixadas/ }).click()
+}
+
 try {
   await mkdir(join(engineDir, 'audio'), { recursive: true })
   await cp(fixture, join(engineDir, 'audio', `${id}.m4a`))
@@ -53,7 +58,7 @@ try {
   await page.getByRole('main', { name: 'Widget do Stormusic' }).waitFor({ state: 'hidden' })
   assert.equal(await pinned(), false)
 
-  await page.getByRole('button', { name: 'Biblioteca', exact: true }).click()
+  await openDownloads(page)
   await page.getByRole('button', { name: `Tocar ${title}` }).click()
   await page.getByRole('button', { name: 'Modo widget' }).click()
   const widget = page.getByRole('main', { name: 'Widget do Stormusic' })
@@ -75,7 +80,7 @@ try {
   await application.close()
   const restarted = await launch()
   await restarted.getByRole('button', { name: 'Modo widget' }).waitFor()
-  await restarted.getByRole('button', { name: 'Biblioteca', exact: true }).click()
+  await openDownloads(restarted)
   await restarted.getByRole('button', { name: `Tocar ${title}` }).waitFor()
   console.log('Perfil e biblioteca preservados após reabrir o executável.')
 } finally {
