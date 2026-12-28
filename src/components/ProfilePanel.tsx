@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import Confirm from './Confirm'
 import ProfileTransfer from './ProfileTransfer'
 import { downloadSummary, hasBackup, restoreTaste, safeReset } from '../lib/safety'
+import { loadSpotifyTaste } from '../lib/spotifyImport'
 
-export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo }: {
+export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo, onOpenSpotifyImport }: {
   likes: number; locked: boolean; onClose: () => void; onChanged: () => void
   onUndo: (message: string, action: () => void | Promise<void>) => void
+  onOpenSpotifyImport?: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const close = useRef<HTMLButtonElement>(null)
@@ -57,6 +59,21 @@ export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo
         </div>
       </div>
       {error && <p role="alert" className="mt-3 text-[13px] text-[#ff4e6b]">{error}</p>}
+      {onOpenSpotifyImport && (
+        <button
+          type="button"
+          disabled={locked}
+          onClick={() => { onClose(); onOpenSpotifyImport() }}
+          className="pressable mt-4 w-full rounded-xl bg-[#1ed760]/12 hover:bg-[#1ed760]/18 border border-[#1ed760]/25 px-4 py-3 text-left disabled:opacity-40"
+        >
+          <div className="text-[14px] font-semibold text-[#1ed760]">
+            {loadSpotifyTaste() ? 'Atualizar dados do Spotify' : 'Migrar gosto e playlists do Spotify'}
+          </div>
+          <div className="mt-0.5 text-[12px] text-white/65">
+            Importe o pacote .zip de "Baixe seus dados" ou links de playlists públicas.
+          </div>
+        </button>
+      )}
       <ProfileTransfer locked={locked} onImported={onChanged} />
       {locked && <p className="mb-3 text-[13px] text-amber-300">Aguarde o download ou a geração do mix terminar para alterar os dados.</p>}
       <div className="flex flex-col gap-2.5">

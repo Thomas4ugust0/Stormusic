@@ -1,5 +1,12 @@
 # Notas da versão — Stormusic
 
+## [1.4.0] — Migração do Spotify e Playlists
+- Importação do pacote oficial do Spotify ("Baixe seus dados" em .zip ou .json, incluindo Dados da conta e Histórico ampliado): o Stormusic analisa histórico, artistas seguidos, buscas, inferências e faixas curtidas para calibrar o Supermix com o seu gosto desde o primeiro minuto.
+- Importação instantânea de playlists públicas do Spotify por link (`open.spotify.com/playlist/...`), sem precisar esperar o pacote de dados.
+- Sistema completo de Playlists na Biblioteca e no Início: crie, renomeie, reorganize, exclua (com Desfazer), salve músicas direto do player ou da busca e ouça suas playlists em sequência ou no modo aleatório.
+- Músicas salvas em "Sua Biblioteca" do Spotify são mescladas diretamente nas Curtidas do Stormusic, com sincronização inteligente de faixas em segundo plano e sob demanda ao tocar.
+- Seletor nativo de arquivos habilitado no app Android para importar arquivos .zip e .json diretamente do aparelho.
+
 ## [1.3.3] — Filtro anti-plateia e validador de faixas mais rápido
 - Detecção aprimorada de faixas ao vivo e com plateia: o app agora filtra apresentações com público batendo palma, cantando junto, falas por cima, DVDs, podcasts e reações em todas as camadas (busca, Supermix, playlists de gênero, plano diário e validação de metadados completos), priorizando versões de estúdio oficiais.
 - Validador de faixas muito mais ágil: timeouts mais curtos, clientes rápidos priorizados antes do fallback lento, reutilização do extrator, pré-validação paralela das próximas faixas e troca imediata para a próxima música válida sem repetições desnecessárias.

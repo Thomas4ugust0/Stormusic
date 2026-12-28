@@ -292,6 +292,102 @@ class AudioRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+SPOTIFY_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{16,32}$")
+SPOTIFY_URL_PLAYLIST_RE = re.compile(r"/(?:intl-[a-z-]+/)?(?:embed/)?playlist/([A-Za-z0-9]{16,32})", re.I)
+SPOTIFY_NEXT_DATA_RE = re.compile(r'<script\s+id="__NEXT_DATA__"\s+type="application/json">(.*?)</script>', re.I | re.S)
+
+
+def parse_spotify_playlist_id(value):
+    trimmed = (value or "").strip()
+    if not trimmed:
+        return None
+    if SPOTIFY_PLAYLIST_ID_RE.fullmatch(trimmed):
+        return trimmed
+    if trimmed.lower().startswith("spotify:playlist:"):
+        cand = trimmed.split(":")[-1]
+        return cand if SPOTIFY_PLAYLIST_ID_RE.fullmatch(cand) else None
+    parsed = urlsplit(trimmed if trimmed.startswith(("http://", "https://")) else "https://" + trimmed)
+    host = (parsed.hostname or "").lower()
+    if not (host == "spotify.com" or host.endswith(".spotify.com")):
+        return None
+    match = SPOTIFY_URL_PLAYLIST_RE.search(parsed.path or "")
+    return match.group(1) if match else None
+
+
+def fetch_spotify_public_playlist(value):
+    playlist_id = parse_spotify_playlist_id(value)
+    if not playlist_id:
+        raise EngineError("Link de playlist do Spotify inválido. Use um link como https://open.spotify.com/playlist/...", 400)
+    import certifi
+
+    context = ssl.create_default_context(cafile=certifi.where())
+    req = Request(
+        f"https://open.spotify.com/embed/playlist/{playlist_id}",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Mobile Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+        },
+    )
+    try:
+        with build_opener(HTTPSHandler(context=context)).open(req, timeout=12) as response:
+            html = response.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    except HTTPError as error:
+        if error.code == 404:
+            raise EngineError("Playlist não encontrada ou privada no Spotify.", 404) from error
+        raise EngineError(f"O Spotify retornou HTTP {error.code}. Tente novamente.", 502) from error
+    except URLError as error:
+        raise NetworkError("Não foi possível acessar o Spotify. Verifique sua conexão.") from error
+
+    match = SPOTIFY_NEXT_DATA_RE.search(html)
+    if not match:
+        raise EngineError("Não foi possível ler esta playlist do Spotify. Verifique se ela está pública.", 502)
+    try:
+        payload = json.loads(match.group(1))
+    except ValueError as error:
+        raise EngineError("Resposta inesperada do Spotify ao carregar a playlist.", 502) from error
+
+    entity = (((payload.get("props") or {}).get("pageProps") or {}).get("state") or {}).get("data") or {}
+    entity = entity.get("entity") if isinstance(entity, dict) else None
+    if not isinstance(entity, dict):
+        raise EngineError("Playlist não encontrada ou privada no Spotify.", 404)
+
+    name = str(entity.get("name") or entity.get("title") or "Playlist do Spotify").strip()
+    description = str(entity.get("description") or "").strip() or None
+    owner = str(entity.get("subtitle") or "").strip() or None
+    raw_tracks = entity.get("trackList") if isinstance(entity.get("trackList"), list) else []
+    tracks = []
+    seen = set()
+    for item in raw_tracks:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        artist = str(item.get("subtitle") or "").replace("\u00a0", " ").strip()
+        if not title or not artist:
+            continue
+        uri = item.get("uri") if isinstance(item.get("uri"), str) and item.get("uri").startswith("spotify:track:") else None
+        dedup = uri or f"{artist.lower()}::{title.lower()}"
+        if dedup in seen:
+            continue
+        seen.add(dedup)
+        dur_ms = item.get("duration") if isinstance(item.get("duration"), (int, float)) and item.get("duration") > 0 else 0
+        entry = dict(title=title, artist=artist)
+        if uri:
+            entry["uri"] = uri
+        if dur_ms:
+            entry["durationSec"] = round(dur_ms / 1000)
+        tracks.append(entry)
+
+    if not tracks:
+        raise EngineError("A playlist do Spotify está vazia ou não tem faixas acessíveis.", 404)
+    result = dict(id=playlist_id, name=name, tracks=tracks, truncated=len(tracks) >= 100)
+    if description:
+        result["description"] = description
+    if owner:
+        result["owner"] = owner
+    return result
+
+
 def open_audio(source):
     import certifi
 
@@ -912,6 +1008,12 @@ class Engine:
         if method == "GET" and url.path.startswith("/api/resolve/"):
             source = self.resolve(url.path.removeprefix("/api/resolve/"))
             return 200, {key: source[key] for key in ("source", "duration")}
+        if method == "GET" and url.path == "/api/v1/spotify/playlist":
+            query = parse_qs(url.query)
+            target = (query.get("url", [""])[0] or query.get("id", [""])[0]).strip()
+            if not target or len(target) > 500:
+                raise EngineError("Informe um link ou ID de playlist do Spotify.", 400)
+            return 200, fetch_spotify_public_playlist(target)
         if method == "GET" and url.path in ("/api/v1/audio/search", "/api/v1/audio/related"):
             kind = url.path.rsplit("/", 1)[-1]
             query = parse_qs(url.query)

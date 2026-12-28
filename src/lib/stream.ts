@@ -354,3 +354,18 @@ export async function relatedMusic(ytId: string): Promise<SearchHit[]> {
   const r = await af(c, `/api/v1/audio/related?id=${encodeURIComponent(ytId)}&limit=25`, {}, 30000)
   return (await r.json()).results as SearchHit[]
 }
+
+export type SpotifyPublicPlaylistResponse = {
+  id: string
+  name: string
+  description?: string
+  owner?: string
+  tracks: { title: string; artist: string; album?: string; uri?: string; durationSec?: number }[]
+  truncated?: boolean
+}
+
+/** Fetches track metadata for a public Spotify playlist without requiring OAuth/API keys. */
+export async function fetchSpotifyPublicPlaylist(urlOrId: string): Promise<SpotifyPublicPlaylistResponse> {
+  const response = await localRequest(`/api/v1/spotify/playlist?url=${encodeURIComponent(urlOrId.trim())}`, {}, 20000)
+  return response.json()
+}

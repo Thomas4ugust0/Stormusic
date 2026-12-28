@@ -8,6 +8,7 @@ import type { Plugin, Connect } from 'vite'
 import { Readable } from 'node:stream'
 import { ApiError, extract, Lru, mapError, videoId } from './runtime.ts'
 import { music } from './music.ts'
+import { fetchPublicSpotifyPlaylist } from './spotify.ts'
 import { healthStatus, startUpdate } from './admin.ts'
 import { noteCache, requestMetric } from './metrics.ts'
 
@@ -134,6 +135,11 @@ export const handler: Connect.NextHandleFunction = async (req, res, next) => {
     if (/^\/api\/v1\/(plan|prefetch|library)(\/|$)/.test(u.pathname)) return await libraryApi(req, res, u.pathname)
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new ApiError('method_not_allowed', 'Método não permitido.', 405)
     if (u.pathname === '/health') return send(res, 200, { ...await healthStatus(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, localTime: new Date().toString() })
+    if (u.pathname === '/api/v1/spotify/playlist') {
+      const target = (u.searchParams.get('url') ?? u.searchParams.get('id') ?? '').trim()
+      if (!target || target.length > 500) throw new ApiError('invalid_input', 'Informe um link ou ID de playlist do Spotify.', 400)
+      return send(res, 200, await fetchPublicSpotifyPlaylist(target))
+    }
     if (['/api/v1/audio/search', '/api/v1/audio/related'].includes(u.pathname)) {
       const kind = u.pathname.endsWith('search') ? 'search' : 'related'
       const value = (u.searchParams.get(kind === 'search' ? 'q' : 'id') ?? '').trim()

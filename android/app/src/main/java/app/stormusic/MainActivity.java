@@ -5,6 +5,8 @@ import androidx.core.content.ContextCompat;
 import android.app.AlertDialog;
 import android.webkit.WebChromeClient;
 import android.webkit.JsResult;
+import android.webkit.ValueCallback;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.net.Uri;
@@ -37,10 +39,12 @@ import java.util.Collections;
 public final class MainActivity extends Activity {
     static final String ORIGIN = "https://" + WebViewAssetLoader.DEFAULT_DOMAIN;
     private static final String ACTION_PLAY = "app.stormusic.PLAY";
+    private static final int FILE_CHOOSER_REQUEST = 4102;
     private WebView web;
     private MediaController controller;
     private ListenableFuture<MediaController> future;
     private final ArrayDeque<String> pending = new ArrayDeque<>();
+    private ValueCallback<Uri[]> fileChooserCallback;
     private boolean destroyed;
     private int playShortcutId;
 
@@ -115,6 +119,25 @@ public final class MainActivity extends Activity {
                     .setNegativeButton("Cancelar", (dialog, which) -> result.cancel())
                     .setOnCancelListener(dialog -> result.cancel()).show();
                 return true;
+            }
+            @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (fileChooserCallback != null) fileChooserCallback.onReceiveValue(null);
+                fileChooserCallback = callback;
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                    "application/zip", "application/x-zip-compressed", "application/json", "text/plain", "application/octet-stream"
+                });
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    startActivityForResult(Intent.createChooser(intent, "Selecionar dados do Spotify"), FILE_CHOOSER_REQUEST);
+                    return true;
+                } catch (Exception failure) {
+                    fileChooserCallback = null;
+                    return false;
+                }
             }
         });
         WebViewAssetLoader.PathHandler site = new WebViewAssetLoader.AssetsPathHandler(this);
@@ -219,9 +242,35 @@ public final class MainActivity extends Activity {
         setContentView(layout);
     }
 
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != FILE_CHOOSER_REQUEST) return;
+        ValueCallback<Uri[]> callback = fileChooserCallback;
+        fileChooserCallback = null;
+        if (callback == null) return;
+        if (resultCode != RESULT_OK || data == null) {
+            callback.onReceiveValue(null);
+            return;
+        }
+        ClipData clip = data.getClipData();
+        if (clip != null && clip.getItemCount() > 0) {
+            Uri[] uris = new Uri[clip.getItemCount()];
+            for (int i = 0; i < clip.getItemCount(); i++) uris[i] = clip.getItemAt(i).getUri();
+            callback.onReceiveValue(uris);
+        } else if (data.getData() != null) {
+            callback.onReceiveValue(new Uri[] { data.getData() });
+        } else {
+            callback.onReceiveValue(null);
+        }
+    }
+
     @Override public void onBackPressed() { if (web.canGoBack()) web.goBack(); else super.onBackPressed(); }
     @Override public void onDestroy() {
         destroyed = true;
+        if (fileChooserCallback != null) {
+            fileChooserCallback.onReceiveValue(null);
+            fileChooserCallback = null;
+        }
         if (future != null) MediaController.releaseFuture(future);
         if (web != null) web.destroy();
         super.onDestroy();

@@ -9,6 +9,7 @@ import { getRepeatDays, DAY_MS, isDownloadRemoved, isUnplayable, removedDownload
 // expands discovery when strict repeat cooldowns narrow the validated pool.
 import { GENRES, TRACKS, type Track } from './data.ts'
 import { isUnwantedTrack } from './musicFilter.ts'
+import { loadSpotifyTaste } from './spotifyImport.ts'
 import { relatedMusic, type SearchHit } from './stream.ts'
 import type { Profile } from './supermix.ts'
 
@@ -166,7 +167,13 @@ export function recordPlayback(t: Track, listenedSec: number, finished: boolean,
 
 const decay = (at: number, now: number) => Math.pow(0.5, (now - at) / HALF_LIFE_MS)
 
-export function scoreTaste(profile: Profile | null, events: Ev[], metadata: Record<string, Meta>, now: number) {
+export function scoreTaste(
+  profile: Profile | null,
+  events: Ev[],
+  metadata: Record<string, Meta>,
+  now: number,
+  spotifyWeights?: Record<string, number> | null,
+) {
   const track = new Map<string, number>()
   const artist = new Map<string, number>()
   const recent = recentIds(events, now)
@@ -184,7 +191,76 @@ export function scoreTaste(profile: Profile | null, events: Ev[], metadata: Reco
   const vote = new Map<string, Signal>()
   for (const e of events) if (e.k === 'like' || e.k === 'dislike') vote.set(e.y, e.k); else if (e.k === 'unlike') vote.delete(e.y)
   for (const a of profile?.artists ?? []) artist.set(artistKey(a), (artist.get(artistKey(a)) ?? 0) + 2)
+  const spWeights = spotifyWeights === undefined ? loadSpotifyTaste()?.artistWeights : spotifyWeights
+  if (spWeights) {
+    for (const [ak, weight] of Object.entries(spWeights)) {
+      if (ak && Number.isFinite(weight) && weight > 0) {
+        artist.set(ak, (artist.get(ak) ?? 0) + weight * 0.75)
+      }
+    }
+  }
   return { track, artist, recent, recentKeys, vote }
+}
+
+/**
+ * Seeds resolved Spotify tracks into the taste model so recommendations adapt immediately.
+ * Listen signals are timestamped just outside the max 10-day repeat window so imported
+ * favorites act as active Supermix seeds without being blocked from immediate playback.
+ */
+export function seedSpotifyTasteTracks(
+  entries: { track: Track; liked: boolean; score?: number }[],
+  now = Date.now(),
+): { addedLikes: Track[]; seededCount: number } {
+  const addedLikes: Track[] = []
+  let seededCount = 0
+  const seedListenAt = Math.max(0, now - 11 * DAY_MS)
+  const latestVote = new Map<string, Signal>()
+  const existingListens = new Set<string>()
+  for (const ev of store.ev) {
+    if (ev.k === 'like' || ev.k === 'dislike' || ev.k === 'unlike') latestVote.set(ev.y, ev.k)
+    if (ev.k === 'listen') existingListens.add(ev.y)
+  }
+
+  for (const entry of entries) {
+    const t = entry.track
+    if (!t?.ytId) continue
+    store.meta[t.ytId] = {
+      title: t.title,
+      artist: t.artist,
+      dur: knownDuration(t.ytId, t.dur),
+      sub: t.sub || 'Spotify',
+      genre: t.genre !== 'yt' ? t.genre : store.meta[t.ytId]?.genre,
+    }
+    const vote = latestVote.get(t.ytId)
+    if (vote === 'dislike') continue
+
+    if (entry.liked && vote !== 'like') {
+      store.ev.push({ y: t.ytId, k: 'like', at: now })
+      latestVote.set(t.ytId, 'like')
+      addedLikes.push(t)
+      seededCount++
+    } else if (!existingListens.has(t.ytId)) {
+      const repeats = (entry.score ?? 1) >= 6 ? 2 : 1
+      for (let i = 0; i < repeats; i++) {
+        store.ev.push({ y: t.ytId, k: 'listen', at: seedListenAt - i * 1000 })
+      }
+      existingListens.add(t.ytId)
+      seededCount++
+    }
+  }
+
+  if (store.ev.length > 3000) {
+    const latestVoteIndex = new Map<string, number>()
+    for (let i = 0; i < store.ev.length; i++) {
+      const ev = store.ev[i]
+      if (ev.k === 'like' || ev.k === 'dislike' || ev.k === 'unlike') latestVoteIndex.set(ev.y, i)
+    }
+    const pinned = new Set(latestVoteIndex.values())
+    const cutoff = store.ev.length - 3000
+    store.ev = store.ev.filter((_, i) => i >= cutoff || pinned.has(i))
+  }
+  if (seededCount > 0 || addedLikes.length > 0) save()
+  return { addedLikes, seededCount }
 }
 export const model = (profile: Profile | null, now = Date.now()) => {
   const result = scoreTaste(profile, store.ev, store.meta, now)
@@ -254,8 +330,12 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
   }
 
   // 1. Ensure genre diversity across the user's chosen genres (rotated daily).
+  // When the user already has rich personal taste tracks (including Spotify-imported seeds),
+  // avoid crowding out their personal tracks with generic catalog seeds.
   const dayOffset = Math.floor(Date.now() / DAY_MS)
   const chosenGenres = profile?.genres?.length ? profile.genres : []
+  const maxCatalogFallback = pos.length >= 4 ? 1 : Math.min(n, 4)
+  let catalogFallbacksUsed = 0
   if (chosenGenres.length) {
     const rotated = chosenGenres.map((_, i) => chosenGenres[(i + dayOffset) % chosenGenres.length])
     for (const gid of rotated) {
@@ -265,10 +345,12 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
         addSeed(positiveInGenre[0].t)
         continue
       }
-      const catalogInGenre = TRACKS.filter(t => t.genre === gid && m.vote.get(t.ytId) !== 'dislike')
-      if (catalogInGenre.length) {
-        const picked = catalogInGenre[(dayOffset + out.length) % catalogInGenre.length]
-        addSeed(picked)
+      if (catalogFallbacksUsed < maxCatalogFallback) {
+        const catalogInGenre = TRACKS.filter(t => t.genre === gid && m.vote.get(t.ytId) !== 'dislike')
+        if (catalogInGenre.length) {
+          const picked = catalogInGenre[(dayOffset + out.length) % catalogInGenre.length]
+          if (addSeed(picked)) catalogFallbacksUsed++
+        }
       }
     }
   }

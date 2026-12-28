@@ -1,5 +1,6 @@
 import { artistKey, eligibleTracks } from './taste'
 import { TRACKS, type Track, type Mood } from './data'
+import { loadSpotifyTaste } from './spotifyImport'
 
 export type Profile = { genres: string[]; subs: string[]; artists: string[] }
 export type Feedback = { liked: string[]; disliked: string[]; played: string[] }
@@ -12,6 +13,8 @@ export function score(t: Track, p: Profile, f: Feedback, mood: Mood | 'all') {
   let s = 1
   if (p.subs.includes(t.sub)) s += 2
   if (p.artists.includes(t.artist)) s += 3
+  const spotifyWeight = loadSpotifyTaste()?.artistWeights[artistKey(t.artist)] ?? 0
+  if (spotifyWeight > 0) s += Math.min(spotifyWeight, 4) * 0.9
   const likedT = TRACKS.filter((x) => f.liked.includes(x.id))
   const dislikedT = TRACKS.filter((x) => f.disliked.includes(x.id))
   s += likedT.filter((x) => x.artist === t.artist).length * 2.5 + likedT.filter((x) => x.sub === t.sub).length * 1.2

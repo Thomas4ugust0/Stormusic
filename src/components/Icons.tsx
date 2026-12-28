@@ -258,3 +258,86 @@ export function WaveIcon({ size = 18, ...props }: IconProps) {
     </svg>
   )
 }
+
+export function PlusIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="2" strokeLinecap="round" d="M12 5v14M5 12h14" />
+    </svg>
+  )
+}
+
+export function PlaylistIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" d="M4 6.5h14M4 11.5h10M4 16.5h7" />
+      <circle cx="17" cy="16.5" r="2.25" stroke="currentColor" strokeWidth="1.8" />
+      <path stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" d="M19.25 16.5V10.5l2.25-.6" />
+    </svg>
+  )
+}
+
+export function PlaylistAddIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" d="M4 6.5h14M4 11.5h10M4 16.5h8" />
+      <path stroke="currentColor" strokeWidth="2" strokeLinecap="round" d="M17.5 13v6M14.5 16h6" />
+    </svg>
+  )
+}
+
+export function ShuffleIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" d="M4 7h3.2c1.5 0 2.5.8 3.6 2.5l2.4 4c1.1 1.7 2.1 2.5 3.6 2.5H20m0 0-2.5-2.5M20 16l-2.5 2.5M4 16h3.2c1.5 0 2.5-.8 3.6-2.5m2.4-4C14.3 7.8 15.3 7 16.8 7H20m0 0-2.5-2.5M20 7l-2.5 2.5" />
+    </svg>
+  )
+}
+
+export function EditIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" d="M4.5 19.5h3.8L18.7 9.1a1.5 1.5 0 0 0 0-2.1l-1.7-1.7a1.5 1.5 0 0 0-2.1 0L4.5 15.7v3.8Z" />
+    </svg>
+  )
+}
+
+export function ArrowLeftIcon({ size = 20, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="M19 12H5m0 0 6-6m-6 6 6 6" />
+    </svg>
+  )
+}
+
+export function ArrowUpIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="m6 14 6-6 6 6" />
+    </svg>
+  )
+}
+
+export function ArrowDownIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="m6 10 6 6 6-6" />
+    </svg>
+  )
+}
+
+export function UploadIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" d="M12 15.5V5.25m0 0-4 4m4-4 4 4M4.75 19.25h14.5" />
+    </svg>
+  )
+}
+
+export function LinkIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" d="M10.5 13.5a3.5 3.5 0 0 0 5 0l2.75-2.75a3.54 3.54 0 0 0-5-5L11.75 7.25M13.5 10.5a3.5 3.5 0 0 0-5 0L5.75 13.25a3.54 3.54 0 0 0 5 5l1.5-1.5" />
+    </svg>
+  )
+}

@@ -42,10 +42,16 @@ import {
 } from './lib/updates'
 import ProfilePanel from './components/ProfilePanel'
 import ProfileTransfer from './components/ProfileTransfer'
+import PlaylistView from './components/PlaylistView'
+import AddToPlaylistModal from './components/AddToPlaylistModal'
+import SpotifyImportModal, { type SpotifyImportResult } from './components/SpotifyImportModal'
 import Confirm from './components/Confirm'
 import { backupTaste } from './lib/safety'
 import { getMode } from './lib/stream'
-import { rememberDuration, knownDuration } from './lib/taste'
+import { rememberDuration, knownDuration, seedSpotifyTasteTracks } from './lib/taste'
+import { loadPendingSpotifyLikes, loadSpotifyTaste, savePendingSpotifyLikes } from './lib/spotifyImport'
+import { resolveSpotifyBatch } from './lib/spotifyMatcher'
+import { createPlaylist, listPlaylists, playlistStats, resolvedPlaylistTracks, restorePlaylist } from './lib/playlists'
 import { trackAmbient } from './lib/artworkColor'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -63,6 +69,9 @@ import {
   PauseIcon,
   PhoneIcon,
   PlayIcon,
+  PlaylistAddIcon,
+  PlaylistIcon,
+  PlusIcon,
   PrevIcon,
   QueueIcon,
   RefreshIcon,
@@ -70,6 +79,7 @@ import {
   ThumbDownIcon,
   ThumbUpIcon,
   TrashIcon,
+  UploadIcon,
   UserIcon,
   WaveIcon,
 } from './components/Icons'
@@ -121,7 +131,7 @@ function EqBars({ paused }: { paused?: boolean }) {
   )
 }
 
-function Onboarding({ onDone, onImported }: { onDone: (p: Profile) => void; onImported: () => void }) {
+function Onboarding({ onDone, onImported, onOpenSpotify }: { onDone: (p: Profile) => void; onImported: () => void; onOpenSpotify: () => void }) {
   const [step, setStep] = useState(0)
   const [p, setP] = useState<Profile>({ genres: [], subs: [], artists: [] })
   const tog = (k: keyof Profile, v: string) => setP((x) => {
@@ -153,6 +163,21 @@ function Onboarding({ onDone, onImported }: { onDone: (p: Profile) => void; onIm
         <p className="text-white/60 text-[14px] mt-1.5">Seu Supermix nasce diretamente destas escolhas.</p>
       </div>
       <div key={step} className="tab-enter flex-1 overflow-y-auto no-scrollbar px-5 py-6">
+        {step === 0 && (
+          <button
+            type="button"
+            onClick={onOpenSpotify}
+            className="pressable mb-3 w-full rounded-2xl bg-[#1ed760]/12 hover:bg-[#1ed760]/18 border border-[#1ed760]/25 p-4 text-left flex items-center gap-3.5"
+          >
+            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[#1ed760]/20 text-[#1ed760]">
+              <UploadIcon size={20} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[15px] font-semibold text-white">Trazer meu perfil e playlists do Spotify</span>
+              <span className="block text-[12px] text-white/65 mt-0.5">Use o .zip de "Baixe seus dados" ou links de playlists públicas</span>
+            </span>
+          </button>
+        )}
         {step === 0 && <ProfileTransfer importingOnly onImported={onImported} />}
         {step === 0 && (
           <div className="grid grid-cols-2 gap-3">
@@ -242,7 +267,7 @@ function Onboarding({ onDone, onImported }: { onDone: (p: Profile) => void; onIm
   )
 }
 
-function Row({ t, active, playing, onPlay, right, onPrepare, leading }: {
+function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPlaylist }: {
   t: Track
   active?: boolean
   playing?: boolean
@@ -250,8 +275,46 @@ function Row({ t, active, playing, onPlay, right, onPrepare, leading }: {
   right?: React.ReactNode
   onPrepare?: () => void
   leading?: React.ReactNode
+  onAddToPlaylist?: () => void
 }) {
   const duration = knownDuration(t.ytId, t.dur)
+  if (onAddToPlaylist) {
+    return (
+      <div className={`track-row w-full flex items-center gap-2 ${active ? 'bg-white/[0.07]' : ''}`}>
+        <button
+          type="button"
+          onPointerDown={onPrepare}
+          onClick={onPlay}
+          aria-label={`Tocar ${t.title}`}
+          className="flex-1 min-w-0 text-left flex items-center gap-3"
+        >
+          {leading}
+          <div className="relative shrink-0">
+            <img src={thumb(t, 'mq')} alt="" className="w-12 h-12 rounded-lg object-cover bg-white/[0.06]" />
+            {active && (
+              <span className="absolute inset-0 rounded-lg bg-black/50 grid place-items-center">
+                <EqBars paused={!playing} />
+              </span>
+            )}
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className={`line-clamp-2 text-[15px] font-medium leading-[1.3] ${active ? 'text-[#ff4e6b]' : 'text-white/95'}`}>{t.title}</div>
+            <div className="truncate text-[13px] text-white/55 mt-0.5">{t.artist}{t.sub ? ` • ${t.sub}` : ''}</div>
+          </div>
+          {duration > 0 && <span className="text-white/45 text-[12px] tabular-nums shrink-0">{fmt(duration)}</span>}
+          {right}
+        </button>
+        <button
+          type="button"
+          aria-label={`Salvar ${t.title} em uma playlist`}
+          onClick={onAddToPlaylist}
+          className="pressable grid h-8 w-8 shrink-0 place-items-center rounded-full text-white/45 hover:bg-white/[0.1] hover:text-white"
+        >
+          <PlaylistAddIcon size={17} />
+        </button>
+      </div>
+    )
+  }
   return (
     <button
       type="button"
@@ -313,6 +376,12 @@ export default function App() {
   const [source, setSource] = useState('')
   const [toast, setToast] = useState('')
   const [profileOpen, setProfileOpen] = useState(false)
+  const [spotifyImportOpen, setSpotifyImportOpen] = useState(false)
+  const [playlistsRev, setPlaylistsRev] = useState(0)
+  const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null)
+  const [addToPlaylistTrack, setAddToPlaylistTrack] = useState<Track | null>(null)
+  const [creatingPlaylist, setCreatingPlaylist] = useState(false)
+  const [newPlaylistName, setNewPlaylistName] = useState('')
   const [confirmOnboardingReset, setConfirmOnboardingReset] = useState(false)
   const [undo, setUndo] = useState<{ message: string; action: () => void | Promise<void>; expires: number } | null>(null)
   const undoBusy = useRef(false)
@@ -641,6 +710,35 @@ export default function App() {
     setQueue(allowed); setIdx(Math.max(0, allowed.findIndex(t => t.ytId === selected?.ytId))); player.current?.intent(true, player.current.state.trackId !== selected?.ytId)
     return true
   }, [preview, online, libraryError, library, nativeDownloadIds, tasteRev, repeatDays])
+
+  const playPlaylistTracks = useCallback((list: Track[], at = 0, shuffle = false) => {
+    const base = list.filter(t => !isUnplayable(t.ytId) && !isDownloadRemoved(t.ytId))
+    const allowed = online && !libraryError ? base : base.filter(t => NATIVE
+      ? nativeDownloadIds.has(t.ytId)
+      : isOffline(t.ytId) || (!libraryError && library?.tracks.some(x => x.id === t.ytId && x.status === 'done')))
+    if (!allowed.length) {
+      flash(online && !libraryError ? 'Nenhuma faixa pronta nesta playlist ainda.' : 'Nenhuma faixa baixada disponível nesta playlist.')
+      return false
+    }
+    let ordered = allowed
+    let startIndex = Math.max(0, Math.min(at, allowed.length - 1))
+    if (shuffle && allowed.length > 1) {
+      ordered = [...allowed]
+      for (let i = ordered.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1))
+        ;[ordered[i], ordered[j]] = [ordered[j], ordered[i]]
+      }
+      startIndex = 0
+    } else if (list[at]) {
+      const found = allowed.findIndex(t => t.ytId === list[at].ytId)
+      if (found >= 0) startIndex = found
+    }
+    radioSeed.current = null
+    setQueue(ordered)
+    setIdx(startIndex)
+    player.current?.intent(true, player.current.state.trackId !== ordered[startIndex]?.ytId)
+    return true
+  }, [online, libraryError, library, nativeDownloadIds])
 
   const prepareResult = (track: Track) => {
     if (NATIVE && online && !nativeDownloadIds.has(track.ytId) && !isUnplayable(track.ytId)) {
@@ -1056,16 +1154,98 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile, fb, tasteRev, repeatDays, genreRev, offRev])
 
+  useEffect(() => {
+    const onPlaylists = () => setPlaylistsRev(r => r + 1)
+    addEventListener('stormusic-playlists', onPlaylists)
+    return () => removeEventListener('stormusic-playlists', onPlaylists)
+  }, [])
+
+  // Gently hydrate remaining Spotify saved likes in the background when online.
+  useEffect(() => {
+    if (!profile || !online || libraryError) return
+    const pending = loadPendingSpotifyLikes()
+    if (!pending.length) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      const batch = pending.slice(0, 6)
+      const rest = pending.slice(6)
+      void resolveSpotifyBatch(batch, { concurrency: 1, signal: controller.signal }).then(results => {
+        if (controller.signal.aborted) return
+        savePendingSpotifyLikes(rest)
+        const resolved = results
+          .filter((r): r is { item: typeof batch[number]; track: Track } => !!r.track)
+          .map(r => ({ track: r.track, liked: true, score: 4 }))
+        if (resolved.length) {
+          const { addedLikes } = seedSpotifyTasteTracks(resolved)
+          if (addedLikes.length) {
+            setFb(current => ({
+              ...current,
+              liked: [...new Set([...current.liked, ...addedLikes.map(t => t.id)])],
+            }))
+            setTasteRev(r => r + 1)
+          }
+        }
+      }).catch(() => {})
+    }, 4500)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [profile, online, libraryError, tasteRev])
+
+  const userPlaylists = useMemo(() => listPlaylists(), [playlistsRev])
+  const activePlaylist = useMemo(
+    () => (activePlaylistId ? userPlaylists.find(p => p.id === activePlaylistId) ?? null : null),
+    [activePlaylistId, userPlaylists],
+  )
+  const spotifyTaste = useMemo(() => loadSpotifyTaste(), [tasteRev])
+
+  const handleSpotifyImported = useCallback((result: SpotifyImportResult) => {
+    if (result.profile) {
+      localStorage.setItem('ytm.profile', JSON.stringify(result.profile))
+      setProfile(result.profile)
+    }
+    if (result.addedLikes.length) {
+      setFb(current => ({
+        ...current,
+        liked: [...new Set([...current.liked, ...result.addedLikes.map(t => t.id)])],
+      }))
+    }
+    reloadTaste()
+    setPlaylistsRev(r => r + 1)
+    setTasteRev(r => r + 1)
+    if (result.refreshMix) {
+      dayPlan.current = null
+      planClock.current = 0
+      localStorage.removeItem('ytm.dailyPlan')
+      localStorage.removeItem('ytm.supermix')
+      setMix(null)
+      setTimeout(() => void refreshMix(true), 80)
+    }
+    if (result.importedPlaylistId && !result.refreshMix) {
+      setTab('library')
+      setActivePlaylistId(result.importedPlaylistId)
+    }
+    flash(result.message)
+  }, [refreshMix])
+
   if (!profile) return (
     <div className="h-full max-w-[480px] mx-auto">
       <Onboarding
         onDone={(p) => setProfile(p)}
+        onOpenSpotify={() => setSpotifyImportOpen(true)}
         onImported={() => {
           dayPlan.current = null; planClock.current = 0; setMix(null)
           setFb(load('ytm.fb', { liked: [], disliked: [], played: [] }))
           setProfile(load('ytm.profile', null)); setTasteRev(r => r + 1)
         }}
       />
+      {spotifyImportOpen && (
+        <SpotifyImportModal
+          currentProfile={null}
+          online={online && !libraryError}
+          onboarding
+          onClose={() => setSpotifyImportOpen(false)}
+          onImported={handleSpotifyImported}
+        />
+      )}
     </div>
   )
 
@@ -1337,6 +1517,9 @@ export default function App() {
                 ) : (
                   <span>{mixErr ? `Supermix online indisponível: ${mixErr}` : 'Supermix local'}</span>
                 )}
+                {spotifyTaste && (
+                  <span className="text-[#1ed760]">• Calibrado com Spotify</span>
+                )}
                 {dl ? (
                   <span className="text-white/75 font-medium">
                     Baixando {dl.done}/{dl.total} ({currentDownload?.percent || 0}%)
@@ -1388,6 +1571,7 @@ export default function App() {
                     active={cur?.ytId === t.ytId}
                     playing={playRequested}
                     onPlay={() => startMix(preview, i)}
+                    onAddToPlaylist={() => setAddToPlaylistTrack(t)}
                     right={
                       hasDownload(t.ytId) ? (
                         <span className="shrink-0 text-[#1ed760]" aria-label="Baixada">
@@ -1398,6 +1582,59 @@ export default function App() {
                   />
                 ))}
               </div>
+
+              {userPlaylists.length > 0 && (
+                <section className="mt-7">
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Suas playlists</h2>
+                    <button
+                      type="button"
+                      onClick={() => { setActivePlaylistId(null); setTab('library') }}
+                      className="pressable text-[12px] font-medium text-white/60 hover:text-white px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.11]"
+                    >
+                      Ver todas
+                    </button>
+                  </div>
+                  <div className="flex gap-3 overflow-x-auto no-scrollbar snap-x snap-mandatory -mx-4 px-4 pb-1">
+                    {userPlaylists.slice(0, 10).map(pl => {
+                      const st = playlistStats(pl)
+                      return (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          onClick={() => { setTab('library'); setActivePlaylistId(pl.id) }}
+                          className="group pressable snap-start shrink-0 w-36 text-left"
+                        >
+                          <div className="relative w-36 h-36 rounded-xl overflow-hidden bg-[#18181f] border border-white/[0.06]">
+                            {st.covers.length >= 4 ? (
+                              <div className="w-full h-full grid grid-cols-2 grid-rows-2">
+                                {st.covers.slice(0, 4).map(t => (
+                                  <img key={t.ytId} src={thumb(t, 'mq')} alt="" className="w-full h-full object-cover" />
+                                ))}
+                              </div>
+                            ) : st.covers[0] ? (
+                              <img src={thumb(st.covers[0])} alt="" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
+                            ) : (
+                              <div className="w-full h-full grid place-items-center text-white/35">
+                                <PlaylistIcon size={32} />
+                              </div>
+                            )}
+                            {pl.source !== 'local' && (
+                              <span className="absolute top-2 left-2 rounded-full bg-black/70 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium text-[#1ed760]">
+                                Spotify
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[14px] font-medium leading-snug mt-2 line-clamp-2 text-white/95">{pl.name}</div>
+                          <div className="text-[12px] text-white/50 truncate mt-0.5 tabular-nums">
+                            {st.total} {st.total === 1 ? 'faixa' : 'faixas'}
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </section>
+              )}
 
               {userGenrePlaylists.map(({ genre: g, tracks: genreTracks }) => (
                 <section key={g.id} className="mt-7">
@@ -1493,7 +1730,7 @@ export default function App() {
                       <h2 className="text-[15px] font-semibold text-white/75 mb-2">Na sua biblioteca</h2>
                       <div className="-mx-2.5 space-y-0.5">
                         {filtered.map((t, i) => (
-                          <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => startMix(filtered, i)} />
+                          <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => startMix(filtered, i)} onAddToPlaylist={() => setAddToPlaylistTrack(t)} />
                         ))}
                       </div>
                     </>
@@ -1511,6 +1748,7 @@ export default function App() {
                         playing={playRequested}
                         onPrepare={() => prepareResult(t)}
                         onPlay={() => playRadio(t)}
+                        onAddToPlaylist={() => setAddToPlaylistTrack(t)}
                       />
                     ))}
                   </div>
@@ -1557,7 +1795,29 @@ export default function App() {
             </>
           )}
 
-          {tab === 'library' && (
+          {tab === 'library' && activePlaylist && (
+            <PlaylistView
+              playlist={activePlaylist}
+              currentTrackId={cur?.ytId}
+              playing={playRequested}
+              online={online && !libraryError}
+              hasDownload={hasDownload}
+              onBack={() => setActivePlaylistId(null)}
+              onPlayTracks={playPlaylistTracks}
+              onChanged={() => setPlaylistsRev(r => r + 1)}
+              onDeleted={deleted => {
+                setActivePlaylistId(null)
+                setPlaylistsRev(r => r + 1)
+                offerUndo(`Playlist "${deleted.name}" excluída`, () => {
+                  restorePlaylist(deleted)
+                  setPlaylistsRev(r => r + 1)
+                })
+              }}
+              onToast={flash}
+            />
+          )}
+
+          {tab === 'library' && !activePlaylist && (
             <>
               {/* Repeat Interval Card with Toggle Switch */}
               <section className="rounded-2xl bg-[#121216] border border-white/[0.07] p-4" aria-label="Intervalo entre repetições">
@@ -1651,6 +1911,129 @@ export default function App() {
                   </div>
                 </button>
               </div>
+
+              {/* Playlists & Spotify Migration Section */}
+              <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Playlists</h2>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSpotifyImportOpen(true)}
+                      className="pressable h-8 px-3 rounded-full bg-[#1ed760]/15 hover:bg-[#1ed760]/22 border border-[#1ed760]/25 text-[#1ed760] text-[12px] font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <UploadIcon size={13} /> Importar do Spotify
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreatingPlaylist(v => !v)}
+                      className="pressable h-8 px-3 rounded-full bg-white text-[#0a0a0c] hover:bg-white/90 text-[12px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <PlusIcon size={14} /> Nova
+                    </button>
+                  </div>
+                </div>
+
+                {creatingPlaylist && (
+                  <div className="mt-3 flex gap-2">
+                    <input
+                      value={newPlaylistName}
+                      onChange={e => setNewPlaylistName(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && newPlaylistName.trim()) {
+                          try {
+                            const created = createPlaylist(newPlaylistName)
+                            setNewPlaylistName('')
+                            setCreatingPlaylist(false)
+                            setPlaylistsRev(r => r + 1)
+                            setActivePlaylistId(created.id)
+                            flash(`Playlist "${created.name}" criada`)
+                          } catch (err) {
+                            flash(err instanceof Error ? err.message : 'Nome inválido.')
+                          }
+                        }
+                      }}
+                      maxLength={80}
+                      placeholder="Nome da playlist…"
+                      aria-label="Nome da nova playlist"
+                      className="flex-1 h-10 rounded-xl bg-[#0a0a0c] border border-white/12 px-3 text-[14px] text-white placeholder:text-white/35 outline-none focus:border-white/30"
+                    />
+                    <button
+                      type="button"
+                      disabled={!newPlaylistName.trim()}
+                      onClick={() => {
+                        try {
+                          const created = createPlaylist(newPlaylistName)
+                          setNewPlaylistName('')
+                          setCreatingPlaylist(false)
+                          setPlaylistsRev(r => r + 1)
+                          setActivePlaylistId(created.id)
+                          flash(`Playlist "${created.name}" criada`)
+                        } catch (err) {
+                          flash(err instanceof Error ? err.message : 'Nome inválido.')
+                        }
+                      }}
+                      className="pressable h-10 px-4 rounded-xl bg-white text-[#0a0a0c] text-[13px] font-semibold disabled:opacity-35"
+                    >
+                      Criar
+                    </button>
+                  </div>
+                )}
+
+                {!userPlaylists.length ? (
+                  <div className="mt-3 rounded-xl bg-white/[0.03] border border-white/[0.06] p-3.5 text-[13px] text-white/60 leading-relaxed">
+                    Crie playlists próprias ou traga suas playlists e histórico do Spotify para ouvir sem fricção.
+                  </div>
+                ) : (
+                  <div className="mt-3 space-y-1.5">
+                    {userPlaylists.map(pl => {
+                      const st = playlistStats(pl)
+                      const playable = resolvedPlaylistTracks(pl)
+                      return (
+                        <div key={pl.id} className="flex items-center gap-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.07] p-2 transition-colors">
+                          <button
+                            type="button"
+                            onClick={() => setActivePlaylistId(pl.id)}
+                            className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                          >
+                            <div className="w-12 h-12 shrink-0 rounded-lg overflow-hidden bg-[#1a1a20] grid place-items-center text-white/40">
+                              {st.covers.length >= 4 ? (
+                                <div className="w-full h-full grid grid-cols-2 grid-rows-2">
+                                  {st.covers.slice(0, 4).map(t => (
+                                    <img key={t.ytId} src={thumb(t, 'mq')} alt="" className="w-full h-full object-cover" />
+                                  ))}
+                                </div>
+                              ) : st.covers[0] ? (
+                                <img src={thumb(st.covers[0], 'mq')} alt="" className="w-full h-full object-cover" />
+                              ) : (
+                                <PlaylistIcon size={20} />
+                              )}
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <div className="text-[14px] font-semibold truncate text-white">{pl.name}</div>
+                              <div className="text-[12px] text-white/55 truncate mt-0.5 tabular-nums">
+                                {st.total} {st.total === 1 ? 'faixa' : 'faixas'}
+                                {pl.source !== 'local' && ' • Spotify'}
+                                {st.pending > 0 && ` • ${st.resolved}/${st.total} prontas`}
+                              </div>
+                            </div>
+                          </button>
+                          {playable.length > 0 && (
+                            <button
+                              type="button"
+                              aria-label={`Tocar playlist ${pl.name}`}
+                              onClick={() => playPlaylistTracks(playable, 0, false)}
+                              className="pressable grid h-9 w-9 shrink-0 place-items-center rounded-full bg-white text-[#0a0a0c]"
+                            >
+                              <PlayIcon size={15} className="ml-0.5" />
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </section>
 
               <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4">
                 <div className="flex items-center justify-between gap-2">
@@ -1830,7 +2213,7 @@ export default function App() {
                   <h2 className="text-[18px] font-semibold tracking-[-0.015em] mt-7 mb-2.5">Músicas curtidas</h2>
                   <div className="-mx-2.5 space-y-0.5">
                     {liked.map((t, i) => (
-                      <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => startMix(liked, i)} />
+                      <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => startMix(liked, i)} onAddToPlaylist={() => setAddToPlaylistTrack(t)} />
                     ))}
                   </div>
                 </>
@@ -1894,6 +2277,7 @@ export default function App() {
           likes={new Set([...fb.liked, ...liked.map(t => t.id)]).size}
           locked={!!dl || mixBusy}
           onClose={() => setProfileOpen(false)}
+          onOpenSpotifyImport={() => setSpotifyImportOpen(true)}
           onUndo={offerUndo}
           onChanged={() => {
             if (!localStorage.getItem('ytm.dailyPlan')) { dayPlan.current = null; planClock.current = 0; setMix(null) }
@@ -1902,6 +2286,24 @@ export default function App() {
             if (JSON.stringify(restored) !== JSON.stringify(profile)) setProfile(restored)
             setTasteRev(r => r + 1); setOffRev(r => r + 1)
           }}
+        />
+      )}
+
+      {spotifyImportOpen && (
+        <SpotifyImportModal
+          currentProfile={profile}
+          online={online && !libraryError}
+          onClose={() => setSpotifyImportOpen(false)}
+          onImported={handleSpotifyImported}
+        />
+      )}
+
+      {addToPlaylistTrack && (
+        <AddToPlaylistModal
+          track={addToPlaylistTrack}
+          onClose={() => setAddToPlaylistTrack(null)}
+          onChanged={() => setPlaylistsRev(r => r + 1)}
+          onToast={flash}
         />
       )}
 
@@ -1974,7 +2376,7 @@ export default function App() {
                 <button
                   key={id}
                   aria-current={active ? 'page' : undefined}
-                  onClick={() => setTab(id)}
+                  onClick={() => { if (id === 'library') setActivePlaylistId(null); setTab(id) }}
                   className={`pressable flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
                     active ? 'text-white' : 'text-white/50 hover:text-white/80'
                   }`}
@@ -2077,6 +2479,14 @@ export default function App() {
                 <div className="text-[15px] text-white/65 truncate mt-0.5">{cur.artist}</div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setAddToPlaylistTrack(cur)}
+                  aria-label="Salvar na playlist"
+                  className="pressable grid h-10 w-10 place-items-center rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-white/85"
+                >
+                  <PlaylistAddIcon size={19} />
+                </button>
                 <button
                   onClick={() => react('dislike')}
                   aria-label="Não gostei"
