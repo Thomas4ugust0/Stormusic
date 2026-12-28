@@ -620,25 +620,37 @@ export function mergeSpotifyIntoProfile(existing: Profile | null, parsed: Spotif
   }
 }
 
+let cachedSpotifyStorage: Storage | null = null
+let cachedSpotifyRaw: string | null | undefined = undefined
+let cachedSpotifyValue: SpotifyTasteSnapshot | null = null
+
 export function loadSpotifyTaste(storage: Storage = localStorage): SpotifyTasteSnapshot | null {
   try {
     const raw = storage.getItem(SPOTIFY_TASTE_KEY)
-    if (!raw) return null
+    if (storage === cachedSpotifyStorage && raw === cachedSpotifyRaw) return cachedSpotifyValue
+    if (!raw) {
+      cachedSpotifyStorage = storage; cachedSpotifyRaw = raw; cachedSpotifyValue = null
+      return null
+    }
     const parsed = JSON.parse(raw) as SpotifyTasteSnapshot
-    if (parsed?.version !== 1 || !parsed.artistWeights || typeof parsed.artistWeights !== 'object') return null
-    return parsed
+    const valid = parsed?.version === 1 && parsed.artistWeights && typeof parsed.artistWeights === 'object' ? parsed : null
+    cachedSpotifyStorage = storage; cachedSpotifyRaw = raw; cachedSpotifyValue = valid
+    return valid
   } catch {
     return null
   }
 }
 
 export function saveSpotifyTaste(snapshot: SpotifyTasteSnapshot, storage: Storage = localStorage) {
-  storage.setItem(SPOTIFY_TASTE_KEY, JSON.stringify(snapshot))
+  const serialized = JSON.stringify(snapshot)
+  storage.setItem(SPOTIFY_TASTE_KEY, serialized)
+  cachedSpotifyStorage = storage; cachedSpotifyRaw = serialized; cachedSpotifyValue = snapshot
 }
 
 export function clearSpotifyTaste(storage: Storage = localStorage) {
   storage.removeItem(SPOTIFY_TASTE_KEY)
   storage.removeItem(SPOTIFY_PENDING_LIKES_KEY)
+  if (storage === cachedSpotifyStorage) { cachedSpotifyRaw = null; cachedSpotifyValue = null }
 }
 
 export function loadPendingSpotifyLikes(storage: Storage = localStorage): SpotifyTrackRef[] {

@@ -1,5 +1,11 @@
 # Notas da versão — Stormusic
 
+## [1.4.6] — Correção de travamentos e resposta instantânea na reprodução
+- **Fim do congelamento ao tocar músicas:** eliminado o loop de sincronização por segundo entre o serviço Android e a interface que sobrecarregava a thread principal com recompilação de regex e filtragem repetitiva da fila durante a reprodução.
+- **Comunicação nativa ultra-leve:** snapshots incrementais (delta) e envio direto via `WebMessage` reduzem em até 1000× o tráfego de dados entre o player Android e a interface, com persistência agrupada e sem bloqueio ao pressionar play, pausar, pular ou curtir.
+- **Prioridade total para a música atual:** o motor de áudio Android agora dá prioridade à resolução da faixa que você tocou, pausando extrações de downloads em segundo plano até o áudio iniciar.
+- **Interface mais fluida e responsiva:** barra de progresso isolada sem re-renderizar a tela toda a cada segundo, gesto de deslizar o player em 60/120fps, caches em memória para curtidas/políticas e remoção de efeitos de blur pesados na rolagem do Android WebView.
+
 ## [1.4.5] — Downloads muito mais rápidos, anti-repetição corrigido e botões de curtir maiores
 - **Downloads acelerados e estáveis:** envio automático de `Range` HTTP para evitar o limite de ~30 KB/s do YouTube, downloads simultâneos em paralelo (2 faixas por vez), retomada automática de arquivos parciais em quedas de rede e cascata de extração corrigida para eliminar falhas repetidas em retentativas.
 - **Anti-repetição corrigido em todas as camadas:** resolvido o bug que permitia tocar duas versões da mesma música seguidas (como `"Espresso"` e `"Sabrina Carpenter - Espresso (Official Video)"`), sincronização imediata do intervalo de não repetição e do histórico entre a interface e o serviço Android, além de poda automática em tempo real de duplicatas na fila e nas baixadas offline.

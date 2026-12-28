@@ -449,7 +449,7 @@ export default function PlaylistView({
                         onClick={() => onPlayTracks([t], 0, false)}
                         className="flex-1 min-w-0 flex items-center gap-3 text-left"
                       >
-                        <img src={thumb(t, 'mq')} alt="" className="w-11 h-11 rounded-lg object-cover bg-white/[0.06] shrink-0" />
+                        <img src={thumb(t, 'mq')} alt="" loading="lazy" decoding="async" className="w-11 h-11 rounded-lg object-cover bg-white/[0.06] shrink-0" />
                         <div className="flex-1 min-w-0">
                           <div className="line-clamp-2 text-[14px] font-medium leading-[1.3] text-white/95">{t.title}</div>
                           <div className="truncate text-[12.5px] text-white/55 mt-0.5">{t.artist}</div>
@@ -518,7 +518,7 @@ export default function PlaylistView({
               >
                 <div className="relative w-12 h-12 shrink-0 rounded-lg overflow-hidden bg-white/[0.06] grid place-items-center">
                   {track ? (
-                    <img src={thumb(track, 'mq')} alt="" className="w-full h-full object-cover" />
+                    <img src={thumb(track, 'mq')} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                   ) : (
                     <PlaylistIcon size={18} className="text-white/35" />
                   )}

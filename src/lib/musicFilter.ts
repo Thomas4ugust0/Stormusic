@@ -76,7 +76,15 @@ export function isLikelyLiveOrAudience(title: string, artist = '', album = ''): 
   return false
 }
 
+const unwantedCache = new Map<string, boolean>()
+
 /** Unified quality gate: studio/pure music only (no karaoke/backing tracks, no crowd/live/talking). */
 export function isUnwantedTrack(title: string, artist = '', genre = '', album = '', id = ''): boolean {
-  return isLikelyInstrumental(title, artist, genre, id) || isLikelyLiveOrAudience(title, artist, album)
+  const key = `${genre}\0${title}\0${artist}\0${album}`
+  const cached = unwantedCache.get(key)
+  if (cached !== undefined) return cached
+  const result = isLikelyInstrumental(title, artist, genre, id) || isLikelyLiveOrAudience(title, artist, album)
+  if (unwantedCache.size > 2000) unwantedCache.clear()
+  unwantedCache.set(key, result)
+  return result
 }

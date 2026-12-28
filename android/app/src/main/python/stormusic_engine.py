@@ -8,7 +8,7 @@ import random
 import re
 import ssl
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import RLock, Thread, local as thread_local
+from threading import Condition, RLock, Thread, local as thread_local
 import time
 import unicodedata
 from urllib.error import HTTPError, URLError
@@ -705,6 +705,8 @@ class Engine:
         self.directory.mkdir(exist_ok=True)
         self.quickjs = quickjs
         self.lock = RLock()
+        self._priority_cond = Condition(self.lock)
+        self._foreground_resolves = 0
         self._thread_clients = thread_local()
         self.resolving = {}
         self.state_path = self.directory / "library.json"
@@ -872,9 +874,21 @@ class Engine:
             except (DownloadError, ExtractorError) as failure:
                 raise self._map_extract_error(failure) from failure
 
+    def _wait_for_foreground_priority(self, max_wait=4.0):
+        deadline = time.monotonic() + max_wait
+        with self._priority_cond:
+            while self._foreground_resolves > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._priority_cond.wait(timeout=min(0.25, remaining))
+
     def resolve(self, ident, refresh=False, local_only=False, fast_only=False, skip_fast=False, for_download=False):
         if not valid_id(ident):
             raise EngineError("ID inválido.", 400)
+        is_foreground = not for_download and not fast_only
+        if not is_foreground and not local_only:
+            self._wait_for_foreground_priority(max_wait=1.5 if fast_only else 4.0)
         with self.lock:
             if ident in self.removed:
                 raise EngineError("Faixa removida.", 404)
@@ -894,6 +908,8 @@ class Engine:
             pending = self.resolving.get(ident)
             if pending is None:
                 work = self.resolving[ident] = Future()
+                if is_foreground:
+                    self._foreground_resolves += 1
         if pending is not None:
             return pending.result()
         try:
@@ -947,8 +963,12 @@ class Engine:
             work.set_exception(failure)
             raise
         finally:
-            with self.lock:
+            with self._priority_cond:
                 del self.resolving[ident]
+                if is_foreground:
+                    self._foreground_resolves = max(0, self._foreground_resolves - 1)
+                    if self._foreground_resolves == 0:
+                        self._priority_cond.notify_all()
 
     def extract_audio(self, ident, fast=False, client=None):
         # Media3 can decode progressive AAC and Opus directly, including existing M4A downloads.
@@ -1345,6 +1365,8 @@ class Engine:
                                 if count > length:
                                     raise EngineError("Tamanho do áudio inválido.")
                                 output.write(chunk)
+                                if self._foreground_resolves > 0:
+                                    time.sleep(0.015)
                                 now_m = time.monotonic()
                                 if now_m - last_report >= 0.15 or count == length:
                                     last_report = now_m

@@ -120,7 +120,7 @@ export default function Downloads({ data, error, refresh, play, native = false }
                   aria-label={'Tocar ' + track.title}
                   className="pressable shrink-0 disabled:opacity-55"
                 >
-                  <img src={`https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`} alt="" className="h-11 w-11 rounded-lg object-cover bg-white/[0.06]" />
+                  <img src={`https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`} alt="" loading="lazy" decoding="async" className="h-11 w-11 rounded-lg object-cover bg-white/[0.06]" />
                 </button>
                 <div className="min-w-0 flex-1">
                   <p className="line-clamp-2 text-[14px] font-medium leading-snug text-white/95">{track.title}</p>

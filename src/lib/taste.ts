@@ -1,4 +1,4 @@
-import { getRepeatDays, DAY_MS, isDownloadRemoved, isUnplayable, removedDownloads, recentIds, dislikedIds, unplayableIds } from './listeningPolicy.ts'
+import { getRepeatDays, DAY_MS, isDownloadRemoved, isUnplayable, removedDownloadSet, recentIds, dislikedIds, unplayableIds } from './listeningPolicy.ts'
 // Personal taste model + online Supermix generator.
 //
 // Signals (per YouTube id, time-decayed with 21-day half-life):
@@ -80,15 +80,30 @@ async function resolveMissingArtistSeeds(profile: Profile | null, maxLookups = 3
   })
 }
 
+const TRACK_BY_YTID = new Map<string, Track>(TRACKS.map(t => [t.ytId, t]))
+
 const load = (): Store => { try { const s = JSON.parse(localStorage.getItem(KEY) || ''); return { ev: s.ev ?? [], meta: s.meta ?? {}, playedAt: s.playedAt ?? {} } } catch { return { ev: [], meta: {}, playedAt: {} } } }
 let store = load()
-export const reloadTaste = () => { store = load() }
+let latestVotesCache: Map<string, Signal> | null = null
+const invalidateVotes = () => { latestVotesCache = null }
+function getLatestVotes(): Map<string, Signal> {
+  if (latestVotesCache) return latestVotesCache
+  const votes = new Map<string, Signal>()
+  for (let i = 0; i < store.ev.length; i++) {
+    const e = store.ev[i]
+    if (e.k === 'like' || e.k === 'dislike' || e.k === 'unlike') votes.set(e.y, e.k)
+  }
+  latestVotesCache = votes
+  return votes
+}
+export const reloadTaste = () => { store = load(); invalidateVotes() }
 const save = () => localStorage.setItem(KEY, JSON.stringify(store))
+export const flushTaste = () => save()
 
 /** Preserve resolved metadata without adding a taste signal. */
 export function rememberDuration(id: string, duration: number, track?: Track) {
   if (!Number.isFinite(duration) || duration < 0) return
-  const t = track || TRACKS.find((t) => t.ytId === id)
+  const t = track || TRACK_BY_YTID.get(id)
   const previous = store.meta[id]
   if (previous || t) {
     store.meta[id] = {
@@ -143,13 +158,30 @@ const TRAILING_NOISE = /\b(remaster(ed)?|(?:19|20)\d{2}|official|oficial|audio|v
 const GENERIC_ARTISTS = new Set(['', 'desconhecido', 'unknown', 'artista', 'various artists', 'variousartists', 'topic', 'music'])
 const CHANNEL_SUFFIX_CLEAN = /\s*(?:-?\s*topic|vevo|official(?:\s+channel)?|oficial)\s*$/i
 
-export const artistKey = (a: string) => a.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, ' ').trim()
+const artistKeyCache = new Map<string, string>()
+const artistCompactCache = new Map<string, string>()
+const titleKeyCache = new Map<string, string>()
+
+export const artistKey = (a: string) => {
+  const cached = artistKeyCache.get(a)
+  if (cached !== undefined) return cached
+  const result = a.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, ' ').trim()
+  if (artistKeyCache.size > 2000) artistKeyCache.clear()
+  artistKeyCache.set(a, result)
+  return result
+}
 
 export function artistCompactKey(a: string): string {
-  const cleaned = (a || '').replace(CHANNEL_SUFFIX_CLEAN, '').replace(/^official\s+/i, '').trim()
+  const key = a || ''
+  const cached = artistCompactCache.get(key)
+  if (cached !== undefined) return cached
+  const cleaned = key.replace(CHANNEL_SUFFIX_CLEAN, '').replace(/^official\s+/i, '').trim()
   const primary = artistKey(cleaned)
   const compact = primary.replace(/\s+/g, '')
-  return GENERIC_ARTISTS.has(primary) || GENERIC_ARTISTS.has(compact) ? '' : compact
+  const result = GENERIC_ARTISTS.has(primary) || GENERIC_ARTISTS.has(compact) ? '' : compact
+  if (artistCompactCache.size > 2000) artistCompactCache.clear()
+  artistCompactCache.set(key, result)
+  return result
 }
 
 export function sameArtistKey(a: string, b: string): boolean {
@@ -159,6 +191,9 @@ export function sameArtistKey(a: string, b: string): boolean {
 }
 
 export function titleKey(t: string, artist?: string): string {
+  const cacheKey = `${artist || ''}\0${t || ''}`
+  const cached = titleKeyCache.get(cacheKey)
+  if (cached !== undefined) return cached
   let s = (t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/\(.*?\)|\[.*?\]|\{.*?\}/g, ' ')
     .trim()
@@ -178,9 +213,12 @@ export function titleKey(t: string, artist?: string): string {
   if (trailing && TRAILING_NOISE.test(trailing[1])) {
     s = s.slice(0, trailing.index).trim()
   }
-  return s
+  const result = s
     .replace(/\b(feat|ft)\.?\s.*$/, ' ')
     .replace(NOISE, ' ').replace(/[^a-z0-9]+/g, ' ').trim()
+  if (titleKeyCache.size > 2000) titleKeyCache.clear()
+  titleKeyCache.set(cacheKey, result)
+  return result
 }
 
 export const sameSong = (a: string, b: string) => !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 5 && (a.includes(b) || b.includes(a))))
@@ -206,7 +244,7 @@ export function inferGenre(track: Pick<Track, 'artist' | 'genre'>): string {
 }
 
 // --- signals --------------------------------------------------------------------------------
-export function record(t: Track, k: Signal, now = Date.now()) {
+export function record(t: Track, k: Signal, now = Date.now(), deferSave = false) {
   store.meta[t.ytId] = {
     title: t.title,
     artist: t.artist,
@@ -217,6 +255,9 @@ export function record(t: Track, k: Signal, now = Date.now()) {
   if (k === 'listen' || k === 'skip') store.playedAt[t.ytId] = now
   const event: Ev = { y: t.ytId, k, at: now }
   store.ev.push(event)
+  if (latestVotesCache && (k === 'like' || k === 'dislike' || k === 'unlike')) {
+    latestVotesCache.set(t.ytId, k)
+  }
   let dropped: Ev[] = []
   if (store.ev.length > 3000) {
     // Always preserve the latest explicit vote per track when trimming listening history.
@@ -234,10 +275,11 @@ export function record(t: Track, k: Signal, now = Date.now()) {
     }
     store.ev = kept
   }
-  save()
+  if (!deferSave) save()
   return () => {
     if (!store.ev.includes(event)) return
     store.ev = [...dropped, ...store.ev.filter(e => e !== event)]
+    invalidateVotes()
     save()
   }
 }
@@ -255,7 +297,7 @@ export function tasteEvents(): Ev[] {
   return events
 }
 /** Persist playback independently of capped taste events, including short sessions. */
-export function markPlayed(t: Track, now = Date.now()) {
+export function markPlayed(t: Track, now = Date.now(), deferSave = false) {
   store.playedAt[t.ytId] = now
   store.meta[t.ytId] = {
     title: t.title,
@@ -265,24 +307,28 @@ export function markPlayed(t: Track, now = Date.now()) {
     genre: t.genre !== 'yt' ? t.genre : store.meta[t.ytId]?.genre,
   }
   for (const [id, at] of Object.entries(store.playedAt)) if (now - at >= 10 * DAY_MS) delete store.playedAt[id]
-  save()
+  if (!deferSave) save()
 }
 export function recentPlayedSummary(now = Date.now(), days = getRepeatDays()): { id: string; at: number; title: string; artist: string }[] {
   const windowDays = Math.max(0, Math.min(10, Math.floor(days)))
   if (windowDays <= 0) return []
   const cutoff = now - windowDays * DAY_MS
   const latest = new Map<string, number>()
-  for (const e of tasteEvents()) {
+  for (let i = 0; i < store.ev.length; i++) {
+    const e = store.ev[i]
     if ((e.k === 'listen' || e.k === 'skip') && e.at <= now && e.at > cutoff) {
       latest.set(e.y, Math.max(latest.get(e.y) ?? 0, e.at))
     }
+  }
+  for (const [y, at] of Object.entries(store.playedAt)) {
+    if (at <= now && at > cutoff) latest.set(y, Math.max(latest.get(y) ?? 0, at))
   }
   return [...latest.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 200)
     .map(([id, at]) => {
       const m = store.meta[id]
-      const cat = m ? null : TRACKS.find(t => t.ytId === id)
+      const cat = m ? null : TRACK_BY_YTID.get(id)
       return { id, at, title: m?.title || cat?.title || '', artist: m?.artist || cat?.artist || '' }
     })
 }
@@ -293,38 +339,69 @@ export function eligibleTracks(
   excludeTracks?: Pick<Track, 'ytId' | 'title' | 'artist'>[],
 ): Track[] {
   if (!tracks.length) return []
-  const events = tasteEvents(), recent = recentIds(events, now), disliked = dislikedIds(store.ev), removed = new Set(removedDownloads()), broken = unplayableIds(now)
+  const windowDays = getRepeatDays()
+  const cutoff = now - windowDays * DAY_MS
+  const recent = new Set<string>()
+  if (windowDays > 0) {
+    for (let i = 0; i < store.ev.length; i++) {
+      const e = store.ev[i]
+      if (e.at <= now && e.at > cutoff && (e.k === 'listen' || e.k === 'skip')) recent.add(e.y)
+    }
+    for (const [y, at] of Object.entries(store.playedAt)) {
+      if (at <= now && at > cutoff) recent.add(y)
+    }
+  }
+  const votes = getLatestVotes()
+  const removed = removedDownloadSet()
+  const broken = unplayableIds(now)
+  const heardExact = new Set<string>()
   const heardEntries: { artist: string; title: string }[] = []
   const excludedIds = new Set<string>()
   for (const id of recent) {
-    const meta = store.meta[id] || TRACKS.find(t => t.ytId === id)
+    const meta = store.meta[id] || TRACK_BY_YTID.get(id)
     if (!meta) continue
     const title = titleKey(meta.title, meta.artist)
     if (!title) continue
-    heardEntries.push({ artist: artistCompactKey(meta.artist), title })
+    const artist = artistCompactKey(meta.artist)
+    const exact = `${artist}::${title}`
+    if (!heardExact.has(exact)) {
+      heardExact.add(exact)
+      heardEntries.push({ artist, title })
+    }
   }
   for (const ex of excludeTracks || []) {
     if (ex.ytId) excludedIds.add(ex.ytId)
     const title = titleKey(ex.title, ex.artist)
-    if (title) heardEntries.push({ artist: artistCompactKey(ex.artist), title })
+    if (title) {
+      const artist = artistCompactKey(ex.artist)
+      const exact = `${artist}::${title}`
+      if (!heardExact.has(exact)) {
+        heardExact.add(exact)
+        heardEntries.push({ artist, title })
+      }
+    }
   }
   const seen = new Set<string>()
+  const seenExact = new Set<string>()
   const seenEntries: { artist: string; title: string }[] = []
   return tracks.filter(t => {
-    if (isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId) || seen.has(t.ytId) || excludedIds.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || broken.has(t.ytId)) return false
+    if (seen.has(t.ytId) || excludedIds.has(t.ytId) || recent.has(t.ytId) || votes.get(t.ytId) === 'dislike' || removed.has(t.ytId) || broken.has(t.ytId) || isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId)) return false
     const ak = artistCompactKey(t.artist)
     const title = titleKey(t.title, t.artist)
     if (title) {
+      const exact = `${ak}::${title}`
+      if (heardExact.has(exact) || seenExact.has(exact)) return false
       if (heardEntries.some(prev => sameSong(prev.title, title) && sameArtistKey(prev.artist, ak))) return false
       if (seenEntries.some(prev => sameSong(prev.title, title) && sameArtistKey(prev.artist, ak))) return false
+      seenExact.add(exact)
       seenEntries.push({ artist: ak, title })
     }
     seen.add(t.ytId); return true
   })
 }
-export function recordPlayback(t: Track, listenedSec: number, finished: boolean, now = Date.now()) {
-  if (finished || listenedSec >= 30) record(t, 'listen', now)
-  else if (listenedSec >= SKIP_MIN_SEC) record(t, 'skip', now)
+export function recordPlayback(t: Track, listenedSec: number, finished: boolean, now = Date.now(), deferSave = false) {
+  if (finished || listenedSec >= 30) record(t, 'listen', now, deferSave)
+  else if (listenedSec >= SKIP_MIN_SEC) record(t, 'skip', now, deferSave)
 }
 
 const decay = (at: number, now: number) => Math.pow(0.5, (now - at) / HALF_LIFE_MS)
@@ -421,7 +498,7 @@ export function seedSpotifyTasteTracks(
     const cutoff = store.ev.length - 3000
     store.ev = store.ev.filter((_, i) => i >= cutoff || pinned.has(i))
   }
-  if (seededCount > 0 || addedLikes.length > 0) save()
+  if (seededCount > 0 || addedLikes.length > 0) { invalidateVotes(); save() }
   return { addedLikes, seededCount }
 }
 export const model = (profile: Profile | null, now = Date.now()) => {
@@ -433,19 +510,23 @@ export const model = (profile: Profile | null, now = Date.now()) => {
   return result
 }
 
-export const isLiked = (ytId: string) => { let v: Signal | undefined; for (const e of store.ev) if (e.y === ytId && (e.k === 'like' || e.k === 'dislike' || e.k === 'unlike')) v = e.k; return v === 'like' }
+export const isLiked = (ytId: string) => getLatestVotes().get(ytId) === 'like'
+export function explicitVotes(): Map<string, 'like' | 'dislike' | 'unlike'> {
+  return new Map(getLatestVotes() as Map<string, 'like' | 'dislike' | 'unlike'>)
+}
 export function likedTracks(): Track[] {
-  const m = model(null)
-  return [...m.vote]
-    .filter(([, v]) => v === 'like')
-    .map(([y]) => toTrack(y))
-    .filter((t): t is Track => !!t)
-    .reverse()
+  const out: Track[] = []
+  for (const [y, v] of getLatestVotes()) {
+    if (v !== 'like') continue
+    const t = toTrack(y)
+    if (t) out.push(t)
+  }
+  return out.reverse()
 }
 export const stats = () => { const m = model(null); return { signals: store.ev.length, liked: [...m.vote.values()].filter((v) => v === 'like').length, artists: [...m.artist.values()].filter((v) => v > 0.5).length } }
 
 function toTrack(y: string): Track | null {
-  const local = TRACKS.find((t) => t.ytId === y); if (local) return { ...local, dur: knownDuration(y, local.dur) }
+  const local = TRACK_BY_YTID.get(y); if (local) return { ...local, dur: knownDuration(y, local.dur) }
   const m = store.meta[y]; if (!m) return null
   const cleanSub = m.sub && !/^(m[uú]sica|music|spotify)$/i.test(m.sub.trim()) ? m.sub : ''
   return { id: 'yt:' + y, ytId: y, title: m.title, artist: m.artist, genre: m.genre || inferGenre({ artist: m.artist, genre: 'yt' }), sub: cleanSub, moods: [], energy: 0.5, dur: m.dur }

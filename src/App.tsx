@@ -12,7 +12,7 @@ import {
   isPermanentTrackFailure,
   markUnplayableBatch,
 } from './lib/listeningPolicy'
-import { eligibleTracks, markPlayed, recentPlayedSummary, reloadTaste } from './lib/taste'
+import { eligibleTracks, explicitVotes, flushTaste, markPlayed, recentPlayedSummary, reloadTaste } from './lib/taste'
 import Downloads from './components/Downloads'
 import Lyrics from './components/Lyrics'
 import WaveformProgress from './components/WaveformProgress'
@@ -53,7 +53,7 @@ import { loadPendingSpotifyLikes, loadSpotifyTaste, savePendingSpotifyLikes } fr
 import { resolveSpotifyBatch } from './lib/spotifyMatcher'
 import { createPlaylist, listPlaylists, playlistStats, resolvedPlaylistTracks, restorePlaylist } from './lib/playlists'
 import { trackAmbient } from './lib/artworkColor'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeftIcon,
   CheckCircleIcon,
@@ -97,7 +97,98 @@ function useStoredRef<T>(key: string, fallback: T) {
   return useRef(initial)
 }
 const NATIVE = hasNativePlayer()
+const EMPTY_LIB_TRACKS: ServerLibrary['tracks'] = []
 const BRAND = '#e50c16'
+
+class PlaybackClock {
+  time = 0
+  dur = 0
+  private listeners = new Set<() => void>()
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn)
+    return () => { this.listeners.delete(fn) }
+  }
+  set(time: number, dur?: number) {
+    const nextDur = dur !== undefined && Number.isFinite(dur) && dur > 0 ? dur : this.dur
+    if (Math.abs(time - this.time) < 0.05 && nextDur === this.dur) return
+    this.time = time
+    this.dur = nextDur
+    for (const fn of this.listeners) fn()
+  }
+  setDuration(dur: number) {
+    const nextDur = Number.isFinite(dur) && dur > 0 ? dur : 0
+    if (nextDur === this.dur) return
+    this.dur = nextDur
+    for (const fn of this.listeners) fn()
+  }
+  resetTime() {
+    if (this.time === 0) return
+    this.time = 0
+    for (const fn of this.listeners) fn()
+  }
+}
+
+function usePlaybackClock(clock: PlaybackClock) {
+  const [, setTick] = useState(0)
+  useEffect(() => clock.subscribe(() => setTick(t => t + 1)), [clock])
+  return { time: clock.time, dur: clock.dur }
+}
+
+const MiniProgressBar = memo(function MiniProgressBar({ clock }: { clock: PlaybackClock }) {
+  const { time, dur } = usePlaybackClock(clock)
+  const ratio = dur > 0 ? Math.max(0, Math.min(1, time / dur)) : 0
+  return (
+    <div className="h-[2.5px] bg-white/15 overflow-hidden">
+      <div
+        className="h-full w-full bg-white origin-left transition-transform duration-150"
+        style={{ transform: `scaleX(${ratio})` }}
+      />
+    </div>
+  )
+})
+
+const FullSeekBar = memo(function FullSeekBar({
+  clock,
+  fallbackDur,
+  source,
+  onSeek,
+}: {
+  clock: PlaybackClock
+  fallbackDur: number
+  source: string
+  onSeek: (position: number) => void
+}) {
+  const { time, dur } = usePlaybackClock(clock)
+  const pct = dur ? Math.min(100, (time / dur) * 100) : 0
+  return (
+    <div className="mt-5">
+      <input
+        type="range"
+        aria-label="Posição na música"
+        className="seek-slider w-full"
+        min={0}
+        max={dur || 1}
+        step={0.5}
+        value={time}
+        style={{ ['--p' as string]: pct + '%' }}
+        onChange={(e) => onSeek(+e.target.value)}
+      />
+      <div className="flex items-center justify-between text-[12px] tabular-nums text-white/50 mt-1.5">
+        <span>{fmt(time)}</span>
+        <span className="truncate mx-3 text-white/45">{source}</span>
+        <span>{fmt(dur || fallbackDur)}</span>
+      </div>
+    </div>
+  )
+})
+
+function DesktopPlayerWithClock({
+  clock,
+  ...props
+}: Omit<Parameters<typeof DesktopPlayer>[0], 'time' | 'duration'> & { clock: PlaybackClock }) {
+  const { time, dur } = usePlaybackClock(clock)
+  return <DesktopPlayer {...props} time={time} duration={dur} />
+}
 const DESKTOP_VOLUME_KEY = 'ytm.desktopVolume'
 const OFFLINE_TARGET_SECONDS = 120 * 60
 const totalDuration = (tracks: Track[]) => tracks.reduce((seconds, track) => seconds + track.dur, 0)
@@ -105,6 +196,63 @@ const downloadedTracks = (library: ServerLibrary | null) => (library?.tracks || 
   .filter(track => track.status === 'done')
   .map(track => ({ ...hitToTrack(track), dur: track.duration || knownDuration(track.id) }))
 const ago = (at: number) => { const m = Math.round((Date.now() - at) / 60000); return m < 60 ? `há ${Math.max(1, m)} min` : `há ${Math.round(m / 60)}h` }
+
+const MixHero = memo(function MixHero({
+  size = 'lg',
+  preview,
+  mood,
+  mixBusy,
+  onPlay,
+  onRefresh,
+}: {
+  size?: 'lg'
+  preview: Track[]
+  mood: Mood | 'all'
+  mixBusy: boolean
+  onPlay: () => void
+  onRefresh: () => void
+}) {
+  return (
+    <div
+      className="group relative w-full aspect-[16/11] rounded-2xl overflow-hidden bg-[#141418]"
+      data-size={size}
+    >
+      <div className="absolute inset-0 grid grid-cols-2 grid-rows-2 transition-transform duration-500 ease-out group-hover:scale-[1.03]">
+        {preview.slice(0, 4).map((t) => <img key={t.id} src={thumb(t)} alt="" decoding="async" className="w-full h-full object-cover" />)}
+      </div>
+      <div className="absolute inset-0 bg-gradient-to-t from-[#0a0a0c] via-[#0a0a0c]/60 to-black/15" />
+      <div className="absolute inset-x-0 bottom-0 p-4 sm:p-5 flex items-end justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[26px] sm:text-[30px] font-bold tracking-[-0.025em] leading-[1.1] text-white">
+            Supermix{mood !== 'all' ? ` • ${MOODS.find((m) => m.id === mood)!.label}` : ''}
+          </div>
+          <div className="text-[13px] text-white/70 mt-1.5 truncate">
+            {[...new Set(preview.map((t) => t.artist))].slice(0, 4).join(', ')}
+            {preview.length > 0 ? ' e mais' : ''}
+          </div>
+          <div className="flex items-center gap-2.5 mt-3.5">
+            <button
+              type="button"
+              onClick={onPlay}
+              className="pressable h-10 px-5 rounded-full bg-white text-[#0a0a0c] hover:bg-white/90 font-semibold inline-flex items-center gap-2 text-[14px]"
+            >
+              <PlayIcon size={16} /> Tocar
+            </button>
+            <button
+              type="button"
+              disabled={mixBusy}
+              onClick={onRefresh}
+              aria-label="Atualizar Supermix"
+              className="pressable h-10 px-3.5 rounded-full bg-white/[0.14] hover:bg-white/[0.2] text-white/90 inline-flex items-center gap-1.5 text-[13px] font-medium disabled:opacity-40"
+            >
+              <RefreshIcon size={14} className={mixBusy ? 'animate-spin' : ''} /> Atualizar
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+})
 
 function Logo() {
   return (
@@ -482,7 +630,7 @@ const cleanTrackSub = (t: Track): string => {
   return sub
 }
 
-function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPlaylist }: {
+const Row = memo(function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPlaylist }: {
   t: Track
   active?: boolean
   playing?: boolean
@@ -506,7 +654,7 @@ function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPla
         >
           {leading}
           <div className="relative shrink-0">
-            <img src={thumb(t, 'mq')} alt="" className="w-12 h-12 rounded-lg object-cover bg-white/[0.06]" />
+            <img src={thumb(t, 'mq')} alt="" loading="lazy" decoding="async" className="w-12 h-12 rounded-lg object-cover bg-white/[0.06]" />
             {active && (
               <span className="absolute inset-0 rounded-lg bg-black/50 grid place-items-center">
                 <EqBars paused={!playing} />
@@ -541,7 +689,7 @@ function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPla
     >
       {leading}
       <div className="relative shrink-0">
-        <img src={thumb(t, 'mq')} alt="" className="w-12 h-12 rounded-lg object-cover bg-white/[0.06]" />
+        <img src={thumb(t, 'mq')} alt="" loading="lazy" decoding="async" className="w-12 h-12 rounded-lg object-cover bg-white/[0.06]" />
         {active && (
           <span className="absolute inset-0 rounded-lg bg-black/50 grid place-items-center">
             <EqBars paused={!playing} />
@@ -556,7 +704,7 @@ function Row({ t, active, playing, onPlay, right, onPrepare, leading, onAddToPla
       {right}
     </button>
   )
-}
+})
 
 export default function App() {
   const desktop = window.stormusicDesktop
@@ -582,11 +730,13 @@ export default function App() {
   const playRequested = playerState.wantPlay
   const setPlaying = (value: boolean) => player.current?.intent(value)
   const togglePlay = () => setPlaying(!player.current?.state.wantPlay)
-  const [time, setTime] = useState(0)
-  const [dur, setDur] = useState(0)
+  const clockRef = useRef<PlaybackClock | null>(null)
+  if (!clockRef.current) clockRef.current = new PlaybackClock()
+  const clock = clockRef.current
   const [full, setFull] = useState(false)
-  const [dragY, setDragY] = useState(0)
   const dragStartY = useRef<number | null>(null)
+  const dragYRef = useRef(0)
+  const fullPlayerRef = useRef<HTMLDivElement>(null)
   const [panel, setPanel] = useState<'queue' | 'lyrics' | null>(null)
   const [live, setLive] = useState(true)
   const [source, setSource] = useState('')
@@ -627,9 +777,25 @@ export default function App() {
   const radioSeed = useRef<Track | null>(null)
   const [online, setOnline] = useState(() => navigator.onLine)
   const [library, setLibrary] = useState<ServerLibrary | null>(null)
-  const nativeDownloads = useMemo(() => NATIVE ? (library?.tracks || []).filter(t => t.status === 'done') : [], [library])
-  const nativeDownloadIds = useMemo(() => new Set(nativeDownloads.map(track => track.id)), [nativeDownloads])
-  const hasDownload = (id: string) => NATIVE ? nativeDownloadIds.has(id) : isOffline(id)
+  const doneTracksKey = useMemo(() => {
+    if (!library?.tracks?.length) return ''
+    let key = ''
+    for (const t of library.tracks) {
+      if (t.status === 'done') key += `${t.id}:${t.duration}|`
+    }
+    return key
+  }, [library])
+  const nativeDownloadsCache = useRef<{ key: string; list: ServerLibrary['tracks'] }>({ key: '', list: EMPTY_LIB_TRACKS })
+  if (NATIVE && doneTracksKey !== nativeDownloadsCache.current.key) {
+    nativeDownloadsCache.current = {
+      key: doneTracksKey,
+      list: (library?.tracks || []).filter(t => t.status === 'done'),
+    }
+  }
+  const nativeDownloads = NATIVE ? nativeDownloadsCache.current.list : EMPTY_LIB_TRACKS
+  const nativeDownloadIds = useMemo(() => new Set(nativeDownloads.map(track => track.id)), [doneTracksKey])
+  const downloadedList = useMemo(() => downloadedTracks(library), [doneTracksKey])
+  const hasDownload = useCallback((id: string) => NATIVE ? nativeDownloadIds.has(id) : isOffline(id), [nativeDownloadIds])
   const [libraryError, setLibraryError] = useState('')
   const [libraryRev, setLibraryRev] = useState(0)
   const dl = library?.summary.running ? library.summary : null
@@ -850,7 +1016,25 @@ export default function App() {
           if (t.status === 'failed' && isPermanentTrackFailure(t.error || '')) brokenIds.push(t.id)
         }
         if (brokenIds.length) quarantineTracks(brokenIds)
-        setLibrary(data); setLibraryError(''); delay = data.summary.running ? 1000 : 10000
+        setLibrary(prev => {
+          if (!prev) return data
+          const sameSummary =
+            prev.summary.running === data.summary.running &&
+            prev.summary.done === data.summary.done &&
+            prev.summary.total === data.summary.total &&
+            prev.summary.failed === data.summary.failed &&
+            prev.summary.bytes === data.summary.bytes &&
+            prev.summary.currentId === data.summary.currentId &&
+            prev.summary.lastRunAt === data.summary.lastRunAt &&
+            prev.summary.lastRunStatus === data.summary.lastRunStatus
+          if (!sameSummary || prev.tracks.length !== data.tracks.length) return data
+          for (let i = 0; i < data.tracks.length; i++) {
+            const a = prev.tracks[i], b = data.tracks[i]
+            if (a.id !== b.id || a.status !== b.status || a.percent !== b.percent || a.bytes !== b.bytes || a.error !== b.error) return data
+          }
+          return prev
+        })
+        setLibraryError(''); delay = data.summary.running ? 1500 : 10000
         const planned = dayPlan.current?.tracks || latest.current.mix?.tracks || []
         if (!NATIVE) void mirrorLibrary(data.tracks, planned, () => !document.hidden && !['loading', 'buffering'].includes(player.current?.state.status || '')).catch(() => {})
       } catch { if (!disposed) setLibraryError(NATIVE ? 'Não foi possível abrir a biblioteca do Android. Tente reabrir o app.' : 'Servidor parado. As faixas copiadas para o navegador continuam disponíveis.') }
@@ -865,8 +1049,8 @@ export default function App() {
 
   useEffect(() => {
     if (!NATIVE || !profile || !online || !library || library.summary.running) return
-    if (totalDuration(eligibleTracks(downloadedTracks(library))) < OFFLINE_TARGET_SECONDS) void refreshMix()
-  }, [library, online, profile, refreshMix])
+    if (totalDuration(eligibleTracks(downloadedList)) < OFFLINE_TARGET_SECONDS) void refreshMix()
+  }, [doneTracksKey, library?.summary.running, online, profile, refreshMix, downloadedList])
 
   const term = q.trim()
   const activeSearches = useRef(new Set<Promise<void>>())
@@ -915,7 +1099,7 @@ export default function App() {
     const downloaded = offlineTracks()
     return eligibleTracks([...new Map([...downloaded, ...(mix?.tracks || [])].map(t => [t.ytId, t])).values()]).filter(t => ids.has(t.ytId))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile, mood, fb, mix, online, offRev, library, libraryError, nativeDownloads, tasteRev, repeatDays])
+  }, [profile, mood, fb, mix, online, offRev, doneTracksKey, libraryError, tasteRev, repeatDays])
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(current => current === m ? '' : current), 2000) }
 
   const startMix = useCallback((list?: Track[], at = 0) => {
@@ -1137,7 +1321,7 @@ export default function App() {
       const head = current.slice(0, idx + 1), tail = eligibleTracks(current.slice(idx + 1), Date.now(), head)
       return tail.length === current.length - head.length ? current : [...head, ...tail]
     })
-  }, [tasteRev, repeatDays, offRev, library])
+  }, [tasteRev, repeatDays, offRev, doneTracksKey])
   const initialRepeatDays = useRef(repeatDays)
   useEffect(() => {
     if (initialRepeatDays.current === repeatDays) return
@@ -1148,22 +1332,39 @@ export default function App() {
   const nativeHeard = useRef<Record<string, number>>({})
   const nativeConsumed = useStoredRef<Record<string, number>>('ytm.nativeConsumed', {})
   const nativeFeedbackConsumed = useStoredRef('ytm.nativeFeedbackConsumed', 0)
-  const callbacks = useRef({ next, cur, profile, fb, mood, queue, idx, online, libraryError, quarantineTracks })
-  callbacks.current = { next, cur, profile, fb, mood, queue, idx, online, libraryError, quarantineTracks }
+  const preparedUpcomingId = useRef('')
+  const callbacks = useRef({ next, cur, profile, fb, mood, queue, idx, online, libraryError, quarantineTracks, live, library })
+  callbacks.current = { next, cur, profile, fb, mood, queue, idx, online, libraryError, quarantineTracks, live, library }
   useEffect(() => {
     const hooks: PlayerHooks = {
       state: nextState => {
         if (nextState.status === 'playing') consecutiveWebFailures.current = 0
-        setPlayerState(nextState)
+        setPlayerState(prev =>
+          prev.status === nextState.status &&
+          prev.wantPlay === nextState.wantPlay &&
+          prev.trackId === nextState.trackId
+            ? prev
+            : nextState,
+        )
       },
       time: (ct, duration) => {
-        setTime(ct); if (Number.isFinite(duration) && duration > 0) setDur(duration)
+        clock.set(ct, duration)
         if (NATIVE) return
         const l = listen.current
         if (l) {
           const delta = ct - l.last; if (delta > 0 && delta < 2 && player.current?.state.status === 'playing') { l.sec += delta; l.lastHeardAt = Date.now() }; l.last = ct
           if (l.sec >= 1 && !l.marked) { markPlayed(l.t, l.lastHeardAt); l.marked = true; setTasteRev(r => r + 1) }
           if (l.sec >= 30 && !l.recorded && !l.suppressed) { recordPlayback(l.t, l.sec, false, l.lastHeardAt); l.recorded = true; setTasteRev(r => r + 1) }
+        }
+        const ctx = callbacks.current
+        const total = Number.isFinite(duration) && duration > 0 ? duration : clock.dur
+        if (total > 0 && (ct / total >= 0.4 || total - ct <= 30) && ctx.queue.length > ctx.idx + 1) {
+          const nextTrack = eligibleTracks(ctx.queue.slice(ctx.idx + 1))[0]
+          if (nextTrack && preparedUpcomingId.current !== nextTrack.ytId) {
+            preparedUpcomingId.current = nextTrack.ytId
+            void player.current?.prepare(nextTrack.ytId, (forceRefresh = false) =>
+              resolveAudio(nextTrack.ytId, TRACKS.indexOf(nextTrack), ctx.live, undefined, 'prefetch', forceRefresh))
+          }
         }
       },
       ended: (crossfade) => {
@@ -1231,7 +1432,7 @@ export default function App() {
       source: value => {
         setSource(value.source); const track = callbacks.current.cur
         if (!NATIVE && track && value.duration) rememberDuration(track.ytId, value.duration, track)
-        setDur(value.duration || (track ? knownDuration(track.ytId, track.dur) : 0))
+        clock.setDuration(value.duration || (track ? knownDuration(track.ytId, track.dur) : 0))
         audio.current = engine.audio
       },
     }
@@ -1240,35 +1441,66 @@ export default function App() {
         lastPlayShortcut.current = snapshot.playShortcutId
         setPlayShortcutPending(true)
       }
-      if (snapshot.unplayableIds?.length) {
+      if (snapshot.unplayableChanged !== false && snapshot.unplayableIds?.length) {
         callbacks.current.quarantineTracks(snapshot.unplayableIds)
       }
       let changed = false
-      const votes = Object.values(snapshot.feedback?.votes || {}).sort((a, b) => a.revision - b.revision)
-      for (const vote of votes) {
-        if (vote.revision <= nativeFeedbackConsumed.current) continue
-        const previous = tasteEvents().filter(e => e.y === vote.track.ytId && ['like', 'dislike', 'unlike'].includes(e.k)).at(-1)?.k
-        if (previous !== vote.kind) record(vote.track, vote.kind, vote.at)
-        setFb(current => ({ ...current,
-          liked: [...current.liked.filter(id => id !== vote.track.id), ...(vote.kind === 'like' ? [vote.track.id] : [])],
-          disliked: [...current.disliked.filter(id => id !== vote.track.id), ...(vote.kind === 'dislike' ? [vote.track.id] : [])],
-        }))
-        nativeFeedbackConsumed.current = vote.revision; changed = true
+      let tasteDirty = false
+      if (snapshot.feedbackChanged !== false && snapshot.feedback?.votes) {
+        const votes = Object.values(snapshot.feedback.votes).sort((a, b) => a.revision - b.revision)
+        const currentVotes = explicitVotes()
+        let feedbackUpdated = false
+        for (const vote of votes) {
+          if (vote.revision <= nativeFeedbackConsumed.current) continue
+          if (currentVotes.get(vote.track.ytId) !== vote.kind) {
+            record(vote.track, vote.kind, vote.at, true)
+            currentVotes.set(vote.track.ytId, vote.kind)
+            tasteDirty = true
+          }
+          setFb(current => ({ ...current,
+            liked: [...current.liked.filter(id => id !== vote.track.id), ...(vote.kind === 'like' ? [vote.track.id] : [])],
+            disliked: [...current.disliked.filter(id => id !== vote.track.id), ...(vote.kind === 'dislike' ? [vote.track.id] : [])],
+          }))
+          nativeFeedbackConsumed.current = vote.revision
+          changed = true
+          feedbackUpdated = true
+        }
+        if (feedbackUpdated) {
+          try { localStorage.setItem('ytm.nativeFeedbackConsumed', JSON.stringify(nativeFeedbackConsumed.current)) } catch { /* service retains votes */ }
+        }
       }
-      if (votes.length) try { localStorage.setItem('ytm.nativeFeedbackConsumed', JSON.stringify(nativeFeedbackConsumed.current)) } catch { /* service retains votes */ }
-      for (const [id, event] of Object.entries(snapshot.history)) {
-        if (!event.track || event.at <= (nativeHeard.current[id] || 0)) continue
-        nativeHeard.current[id] = event.at
-        markPlayed(event.track, event.at); changed = true
-        if (event.seconds >= 30 && nativeConsumed.current[id] !== event.startedAt) {
-          recordPlayback(event.track, event.seconds, false, event.at)
-          nativeConsumed.current[id] = event.startedAt
+      if (snapshot.historyChanged !== false && snapshot.history) {
+        let consumedDirty = false
+        for (const [id, event] of Object.entries(snapshot.history)) {
+          if (!event?.track) continue
+          const isNewPlay = event.at > (nativeHeard.current[id] || 0)
+          const needsListenRecord = event.seconds >= 30 && nativeConsumed.current[id] !== event.startedAt
+          if (!isNewPlay && !needsListenRecord) continue
+          if (isNewPlay) {
+            nativeHeard.current[id] = event.at
+            markPlayed(event.track, event.at, true)
+            changed = true
+            tasteDirty = true
+          }
+          if (needsListenRecord) {
+            recordPlayback(event.track, event.seconds, false, event.at, true)
+            nativeConsumed.current[id] = event.startedAt
+            consumedDirty = true
+            changed = true
+            tasteDirty = true
+          }
+        }
+        if (consumedDirty) {
           try { localStorage.setItem('ytm.nativeConsumed', JSON.stringify(nativeConsumed.current)) } catch { /* playback continues */ }
         }
       }
+      if (tasteDirty) flushTaste()
       if (changed) setTasteRev(revision => revision + 1)
-      setQueue(current => current.map(t => t.ytId).join(',') === snapshot.tracks.map(t => t.ytId).join(',') ? current : snapshot.tracks)
-      setIdx(snapshot.tracks.length ? snapshot.index : 0)
+      if (snapshot.tracksChanged !== false) {
+        setQueue(current => current.map(t => t.ytId).join(',') === snapshot.tracks.map(t => t.ytId).join(',') ? current : snapshot.tracks)
+      }
+      const nextIdx = snapshot.tracks.length ? snapshot.index : 0
+      setIdx(prev => prev === nextIdx ? prev : nextIdx)
     }
     const engine: Player | NativePlayer = NATIVE ? new NativePlayer(hooks, onNativeSnapshot) : new Player(hooks)
     player.current = engine; audio.current = engine.audio
@@ -1281,11 +1513,21 @@ export default function App() {
   }, [desktop, volume])
   useEffect(() => {
     if (!(player.current instanceof NativePlayer) || !queue.length) return
-    const votes = new Map<string, 'like' | 'dislike' | 'unlike'>()
-    for (const event of tasteEvents()) if (event.k === 'like' || event.k === 'dislike' || event.k === 'unlike') votes.set(event.y, event.k)
-    player.current.syncFeedback(queue.slice(0, 200).map(track => ({ track,
-      kind: votes.get(track.ytId) ?? (fb.liked.includes(track.id) ? 'like' : fb.disliked.includes(track.id) ? 'dislike' : 'unlike'),
-    })))
+    const votes = explicitVotes()
+    const likedSet = new Set(fb.liked)
+    const dislikedSet = new Set(fb.disliked)
+    const syncList: { track: Track; kind: 'like' | 'dislike' | 'unlike' }[] = []
+    for (const track of queue.slice(0, 200)) {
+      const explicit = votes.get(track.ytId)
+      if (explicit) {
+        syncList.push({ track, kind: explicit })
+      } else if (likedSet.has(track.id)) {
+        syncList.push({ track, kind: 'like' })
+      } else if (dislikedSet.has(track.id)) {
+        syncList.push({ track, kind: 'dislike' })
+      }
+    }
+    player.current.syncFeedback(syncList)
   }, [queue, tasteRev, fb])
   const updateAudioSettings = (change: Partial<AudioSettings>) => {
     const settings = { ...audioSettings, ...change }
@@ -1323,7 +1565,8 @@ export default function App() {
       return
     }
     loadedTrackId.current = cur.ytId
-    setSource('Preparando áudio…'); setTime(0)
+    preparedUpcomingId.current = ''
+    setSource('Preparando áudio…'); clock.resetTime()
     setFb(f => ({ ...f, played: [...f.played.slice(-40), cur.id] }))
     void player.current?.load(cur.ytId, (forceRefresh = false) => resolveAudio(cur.ytId, TRACKS.indexOf(cur), live, undefined, 'play', forceRefresh))
     if (!NATIVE && 'mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: cur.title, artist: cur.artist, album: cur.sub, artwork: [{ src: thumb(cur), sizes: '480x360', type: 'image/jpeg' }] })
@@ -1349,7 +1592,8 @@ export default function App() {
     setPlayShortcutPending(false)
   }, [playShortcutPending, online, library, libraryError, nativeDownloads, preview, repeatDays])
   useEffect(() => {
-    if (!online || libraryError || playerState.status !== 'playing' || playerState.trackId !== cur?.ytId) return
+    // Native PlaybackService already prefetches the next 3 tracks on every transition.
+    if (NATIVE || !online || libraryError || playerState.status !== 'playing' || playerState.trackId !== cur?.ytId) return
     const nextTracks = eligibleTracks(queue.slice(idx + 1, idx + 4)).filter(t => !hasDownload(t.ytId))
     if (!nextTracks.length) return
     void prefetch(nextTracks.map(t => ({ ytId: t.ytId, idx: TRACKS.indexOf(t) })), live).then(broken => {
@@ -1372,8 +1616,11 @@ export default function App() {
   useEffect(() => {
     if (!upcoming) return
     const local = isOffline(upcoming.ytId) || library?.tracks.some(t => t.id === upcoming.ytId && t.status === 'done')
-    if (local || (dur > 0 && (time / dur >= 0.4 || dur - time <= 30))) void player.current?.prepare(upcoming.ytId, (forceRefresh = false) => resolveAudio(upcoming.ytId, TRACKS.indexOf(upcoming), live, undefined, 'prefetch', forceRefresh))
-  }, [upcoming?.ytId, time, dur, library])
+    if (local && preparedUpcomingId.current !== upcoming.ytId) {
+      preparedUpcomingId.current = upcoming.ytId
+      void player.current?.prepare(upcoming.ytId, (forceRefresh = false) => resolveAudio(upcoming.ytId, TRACKS.indexOf(upcoming), live, undefined, 'prefetch', forceRefresh))
+    }
+  }, [upcoming?.ytId, doneTracksKey])
   useEffect(() => {
     if (NATIVE || !('mediaSession' in navigator)) return
     navigator.mediaSession.setActionHandler('nexttrack', next)
@@ -1395,18 +1642,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, term, nativeDownloads, online, libraryError, mix, offRev, tasteRev])
 
-  const catalogEnergy = useMemo(() =>
-    eligibleTracks(TRACKS.slice().sort((a, b) => b.energy - a.energy)).slice(0, 10)
+  const catalogEnergy = useMemo(() => {
+    if (tab !== 'explore' || term) return []
+    return eligibleTracks(TRACKS.slice().sort((a, b) => b.energy - a.energy)).slice(0, 10)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  , [tasteRev, repeatDays, offRev])
+  }, [tab, term, tasteRev, repeatDays, offRev])
 
   const userGenrePlaylists = useMemo(() => {
-    if (!profile) return []
+    if (!profile || tab !== 'home') return []
     return GENRES
       .filter((g) => profile.genres.includes(g.id))
       .map((g) => ({ genre: g, tracks: getGenrePlaylist(g.id, profile, fb) }))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile, fb, tasteRev, repeatDays, genreRev, offRev])
+  }, [profile, tab, fb, tasteRev, repeatDays, genreRev, offRev])
 
   useEffect(() => {
     const onPlaylists = () => setPlaylistsRev(r => r + 1)
@@ -1445,11 +1693,16 @@ export default function App() {
   }, [profile, online, libraryError, tasteRev])
 
   const userPlaylists = useMemo(() => listPlaylists(), [playlistsRev])
+  const userPlaylistCards = useMemo(
+    () => userPlaylists.map(pl => ({ pl, st: playlistStats(pl), playable: resolvedPlaylistTracks(pl) })),
+    [userPlaylists],
+  )
   const activePlaylist = useMemo(
     () => (activePlaylistId ? userPlaylists.find(p => p.id === activePlaylistId) ?? null : null),
     [activePlaylistId, userPlaylists],
   )
   const spotifyTaste = useMemo(() => loadSpotifyTaste(), [tasteRev])
+  const liked = useMemo(() => likedTracks(), [tasteRev])
 
   const handleSpotifyImported = useCallback((result: SpotifyImportResult) => {
     if (result.profile) {
@@ -1511,8 +1764,9 @@ export default function App() {
   }
 
   if (compact) return (
-    <DesktopPlayer
-      track={cur} time={time} duration={dur} wantsPlay={playerState.wantPlay} message={toast}
+    <DesktopPlayerWithClock
+      clock={clock}
+      track={cur} wantsPlay={playerState.wantPlay} message={toast}
       volume={volume} onVolumeChange={setVolume}
       onExpand={() => void changeDesktopMode(false)} onStart={() => startMix()}
       onPrevious={prev} onToggle={togglePlay} onNext={next}
@@ -1520,8 +1774,7 @@ export default function App() {
     />
   )
 
-  const liked = tab === 'playlists' || tab === 'library' || tab === 'home' || profileOpen ? likedTracks() : []
-  const pct = dur ? Math.min(100, (time / dur) * 100) : 0
+  const curLiked = cur ? isLiked(cur.ytId) : false
   const ambient = trackAmbient(cur)
   const repeatSliderPct = `${((repeatInterval - 1) / 9) * 100}%`
   const primaryGenre = GENRES.find(g => profile.genres.includes(g.id))
@@ -1545,8 +1798,12 @@ export default function App() {
   }
 
   const closeFullPlayer = () => {
-    setDragY(0)
+    dragYRef.current = 0
     dragStartY.current = null
+    if (fullPlayerRef.current) {
+      fullPlayerRef.current.style.transform = ''
+      fullPlayerRef.current.style.transition = ''
+    }
     setFull(false)
     setPanel(null)
   }
@@ -1554,63 +1811,34 @@ export default function App() {
   const onPlayerTouchStart = (e: React.TouchEvent) => {
     if (panel) return
     dragStartY.current = e.touches[0].clientY
+    dragYRef.current = 0
   }
   const onPlayerTouchMove = (e: React.TouchEvent) => {
     if (dragStartY.current === null || panel) return
     const delta = e.touches[0].clientY - dragStartY.current
-    if (delta > 0) setDragY(delta)
+    if (delta > 0) {
+      dragYRef.current = delta
+      if (fullPlayerRef.current) {
+        fullPlayerRef.current.style.transition = 'none'
+        fullPlayerRef.current.style.transform = `translateY(${delta}px)`
+      }
+    }
   }
   const onPlayerTouchEnd = () => {
     if (dragStartY.current === null) return
-    if (dragY > 110) closeFullPlayer()
-    else setDragY(0)
+    const finalDelta = dragYRef.current
     dragStartY.current = null
+    dragYRef.current = 0
+    if (finalDelta > 110) closeFullPlayer()
+    else if (fullPlayerRef.current) {
+      fullPlayerRef.current.style.transition = 'transform 260ms cubic-bezier(0.16, 1, 0.3, 1)'
+      fullPlayerRef.current.style.transform = ''
+    }
   }
-
-  const MixHero = ({ size = 'lg' }: { size?: 'lg' }) => (
-    <div
-      className="group relative w-full aspect-[16/11] rounded-2xl overflow-hidden bg-[#141418]"
-      data-size={size}
-    >
-      <div className="absolute inset-0 grid grid-cols-2 grid-rows-2 transition-transform duration-500 ease-out group-hover:scale-[1.03]">
-        {preview.slice(0, 4).map((t) => <img key={t.id} src={thumb(t)} alt="" className="w-full h-full object-cover" />)}
-      </div>
-      <div className="absolute inset-0 bg-gradient-to-t from-[#0a0a0c] via-[#0a0a0c]/60 to-black/15" />
-      <div className="absolute inset-x-0 bottom-0 p-4 sm:p-5 flex items-end justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-[26px] sm:text-[30px] font-bold tracking-[-0.025em] leading-[1.1] text-white">
-            Supermix{mood !== 'all' ? ` • ${MOODS.find((m) => m.id === mood)!.label}` : ''}
-          </div>
-          <div className="text-[13px] text-white/70 mt-1.5 truncate">
-            {[...new Set(preview.map((t) => t.artist))].slice(0, 4).join(', ')}
-            {preview.length > 0 ? ' e mais' : ''}
-          </div>
-          <div className="flex items-center gap-2.5 mt-3.5">
-            <button
-              type="button"
-              onClick={() => startMix()}
-              className="pressable h-10 px-5 rounded-full bg-white text-[#0a0a0c] hover:bg-white/90 font-semibold inline-flex items-center gap-2 text-[14px]"
-            >
-              <PlayIcon size={16} /> Tocar
-            </button>
-            <button
-              type="button"
-              disabled={mixBusy}
-              onClick={() => void refreshMix(true)}
-              aria-label="Atualizar Supermix"
-              className="pressable h-10 px-3.5 rounded-full bg-white/[0.12] hover:bg-white/[0.18] backdrop-blur-md text-white/90 inline-flex items-center gap-1.5 text-[13px] font-medium disabled:opacity-40"
-            >
-              <RefreshIcon size={14} className={mixBusy ? 'animate-spin' : ''} /> Atualizar
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
 
   return (
     <div className="app-shell h-full mx-auto relative overflow-hidden flex flex-col">
-      <header className="pt-safe sticky top-0 z-20 bg-[#0a0a0c]/90 backdrop-blur-xl border-b border-white/[0.06]">
+      <header className="pt-safe sticky top-0 z-20 bg-[#0a0a0c]/98 border-b border-white/[0.06]">
         <div className="h-14 px-4 flex items-center justify-between gap-2">
           <Logo />
           {desktop && (
@@ -1781,7 +2009,7 @@ export default function App() {
                 )}
               </div>
 
-              <MixHero />
+              <MixHero preview={preview} mood={mood} mixBusy={mixBusy} onPlay={() => startMix()} onRefresh={() => void refreshMix(true)} />
 
               {/* Compact live status bar */}
               <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-white/50 tabular-nums">
@@ -1858,7 +2086,7 @@ export default function App() {
                 ))}
               </div>
 
-              {userPlaylists.length > 0 && (
+              {userPlaylistCards.length > 0 && (
                 <section className="mt-7">
                   <div className="flex items-center justify-between gap-2 mb-3">
                     <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Suas playlists</h2>
@@ -1871,9 +2099,7 @@ export default function App() {
                     </button>
                   </div>
                   <div className="flex gap-3 overflow-x-auto no-scrollbar snap-x snap-mandatory -mx-4 px-4 pb-1">
-                    {userPlaylists.slice(0, 10).map(pl => {
-                      const st = playlistStats(pl)
-                      return (
+                    {userPlaylistCards.slice(0, 10).map(({ pl, st }) => (
                         <button
                           key={pl.id}
                           type="button"
@@ -1884,18 +2110,18 @@ export default function App() {
                             {st.covers.length >= 4 ? (
                               <div className="w-full h-full grid grid-cols-2 grid-rows-2">
                                 {st.covers.slice(0, 4).map(t => (
-                                  <img key={t.ytId} src={thumb(t, 'mq')} alt="" className="w-full h-full object-cover" />
+                                  <img key={t.ytId} src={thumb(t, 'mq')} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                                 ))}
                               </div>
                             ) : st.covers[0] ? (
-                              <img src={thumb(st.covers[0])} alt="" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
+                              <img src={thumb(st.covers[0])} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
                             ) : (
                               <div className="w-full h-full grid place-items-center text-white/35">
                                 <PlaylistIcon size={32} />
                               </div>
                             )}
                             {pl.source !== 'local' && (
-                              <span className="absolute top-2 left-2 rounded-full bg-black/70 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium text-[#1ed760]">
+                              <span className="absolute top-2 left-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-[#1ed760]">
                                 Spotify
                               </span>
                             )}
@@ -1905,8 +2131,7 @@ export default function App() {
                             {st.total} {st.total === 1 ? 'faixa' : 'faixas'}
                           </div>
                         </button>
-                      )
-                    })}
+                      ))}
                   </div>
                 </section>
               )}
@@ -1932,7 +2157,7 @@ export default function App() {
                         className="group pressable snap-start shrink-0 w-36 text-left"
                       >
                         <div className="relative w-36 h-36 rounded-xl overflow-hidden bg-white/[0.06]">
-                          <img src={thumb(t)} alt="" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
+                          <img src={thumb(t)} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
                           <span className="absolute right-2 bottom-2 grid h-9 w-9 place-items-center rounded-full bg-white text-[#0a0a0c] shadow-lg opacity-0 translate-y-1 transition-all duration-200 group-hover:opacity-100 group-hover:translate-y-0">
                             <PlayIcon size={16} className="ml-0.5" />
                           </span>
@@ -1960,16 +2185,16 @@ export default function App() {
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={!downloadedTracks(library).length}
-                    onClick={() => startMix(downloadedTracks(library), 0)}
+                    disabled={!downloadedList.length}
+                    onClick={() => startMix(downloadedList, 0)}
                     className="pressable h-9 px-4 rounded-full bg-white text-[#0a0a0c] text-[13px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-35"
                   >
                     <PlayIcon size={14} /> Tocar
                   </button>
                   <button
                     type="button"
-                    disabled={downloadedTracks(library).length < 2}
-                    onClick={() => playPlaylistTracks(downloadedTracks(library), 0, true)}
+                    disabled={downloadedList.length < 2}
+                    onClick={() => playPlaylistTracks(downloadedList, 0, true)}
                     className="pressable h-9 px-3.5 rounded-full bg-white/[0.1] hover:bg-white/[0.16] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-35"
                   >
                     <ShuffleIcon size={14} /> Aleatório
@@ -1991,7 +2216,7 @@ export default function App() {
                   <ArrowLeftIcon size={18} /> Playlists
                 </button>
               </div>
-              <MixHero />
+              <MixHero preview={preview} mood={mood} mixBusy={mixBusy} onPlay={() => startMix()} onRefresh={() => void refreshMix(true)} />
               <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-white/50 tabular-nums">
                 {mixBusy ? (
                   <span>Atualizando Supermix…</span>
@@ -2212,7 +2437,7 @@ export default function App() {
                     <button
                       type="button"
                       aria-label="Tocar músicas baixadas"
-                      onClick={() => startMix(downloadedTracks(library), 0)}
+                      onClick={() => startMix(downloadedList, 0)}
                       className="pressable grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white text-[#0a0a0c]"
                     >
                       <PlayIcon size={16} className="ml-0.5" />
@@ -2280,10 +2505,7 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {userPlaylists.map(pl => {
-                      const st = playlistStats(pl)
-                      const playable = resolvedPlaylistTracks(pl)
-                      return (
+                    {userPlaylistCards.map(({ pl, st, playable }) => (
                         <div key={pl.id} className="flex items-center gap-2 rounded-2xl bg-[#121216] border border-white/[0.07] hover:bg-[#17171d] p-2.5 transition-colors">
                           <button
                             type="button"
@@ -2294,11 +2516,11 @@ export default function App() {
                               {st.covers.length >= 4 ? (
                                 <div className="w-full h-full grid grid-cols-2 grid-rows-2">
                                   {st.covers.slice(0, 4).map(t => (
-                                    <img key={t.ytId} src={thumb(t, 'mq')} alt="" className="w-full h-full object-cover" />
+                                    <img key={t.ytId} src={thumb(t, 'mq')} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                                   ))}
                                 </div>
                               ) : st.covers[0] ? (
-                                <img src={thumb(st.covers[0], 'mq')} alt="" className="w-full h-full object-cover" />
+                                <img src={thumb(st.covers[0], 'mq')} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                               ) : (
                                 <PlaylistIcon size={22} />
                               )}
@@ -2323,8 +2545,7 @@ export default function App() {
                             </button>
                           )}
                         </div>
-                      )
-                    })}
+                      ))}
                   </div>
                 )}
               </section>
@@ -2795,12 +3016,12 @@ export default function App() {
                   <ThumbDownIcon size={22} />
                 </button>
                 <button
-                  aria-label={isLiked(cur.ytId) ? 'Remover curtida' : 'Gostei'}
-                  aria-pressed={isLiked(cur.ytId)}
+                  aria-label={curLiked ? 'Remover curtida' : 'Gostei'}
+                  aria-pressed={curLiked}
                   onClick={(e) => { e.stopPropagation(); react('like') }}
-                  className={`pressable grid h-10 w-10 place-items-center rounded-full hover:bg-white/10 ${isLiked(cur.ytId) ? 'text-[#ff4e6b]' : 'text-white/85 hover:text-white'}`}
+                  className={`pressable grid h-10 w-10 place-items-center rounded-full hover:bg-white/10 ${curLiked ? 'text-[#ff4e6b]' : 'text-white/85 hover:text-white'}`}
                 >
-                  <ThumbUpIcon size={22} filled={isLiked(cur.ytId)} />
+                  <ThumbUpIcon size={22} filled={curLiked} />
                 </button>
                 <button
                   aria-label={playRequested ? 'Pausar' : 'Reproduzir'}
@@ -2818,13 +3039,11 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="h-[2.5px] bg-white/15">
-              <div className="h-full bg-white transition-[width] duration-150" style={{ width: pct + '%' }} />
-            </div>
+            <MiniProgressBar clock={clock} />
           </div>
         )}
 
-        <nav className="pointer-events-auto bg-[#0c0c10]/95 backdrop-blur-xl border-t border-white/[0.07] pb-safe">
+        <nav className="pointer-events-auto bg-[#0c0c10]/98 border-t border-white/[0.07] pb-safe">
           <div className="h-15 grid grid-cols-4">
             {([
               ['home', 'Início', HomeIcon],
@@ -2854,6 +3073,7 @@ export default function App() {
       {/* Full-Screen Now Playing Sheet */}
       {full && cur && (
         <div
+          ref={fullPlayerRef}
           role="dialog"
           aria-label="Player"
           onTouchStart={onPlayerTouchStart}
@@ -2862,8 +3082,6 @@ export default function App() {
           className="full-player absolute inset-0 z-50 slide-up flex flex-col pt-safe pb-safe transition-[background] duration-500"
           style={{
             background: `linear-gradient(180deg, ${ambient.top} 0%, ${ambient.mid} 48%, #0a0a0c 100%)`,
-            transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
-            transition: dragY > 0 ? 'none' : 'transform 260ms cubic-bezier(0.16, 1, 0.3, 1), background 500ms ease',
           }}
         >
           <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2 shrink-0">
@@ -2957,37 +3175,25 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => react('like')}
-                  aria-label={isLiked(cur.ytId) ? 'Remover curtida' : 'Gostei'}
-                  aria-pressed={isLiked(cur.ytId)}
+                  aria-label={curLiked ? 'Remover curtida' : 'Gostei'}
+                  aria-pressed={curLiked}
                   className={`pressable grid h-11 w-11 place-items-center rounded-full transition-colors ${
-                    isLiked(cur.ytId)
+                    curLiked
                       ? 'bg-[#ff4e6b]/20 text-[#ff4e6b]'
                       : 'bg-white/[0.08] hover:bg-white/[0.15] text-white/85'
                   }`}
                 >
-                  <ThumbUpIcon size={22} filled={isLiked(cur.ytId)} />
+                  <ThumbUpIcon size={22} filled={curLiked} />
                 </button>
               </div>
             </div>
 
-            <div className="mt-5">
-              <input
-                type="range"
-                aria-label="Posição na música"
-                className="seek-slider w-full"
-                min={0}
-                max={dur || 1}
-                step={0.5}
-                value={time}
-                style={{ ['--p' as string]: pct + '%' }}
-                onChange={(e) => { if (audio.current) audio.current.currentTime = +e.target.value }}
-              />
-              <div className="flex items-center justify-between text-[12px] tabular-nums text-white/50 mt-1.5">
-                <span>{fmt(time)}</span>
-                <span className="truncate mx-3 text-white/45">{source}</span>
-                <span>{fmt(dur || cur.dur)}</span>
-              </div>
-            </div>
+            <FullSeekBar
+              clock={clock}
+              fallbackDur={cur.dur}
+              source={source}
+              onSeek={(position) => { if (audio.current) audio.current.currentTime = position }}
+            />
 
             <div className="flex items-center justify-center gap-8 mt-4">
               <button

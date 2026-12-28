@@ -417,3 +417,35 @@ class EngineTest(unittest.TestCase):
             ], "repeatDays": 7})
             self.assertEqual(res["accepted"], 1)
             self.assertEqual(engine.plan, ["taste000001"])
+
+    def test_foreground_play_resolve_prioritizes_over_background_download(self):
+        import threading
+        import time
+
+        started_fg = threading.Event()
+        release_fg = threading.Event()
+        order = []
+
+        def fake_extract(url, **_opts):
+            if FIRST in url:
+                order.append("fg_start")
+                started_fg.set()
+                release_fg.wait(timeout=2.0)
+                order.append("fg_end")
+                return {"url": URL, "duration": 180}
+            order.append("bg_start")
+            return {"url": URL, "duration": 180}
+
+        with patch.object(self.engine, "extract", side_effect=fake_extract):
+            fg = threading.Thread(target=lambda: self.engine.resolve(FIRST, for_download=False))
+            bg = threading.Thread(target=lambda: self.engine.resolve(SECOND, for_download=True))
+            fg.start()
+            self.assertTrue(started_fg.wait(timeout=1.0))
+            bg.start()
+            time.sleep(0.08)
+            # Background download must wait while foreground playback is resolving.
+            self.assertEqual(order, ["fg_start"])
+            release_fg.set()
+            fg.join(timeout=2.0)
+            bg.join(timeout=2.0)
+        self.assertEqual(order, ["fg_start", "fg_end", "bg_start"])

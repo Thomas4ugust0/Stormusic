@@ -91,7 +91,24 @@ public final class PlaybackService extends MediaLibraryService {
     private boolean skippedToEnd;
     private boolean sessionIgnoreRepeat;
     private boolean prunedForCurrent;
+    private boolean recordedPlayStart;
+    private boolean recordedPlay30s;
+    private boolean applyingQueueCommand;
     private JSONObject measuredTrack;
+    private long queueVersion = 1;
+    private long historyVersion = 1;
+    private long unplayableVersion = 1;
+    private JSONArray cachedTracksJson;
+    private long cachedTracksVersion = -1;
+    private boolean queueDirty;
+    private boolean historyDirty;
+    private boolean feedbackDirty;
+    private boolean policyDirty;
+    private boolean persistScheduled;
+    private long lastPersistedPositionMs = -1;
+    private String lastPersistedPositionTrackId = "";
+    private RecentIndex recentIndex;
+    private final Runnable persistTask = this::persistNow;
     private final ExecutorService libraryExecutor = Executors.newSingleThreadExecutor();
     private List<MediaItem> downloads = Collections.emptyList();
     private boolean downloadsLoaded;
@@ -141,7 +158,7 @@ public final class PlaybackService extends MediaLibraryService {
         player.addListener(new Player.Listener() {
             @Override public void onMediaItemTransition(MediaItem item, int reason) {
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
-                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && !measuredId.isEmpty() && measuredTrack != null) {
+                    if (!measuredId.isEmpty() && measuredTrack != null && (listened >= 1 || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)) {
                         recordHistoryEntry(measuredId, measuredTrack, Math.max(listened, 1.0), startedAt, System.currentTimeMillis());
                     }
                     finishTrack();
@@ -150,9 +167,16 @@ public final class PlaybackService extends MediaLibraryService {
                 skippedToEnd = false;
                 stalledTicks = 0;
                 prunedForCurrent = false;
+                recordedPlayStart = false;
+                recordedPlay30s = false;
                 measuredId = item == null ? "" : item.mediaId; listened = 0; startedAt = System.currentTimeMillis(); lastPosition = player.getCurrentPosition();
                 try { measuredTrack = item == null ? null : track(item); } catch (Exception ignored) { measuredTrack = null; }
                 error = ""; updateButtons();
+                if (applyingQueueCommand) {
+                    markQueueDirty();
+                    if (session != null) session.notifyChildrenChanged(RECENT, item == null ? 0 : 1, null);
+                    return;
+                }
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && !sessionIgnoreRepeat && repeatDays > 0 && item != null) {
                     String title = item.mediaMetadata.title == null ? "" : item.mediaMetadata.title.toString();
                     String artist = item.mediaMetadata.artist == null ? "" : item.mediaMetadata.artist.toString();
@@ -161,18 +185,22 @@ public final class PlaybackService extends MediaLibraryService {
                         if (curIdx >= 0 && curIdx < player.getMediaItemCount()
                                 && item.mediaId.equals(player.getMediaItemAt(curIdx).mediaId)) {
                             player.removeMediaItem(curIdx);
+                            bumpQueueVersion();
                             if (player.getMediaItemCount() > 0 && curIdx < player.getMediaItemCount()) {
                                 player.seekTo(curIdx, 0);
                             } else {
                                 player.pause();
                             }
-                            persist();
+                            schedulePersist();
                             return;
                         }
                     }
                 }
-                pruneUpcomingDuplicates();
-                persist();
+                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                    pruneUpcomingDuplicates();
+                }
+                markQueueDirty();
+                schedulePersist();
                 prefetchUpcoming();
                 if (session != null) {
                     if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) notifyQueueChanged();
@@ -181,7 +209,10 @@ public final class PlaybackService extends MediaLibraryService {
             }
             @Override public void onTimelineChanged(Timeline timeline, int reason) {
                 if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-                    persist();
+                    bumpQueueVersion();
+                    if (!applyingQueueCommand) {
+                        schedulePersist();
+                    }
                     if (session != null) notifyQueueChanged();
                 }
             }
@@ -194,6 +225,10 @@ public final class PlaybackService extends MediaLibraryService {
                     if (current != null) retriedTracks.remove(current.mediaId);
                 } else if (state == Player.STATE_ENDED) {
                     stalledTicks = 0;
+                    if (!measuredId.isEmpty() && measuredTrack != null && listened >= 1) {
+                        recordHistoryEntry(measuredId, measuredTrack, listened, startedAt, System.currentTimeMillis());
+                        schedulePersist();
+                    }
                     finishTrack();
                 }
             }
@@ -208,7 +243,7 @@ public final class PlaybackService extends MediaLibraryService {
                     Player.PositionInfo newPosition, int reason) {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     stalledTicks = 0;
-                    persist();
+                    persistPositionOnly();
                 }
             }
             @Override public void onPlayerError(PlaybackException failure) {
@@ -224,7 +259,7 @@ public final class PlaybackService extends MediaLibraryService {
                     recoverOfflinePlayback = false;
                     stalledTicks = 0;
                 }
-                persist();
+                if (!applyingQueueCommand) persistPositionOnly();
             }
         });
         // Keep the saved playlist ready for a future play command, with no audio on service start.
@@ -276,10 +311,12 @@ public final class PlaybackService extends MediaLibraryService {
         try {
             libraryExecutor.execute(() -> {
                 JSONArray ids = LocalEngine.unplayableIds(this);
+                boolean added = false;
                 for (int i = 0; i < ids.length(); i++) {
                     String id = ids.optString(i);
-                    if (id.matches("[A-Za-z0-9_-]{11}")) reportedUnplayable.add(id);
+                    if (id.matches("[A-Za-z0-9_-]{11}") && reportedUnplayable.add(id)) added = true;
                 }
+                if (added) handler.post(() -> unplayableVersion++);
             });
         } catch (RejectedExecutionException ignored) { }
     }
@@ -307,6 +344,7 @@ public final class PlaybackService extends MediaLibraryService {
             }
             if (badIds.isEmpty()) return;
             handler.post(() -> {
+                unplayableVersion++;
                 if (session == null || player == null) return;
                 int playingIndex = player.getCurrentMediaItemIndex();
                 for (int i = player.getMediaItemCount() - 1; i > playingIndex; i--) {
@@ -328,7 +366,7 @@ public final class PlaybackService extends MediaLibraryService {
                 refreshDownloads();
             } else {
                 player.pause();
-                persist();
+                schedulePersist();
             }
             return;
         }
@@ -339,14 +377,14 @@ public final class PlaybackService extends MediaLibraryService {
             if (index >= 0 && index < player.getMediaItemCount()) player.seekTo(index, pos);
             player.prepare();
             player.setPlayWhenReady(wantPlay);
-            persist();
+            schedulePersist();
             return;
         }
         consecutiveFailures++;
         if (id != null) {
             retriedTracks.remove(id);
             if (permanent) {
-                reportedUnplayable.add(id);
+                if (reportedUnplayable.add(id)) unplayableVersion++;
                 try { libraryExecutor.execute(() -> LocalEngine.markUnplayable(this, id)); }
                 catch (RejectedExecutionException ignored) { }
             }
@@ -374,7 +412,7 @@ public final class PlaybackService extends MediaLibraryService {
         } else {
             player.pause();
         }
-        persist();
+        schedulePersist();
     }
 
     private MediaSession.MediaItemsWithStartPosition restoreQueue() {
@@ -386,8 +424,13 @@ public final class PlaybackService extends MediaLibraryService {
                 List<MediaItem> items = items(tracks, id);
                 int at = indexOf(items, id);
                 if (!items.isEmpty()) {
+                    long pos = restore.optLong("position");
+                    if (id.equals(saved.getString("positionTrackId", ""))) {
+                        long fastPos = saved.getLong("positionMs", -1L);
+                        if (fastPos >= 0) pos = fastPos;
+                    }
                     return new MediaSession.MediaItemsWithStartPosition(items, Math.max(0, at),
-                        at >= 0 ? Math.max(0, restore.optLong("position")) : 0);
+                        at >= 0 ? Math.max(0, pos) : 0);
                 }
             }
         } catch (Exception ignored) { }
@@ -535,16 +578,21 @@ public final class PlaybackService extends MediaLibraryService {
                 return Futures.immediateFuture(new SessionResult(SessionError.ERROR_PERMISSION_DENIED));
             }
             Bundle output = new Bundle();
+            JSONObject input = null;
             try {
-                JSONObject input;
                 if (rating) input = new JSONObject().put("type", "feedback").put("kind", LIKE.equals(command.customAction) ? "like" : "dislike");
                 else input = new JSONObject(args.getString("json", "{}"));
+                if (own) output.putLong("requestId", input.optLong("requestId", 0L));
                 execute(input);
-                if (own) output.putString("json", snapshot().toString());
+                if (own) output.putString("json", snapshot(input).toString());
             } catch (Exception failure) {
                 if (!own) return Futures.immediateFuture(new SessionResult(SessionError.ERROR_UNKNOWN));
-                try { JSONObject state = snapshot(); state.put("commandError", failure.getMessage()); output.putString("json", state.toString()); }
-                catch (Exception ignored) { output.putString("json", "{\"commandError\":\"Comando inválido\"}"); }
+                try {
+                    if (input != null) output.putLong("requestId", input.optLong("requestId", 0L));
+                    JSONObject state = snapshot(null);
+                    state.put("commandError", failure.getMessage());
+                    output.putString("json", state.toString());
+                } catch (Exception ignored) { output.putString("json", "{\"commandError\":\"Comando inválido\"}"); }
             }
             return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_SUCCESS, output));
         }
@@ -738,22 +786,39 @@ public final class PlaybackService extends MediaLibraryService {
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
+            boolean activePlayback = false;
             try {
                 long position = player.getCurrentPosition();
                 if (player.isPlaying() && !measuredId.isEmpty()) {
+                    activePlayback = true;
                     stalledTicks = 0;
                     long delta = position - lastPosition;
                     if (delta > 0 && delta < 2500) listened += delta / 1000.0;
-                    if (listened >= 1) {
-                        MediaItem current = player.getCurrentMediaItem();
-                        JSONObject currentTrack = current != null ? track(current) : measuredTrack;
+                    if (listened >= 1 && !recordedPlayStart) {
+                        recordedPlayStart = true;
+                        JSONObject currentTrack = measuredTrack;
+                        if (currentTrack == null) {
+                            MediaItem current = player.getCurrentMediaItem();
+                            if (current != null) currentTrack = track(current);
+                        }
                         recordHistoryEntry(measuredId, currentTrack, listened, startedAt, System.currentTimeMillis());
                         if (!prunedForCurrent) {
                             prunedForCurrent = true;
                             pruneUpcomingDuplicates();
                         }
+                        schedulePersist();
+                    } else if (listened >= 30 && !recordedPlay30s) {
+                        recordedPlay30s = true;
+                        JSONObject currentTrack = measuredTrack;
+                        if (currentTrack == null) {
+                            MediaItem current = player.getCurrentMediaItem();
+                            if (current != null) currentTrack = track(current);
+                        }
+                        recordHistoryEntry(measuredId, currentTrack, listened, startedAt, System.currentTimeMillis());
+                        schedulePersist();
                     }
                 } else if (player.getPlayWhenReady() && player.getPlaybackState() == Player.STATE_BUFFERING) {
+                    activePlayback = true;
                     if (Math.abs(position - lastPosition) < 200) {
                         if (++stalledTicks >= STALL_TIMEOUT_TICKS) {
                             String id = player.getCurrentMediaItem() == null ? null : player.getCurrentMediaItem().mediaId;
@@ -767,8 +832,8 @@ public final class PlaybackService extends MediaLibraryService {
                 }
                 lastPosition = position;
                 ++ticks;
-                if (ticks % 5 == 0) persist();
-                if (ticks % 15 == 0) refreshDownloads();
+                if (activePlayback && ticks % 5 == 0) persistPositionOnly();
+                if (ticks % (offline ? 15 : 60) == 0) refreshDownloads();
             } catch (Exception ignored) { }
             handler.postDelayed(this, 1000);
         }
@@ -813,6 +878,13 @@ public final class PlaybackService extends MediaLibraryService {
         for (int i = 0; i < items.size(); i++) if (items.get(i).mediaId.equals(id)) return i;
         return -1;
     }
+    private static final java.util.regex.Pattern DIACRITICS_RE = java.util.regex.Pattern.compile("\\p{InCombiningDiacriticalMarks}+");
+    private static final java.util.regex.Pattern CHANNEL_SUFFIX_RE = java.util.regex.Pattern.compile("\\s*(?:-?\\s*topic|vevo|official(?:\\s+channel)?|oficial)\\s*$");
+    private static final java.util.regex.Pattern OFFICIAL_PREFIX_RE = java.util.regex.Pattern.compile("^official\\s+");
+    private static final java.util.regex.Pattern ARTIST_SPLIT_RE = java.util.regex.Pattern.compile(",|&|\\s+x\\s+|\\s+e\\s+|\\s+feat\\.?|\\s+ft\\.?");
+    private static final java.util.regex.Pattern NON_ALNUM_RE = java.util.regex.Pattern.compile("[^a-z0-9]+");
+    private static final java.util.regex.Pattern BRACKETS_RE = java.util.regex.Pattern.compile("\\(.*?\\)|\\[.*?\\]|\\{.*?\\}");
+    private static final java.util.regex.Pattern FEAT_TAIL_RE = java.util.regex.Pattern.compile("\\b(feat|ft)\\.?\\s.*$");
     private static final java.util.regex.Pattern ARTIST_SEP_RE = java.util.regex.Pattern.compile("^(.{2,60}?)\\s+[-–—|:]\\s+(.{2,})$");
     private static final java.util.regex.Pattern TRAILING_SEP_RE = java.util.regex.Pattern.compile("\\s[-–—|:]\\s(.+)$");
     private static final java.util.regex.Pattern TRAILING_NOISE_RE = java.util.regex.Pattern.compile(
@@ -825,15 +897,61 @@ public final class PlaybackService extends MediaLibraryService {
         + "oficial|video|clipe|audio|visualizer|hd|4k|sped up|slowed|reverb|nightcore|8d|mono|stereo|demo|deluxe|"
         + "bonus track|single|explicit|clean)\\b");
 
+    private static final ConcurrentHashMap<String, String> SONG_KEY_CACHE = new ConcurrentHashMap<>(256);
+
+    private static final class ParsedKey {
+        final String full;
+        final String artist;
+        final String title;
+        ParsedKey(String full, String artist, String title) {
+            this.full = full;
+            this.artist = artist;
+            this.title = title;
+        }
+        static ParsedKey parse(String key) {
+            if (key == null || key.isEmpty()) return null;
+            int sep = key.indexOf("::");
+            if (sep < 0) return null;
+            String title = key.substring(sep + 2);
+            if (title.isEmpty()) return null;
+            return new ParsedKey(key, key.substring(0, sep), title);
+        }
+    }
+
+    private static final class RecentIndex {
+        final long builtAt;
+        final long version;
+        final int days;
+        final Set<String> ids = new HashSet<>();
+        final Set<String> exactKeys = new HashSet<>();
+        final List<ParsedKey> parsedKeys = new ArrayList<>();
+        RecentIndex(long builtAt, long version, int days) {
+            this.builtAt = builtAt;
+            this.version = version;
+            this.days = days;
+        }
+    }
+
+    private static boolean isAscii(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) >= 128) return false;
+        }
+        return true;
+    }
+
+    private static String stripAccentsLower(String value) {
+        if (isAscii(value)) return value.toLowerCase(java.util.Locale.ROOT);
+        String nfd = java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFD);
+        return DIACRITICS_RE.matcher(nfd).replaceAll("").toLowerCase(java.util.Locale.ROOT);
+    }
+
     private static String compactArtist(String artist) {
         if (artist == null || artist.isEmpty()) return "";
-        String a = java.text.Normalizer.normalize(artist, java.text.Normalizer.Form.NFD)
-            .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
-            .toLowerCase(java.util.Locale.ROOT)
-            .replaceAll("\\s*(?:-?\\s*topic|vevo|official(?:\\s+channel)?|oficial)\\s*$", "")
-            .replaceAll("^official\\s+", "")
-            .split(",|&|\\s+x\\s+|\\s+e\\s+|\\s+feat\\.?|\\s+ft\\.?")[0]
-            .replaceAll("[^a-z0-9]+", "").trim();
+        String a = stripAccentsLower(artist);
+        a = CHANNEL_SUFFIX_RE.matcher(a).replaceAll("");
+        a = OFFICIAL_PREFIX_RE.matcher(a).replaceAll("");
+        String[] parts = ARTIST_SPLIT_RE.split(a, 2);
+        a = NON_ALNUM_RE.matcher(parts[0]).replaceAll("").trim();
         if (a.isEmpty() || "desconhecido".equals(a) || "artista".equals(a) || "unknown".equals(a)
                 || "variousartists".equals(a) || "topic".equals(a) || "music".equals(a)) return "";
         return a;
@@ -847,11 +965,11 @@ public final class PlaybackService extends MediaLibraryService {
 
     static String normalizeSongKey(String title, String artist) {
         if (title == null || title.isEmpty()) return "";
+        String cacheKey = (artist == null ? "" : artist) + '\u0000' + title;
+        String cached = SONG_KEY_CACHE.get(cacheKey);
+        if (cached != null) return cached;
         String a = compactArtist(artist);
-        String s = java.text.Normalizer.normalize(title, java.text.Normalizer.Form.NFD)
-            .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
-            .toLowerCase(java.util.Locale.ROOT)
-            .replaceAll("\\(.*?\\)|\\[.*?\\]|\\{.*?\\}", " ").trim();
+        String s = BRACKETS_RE.matcher(stripAccentsLower(title)).replaceAll(" ").trim();
         java.util.regex.Matcher sep = ARTIST_SEP_RE.matcher(s);
         if (sep.matches()) {
             String left = sep.group(1).trim();
@@ -867,32 +985,48 @@ public final class PlaybackService extends MediaLibraryService {
         if (trailing.find() && TRAILING_NOISE_RE.matcher(trailing.group(1)).find()) {
             s = s.substring(0, trailing.start()).trim();
         }
-        String t = s.replaceAll("\\b(feat|ft)\\.?\\s.*$", " ")
-            .replaceAll(NOISE_WORDS_RE.pattern(), " ")
-            .replaceAll("[^a-z0-9]+", " ").trim();
-        if (t.isEmpty()) return "";
-        return a + "::" + t;
+        String t = FEAT_TAIL_RE.matcher(s).replaceAll(" ");
+        t = NOISE_WORDS_RE.matcher(t).replaceAll(" ");
+        t = NON_ALNUM_RE.matcher(t).replaceAll(" ").trim();
+        String result = t.isEmpty() ? "" : (a + "::" + t);
+        if (SONG_KEY_CACHE.size() > 1024) SONG_KEY_CACHE.clear();
+        SONG_KEY_CACHE.put(cacheKey, result);
+        return result;
+    }
+
+    private static boolean sameParsedKeys(ParsedKey a, ParsedKey b) {
+        if (a.full.equals(b.full)) return true;
+        if (!sameCompactArtist(a.artist, b.artist)) return false;
+        return a.title.equals(b.title) || (Math.min(a.title.length(), b.title.length()) >= 5
+            && (a.title.contains(b.title) || b.title.contains(a.title)));
     }
 
     static boolean sameSongKeys(String keyA, String keyB) {
         if (keyA == null || keyB == null || keyA.isEmpty() || keyB.isEmpty()) return false;
         if (keyA.equals(keyB)) return true;
-        int sepA = keyA.indexOf("::");
-        int sepB = keyB.indexOf("::");
-        if (sepA < 0 || sepB < 0) return false;
-        String artistA = keyA.substring(0, sepA);
-        String artistB = keyB.substring(0, sepB);
-        if (!sameCompactArtist(artistA, artistB)) return false;
-        String titleA = keyA.substring(sepA + 2);
-        String titleB = keyB.substring(sepB + 2);
-        if (titleA.isEmpty() || titleB.isEmpty()) return false;
-        return titleA.equals(titleB) || (Math.min(titleA.length(), titleB.length()) >= 5
-            && (titleA.contains(titleB) || titleB.contains(titleA)));
+        ParsedKey a = ParsedKey.parse(keyA);
+        ParsedKey b = ParsedKey.parse(keyB);
+        return a != null && b != null && sameParsedKeys(a, b);
     }
 
     private static boolean matchesAnySongKey(List<String> keys, String candidate) {
         if (candidate == null || candidate.isEmpty()) return false;
-        for (String existing : keys) if (sameSongKeys(existing, candidate)) return true;
+        ParsedKey target = ParsedKey.parse(candidate);
+        if (target == null) return false;
+        for (String existing : keys) {
+            if (existing.equals(candidate)) return true;
+            ParsedKey parsed = ParsedKey.parse(existing);
+            if (parsed != null && sameParsedKeys(parsed, target)) return true;
+        }
+        return false;
+    }
+
+    private static boolean matchesAnyParsedKey(Set<String> exactKeys, List<ParsedKey> parsedKeys, ParsedKey candidate) {
+        if (candidate == null) return false;
+        if (exactKeys.contains(candidate.full)) return true;
+        for (int i = 0; i < parsedKeys.size(); i++) {
+            if (sameParsedKeys(parsedKeys.get(i), candidate)) return true;
+        }
         return false;
     }
 
@@ -913,7 +1047,45 @@ public final class PlaybackService extends MediaLibraryService {
             event.put("startedAt", started > 0 ? started : event.optLong("startedAt", at));
             if (tr != null && tr.length() > 0) event.put("track", tr);
             history.put(id, event);
+            historyVersion++;
+            historyDirty = true;
+            recentIndex = null;
         } catch (Exception ignored) { }
+    }
+
+    private RecentIndex currentRecentIndex() {
+        long now = System.currentTimeMillis();
+        RecentIndex idx = recentIndex;
+        if (idx != null && idx.version == historyVersion && idx.days == repeatDays && now - idx.builtAt < 60_000L) {
+            return idx;
+        }
+        RecentIndex fresh = new RecentIndex(now, historyVersion, repeatDays);
+        if (repeatDays > 0) {
+            long cutoff = now - repeatDays * 86400000L;
+            Iterator<String> keys = history.keys();
+            while (keys.hasNext()) {
+                String id = keys.next();
+                JSONObject ev = history.optJSONObject(id);
+                if (ev == null || ev.optLong("at") <= cutoff) continue;
+                fresh.ids.add(id);
+                JSONObject tr = ev.optJSONObject("track");
+                if (tr == null) continue;
+                String histKey = normalizeSongKey(tr.optString("title"), tr.optString("artist"));
+                if (!histKey.isEmpty() && fresh.exactKeys.add(histKey)) {
+                    ParsedKey parsed = ParsedKey.parse(histKey);
+                    if (parsed != null) fresh.parsedKeys.add(parsed);
+                }
+            }
+        }
+        recentIndex = fresh;
+        return fresh;
+    }
+
+    private boolean isRecentlyHeard(String id, ParsedKey targetKey, RecentIndex idx) {
+        if (idx.days <= 0) return false;
+        if (idx.ids.contains(id)) return true;
+        if (targetKey == null) return false;
+        return matchesAnyParsedKey(idx.exactKeys, idx.parsedKeys, targetKey);
     }
 
     private void pruneUpcomingDuplicates() {
@@ -922,24 +1094,29 @@ public final class PlaybackService extends MediaLibraryService {
         if (curIdx < 0) return;
         int count = player.getMediaItemCount();
         if (curIdx + 1 >= count) return;
+        RecentIndex idx = currentRecentIndex();
         Set<String> seenIds = new HashSet<>();
-        List<String> seenKeys = new ArrayList<>();
+        Set<String> seenExactKeys = new HashSet<>();
+        List<ParsedKey> seenParsedKeys = new ArrayList<>();
         MediaItem curItem = player.getMediaItemAt(curIdx);
         seenIds.add(curItem.mediaId);
-        String curKey = mediaSongKey(curItem);
-        if (!curKey.isEmpty()) seenKeys.add(curKey);
+        ParsedKey curKey = ParsedKey.parse(mediaSongKey(curItem));
+        if (curKey != null) {
+            seenExactKeys.add(curKey.full);
+            seenParsedKeys.add(curKey);
+        }
         List<Integer> remove = new ArrayList<>();
         for (int i = curIdx + 1; i < count; i++) {
             MediaItem item = player.getMediaItemAt(i);
             String fid = item.mediaId;
             String fTitle = item.mediaMetadata.title == null ? "" : item.mediaMetadata.title.toString();
             String fArtist = item.mediaMetadata.artist == null ? "" : item.mediaMetadata.artist.toString();
-            String fKey = normalizeSongKey(fTitle, fArtist);
+            ParsedKey fKey = ParsedKey.parse(normalizeSongKey(fTitle, fArtist));
             boolean duplicate = !seenIds.add(fid)
-                || (repeatDays > 0 && recentlyHeard(fid, fTitle, fArtist))
-                || (!fKey.isEmpty() && matchesAnySongKey(seenKeys, fKey));
+                || (idx.days > 0 && isRecentlyHeard(fid, fKey, idx))
+                || (fKey != null && matchesAnyParsedKey(seenExactKeys, seenParsedKeys, fKey));
             if (duplicate) remove.add(i);
-            else if (!fKey.isEmpty()) seenKeys.add(fKey);
+            else if (fKey != null && seenExactKeys.add(fKey.full)) seenParsedKeys.add(fKey);
         }
         for (int i = remove.size() - 1; i >= 0; i--) {
             player.removeMediaItem(remove.get(i));
@@ -951,33 +1128,26 @@ public final class PlaybackService extends MediaLibraryService {
     }
     private boolean recentlyHeard(String id, String title, String artist) {
         if (repeatDays <= 0) return false;
-        long cutoff = System.currentTimeMillis() - repeatDays * 86400000L;
-        JSONObject direct = history.optJSONObject(id);
-        if (direct != null && direct.optLong("at") > cutoff) return true;
-        String targetKey = normalizeSongKey(title, artist);
-        if (targetKey.isEmpty()) return false;
-        Iterator<String> keys = history.keys();
-        while (keys.hasNext()) {
-            JSONObject ev = history.optJSONObject(keys.next());
-            if (ev == null || ev.optLong("at") <= cutoff) continue;
-            JSONObject tr = ev.optJSONObject("track");
-            if (tr == null) continue;
-            String histKey = normalizeSongKey(tr.optString("title"), tr.optString("artist"));
-            if (sameSongKeys(histKey, targetKey)) return true;
-        }
-        return false;
+        RecentIndex idx = currentRecentIndex();
+        if (idx.ids.contains(id)) return true;
+        ParsedKey targetKey = ParsedKey.parse(normalizeSongKey(title, artist));
+        return targetKey != null && matchesAnyParsedKey(idx.exactKeys, idx.parsedKeys, targetKey);
     }
     private List<MediaItem> items(JSONArray tracks, String currentId) throws Exception {
         return items(tracks, currentId, false);
     }
     private List<MediaItem> items(JSONArray tracks, String currentId, boolean ignoreRepeat) throws Exception {
         if (tracks.length() > 200) throw new IllegalArgumentException("Fila acima de 200 faixas.");
-        List<MediaItem> items = new ArrayList<>(); Set<String> ids = new HashSet<>(); List<String> songs = new ArrayList<>();
+        RecentIndex idx = ignoreRepeat ? null : currentRecentIndex();
+        List<MediaItem> items = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        Set<String> exactSongs = new HashSet<>();
+        List<ParsedKey> parsedSongs = new ArrayList<>();
         if (!ignoreRepeat && player != null && currentId != null && !currentId.isEmpty()) {
             MediaItem active = player.getCurrentMediaItem();
             if (active != null && currentId.equals(active.mediaId)) {
-                String activeKey = mediaSongKey(active);
-                if (!activeKey.isEmpty()) songs.add(activeKey);
+                ParsedKey activeKey = ParsedKey.parse(mediaSongKey(active));
+                if (activeKey != null && exactSongs.add(activeKey.full)) parsedSongs.add(activeKey);
             }
         }
         for (int i = 0; i < tracks.length(); i++) {
@@ -988,15 +1158,18 @@ public final class PlaybackService extends MediaLibraryService {
             if (!id.matches("[A-Za-z0-9_-]{11}")) throw new IllegalArgumentException("ID de faixa inválido.");
             if (reportedUnplayable.contains(id)) continue;
             if (!ids.add(id)) continue;
-            String songKey = normalizeSongKey(title, artist);
+            ParsedKey songKey = ParsedKey.parse(normalizeSongKey(title, artist));
             if (id.equals(currentId)) {
-                if (!songKey.isEmpty() && !matchesAnySongKey(songs, songKey)) songs.add(songKey);
+                if (songKey != null && !matchesAnyParsedKey(exactSongs, parsedSongs, songKey)) {
+                    exactSongs.add(songKey.full);
+                    parsedSongs.add(songKey);
+                }
                 items.add(playableTrack(track, id));
                 continue;
             }
-            if (!ignoreRepeat && (recentlyHeard(id, title, artist) || "dislike".equals(feedback.kind(id)))) continue;
-            if (!ignoreRepeat && !songKey.isEmpty() && matchesAnySongKey(songs, songKey)) continue;
-            if (!songKey.isEmpty()) songs.add(songKey);
+            if (!ignoreRepeat && (isRecentlyHeard(id, songKey, idx) || "dislike".equals(feedback.kind(id)))) continue;
+            if (!ignoreRepeat && songKey != null && matchesAnyParsedKey(exactSongs, parsedSongs, songKey)) continue;
+            if (songKey != null && exactSongs.add(songKey.full)) parsedSongs.add(songKey);
             items.add(playableTrack(track, id));
         }
         return items;
@@ -1015,10 +1188,22 @@ public final class PlaybackService extends MediaLibraryService {
     private void execute(JSONObject input) throws Exception {
         switch (input.getString("type")) {
             case "snapshot": return;
-            case "feedback": rate(input); break;
-            case "feedbackSync": feedback.sync(input.getJSONArray("votes"), input.getLong("revision")); updateButtons(); break;
+            case "feedback": rate(input); feedbackDirty = true; schedulePersist(); break;
+            case "feedbackSync":
+                if (feedback.sync(input.getJSONArray("votes"), input.getLong("revision"))) {
+                    feedbackDirty = true;
+                    updateButtons();
+                    schedulePersist();
+                }
+                break;
             case "syncPolicy": {
-                repeatDays = Math.max(0, Math.min(10, input.optInt("repeatDays", repeatDays)));
+                int nextDays = Math.max(0, Math.min(10, input.optInt("repeatDays", repeatDays)));
+                boolean changed = nextDays != repeatDays;
+                if (changed) {
+                    repeatDays = nextDays;
+                    policyDirty = true;
+                    recentIndex = null;
+                }
                 JSONArray recent = input.optJSONArray("recent");
                 if (recent != null) {
                     int limit = Math.min(recent.length(), 200);
@@ -1036,9 +1221,13 @@ public final class PlaybackService extends MediaLibraryService {
                                 .put("title", entry.optString("title"))
                                 .put("artist", entry.optString("artist"));
                         recordHistoryEntry(id, tr, existing != null ? existing.optDouble("seconds", 1.0) : 1.0, at, at);
+                        changed = true;
                     }
                 }
-                pruneUpcomingDuplicates();
+                if (changed) {
+                    pruneUpcomingDuplicates();
+                    schedulePersist();
+                }
                 break;
             }
             case "queue": {
@@ -1048,7 +1237,12 @@ public final class PlaybackService extends MediaLibraryService {
                 boolean ignoreRepeat = input.optBoolean("ignoreRepeat");
                 // A response delayed by a suspended web view must not rewind an autonomous transition.
                 if (preserve && !currentId.equals(input.optString("expected"))) return;
-                repeatDays = Math.max(0, Math.min(10, input.optInt("repeatDays", repeatDays)));
+                int nextDays = Math.max(0, Math.min(10, input.optInt("repeatDays", repeatDays)));
+                if (nextDays != repeatDays) {
+                    repeatDays = nextDays;
+                    policyDirty = true;
+                    recentIndex = null;
+                }
                 if (!preserve) sessionIgnoreRepeat = ignoreRepeat;
                 JSONArray rawTracks = input.getJSONArray("tracks");
                 if (!ignoreRepeat && !selected.equals(currentId)) {
@@ -1070,21 +1264,29 @@ public final class PlaybackService extends MediaLibraryService {
                     selected = incoming.get(0).mediaId;
                 }
                 if (at < 0) throw new IllegalArgumentException("Faixa indisponível nesta fila.");
-                if (preserve && selected.equals(currentId)) {
-                    // Keep the decoder and position; replace only future songs.
-                    int currentIndex = player.getCurrentMediaItemIndex();
-                    player.replaceMediaItems(currentIndex + 1, player.getMediaItemCount(), incoming.subList(at + 1, incoming.size()));
-                } else {
-                    consecutiveFailures = 0;
-                    stalledTicks = 0;
-                    retriedTracks.clear();
-                    long position = selected.equals(currentId) ? player.getCurrentPosition() : 0;
-                    player.setMediaItems(incoming, at, position); player.prepare();
-                    player.setPlayWhenReady(input.optBoolean("play", true));
+                applyingQueueCommand = true;
+                try {
+                    if (preserve && selected.equals(currentId)) {
+                        // Keep the decoder and position; replace only future songs.
+                        int currentIndex = player.getCurrentMediaItemIndex();
+                        player.replaceMediaItems(currentIndex + 1, player.getMediaItemCount(), incoming.subList(at + 1, incoming.size()));
+                    } else {
+                        consecutiveFailures = 0;
+                        stalledTicks = 0;
+                        retriedTracks.clear();
+                        long position = selected.equals(currentId) ? player.getCurrentPosition() : 0;
+                        player.setMediaItems(incoming, at, position); player.prepare();
+                        player.setPlayWhenReady(input.optBoolean("play", true));
+                    }
+                    if (offline && downloadsLoaded) reconcileOfflineQueue();
+                } finally {
+                    applyingQueueCommand = false;
                 }
-                if (offline && downloadsLoaded) reconcileOfflineQueue();
+                bumpQueueVersion();
                 prefetchUpcoming();
-                error = ""; break;
+                error = "";
+                schedulePersist();
+                break;
             }
             case "play":
                 error = "";
@@ -1093,49 +1295,151 @@ public final class PlaybackService extends MediaLibraryService {
                 if (player.getPlaybackState() == Player.STATE_ENDED) player.seekTo(0);
                 if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
                 player.play();
+                persistPositionOnly();
                 break;
-            case "pause": player.pause(); break;
+            case "pause": player.pause(); persistPositionOnly(); break;
             case "seek": {
                 double seconds = input.getDouble("position");
                 if (!Double.isFinite(seconds) || seconds < 0) throw new IllegalArgumentException("Posição inválida.");
                 long duration = player.getDuration();
-                player.seekTo(Math.min((long)(seconds * 1000), duration > 0 ? duration : Long.MAX_VALUE)); break;
+                player.seekTo(Math.min((long)(seconds * 1000), duration > 0 ? duration : Long.MAX_VALUE));
+                persistPositionOnly();
+                break;
             }
-            case "next": next(); break;
-            case "previous": if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem(); else player.seekTo(0); break;
+            case "next": next(); markQueueDirty(); schedulePersist(); break;
+            case "previous": if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem(); else player.seekTo(0); markQueueDirty(); schedulePersist(); break;
             default: throw new IllegalArgumentException("Comando desconhecido.");
         }
-        persist();
     }
-    private JSONObject snapshot() throws Exception {
-        JSONObject out = new JSONObject(); JSONArray tracks = new JSONArray();
+
+    private void bumpQueueVersion() {
+        queueVersion++;
+        cachedTracksVersion = -1;
+        cachedTracksJson = null;
+        queueDirty = true;
+    }
+
+    private void markQueueDirty() {
+        queueDirty = true;
+    }
+
+    private JSONArray tracksJson() throws Exception {
+        if (cachedTracksJson != null && cachedTracksVersion == queueVersion) return cachedTracksJson;
+        JSONArray tracks = new JSONArray();
         for (int i = 0; i < player.getMediaItemCount(); i++) tracks.put(track(player.getMediaItemAt(i)));
+        cachedTracksJson = tracks;
+        cachedTracksVersion = queueVersion;
+        return tracks;
+    }
+
+    private JSONObject snapshot(JSONObject input) throws Exception {
+        long knownQueue = input != null ? input.optLong("knownQueue", -1L) : -1L;
+        long knownHistory = input != null ? input.optLong("knownHistory", -1L) : -1L;
+        long knownFeedback = input != null ? input.optLong("knownFeedback", -1L) : -1L;
+        long knownUnplayable = input != null ? input.optLong("knownUnplayable", -1L) : -1L;
+
+        JSONObject out = new JSONObject();
         String status = (player.getPlayerError() != null && !error.isEmpty()) ? "error" : player.isPlaying() ? "playing" :
             player.getPlaybackState() == Player.STATE_BUFFERING ? "buffering" : "paused";
         out.put("status", status); out.put("wantPlay", player.getPlayWhenReady());
         out.put("trackId", player.getCurrentMediaItem() == null ? "" : player.getCurrentMediaItem().mediaId);
         out.put("position", player.getCurrentPosition() / 1000.0);
         out.put("duration", Math.max(0, player.getDuration()) / 1000.0);
-        out.put("tracks", tracks); out.put("index", player.getCurrentMediaItemIndex());
+        out.put("index", player.getCurrentMediaItemIndex());
         out.put("ended", player.getPlaybackState() == Player.STATE_ENDED);
-        out.put("history", history); out.put("error", error); out.put("feedback", feedback.snapshot());
-        out.put("unplayableIds", new JSONArray(reportedUnplayable));
+        out.put("error", error);
+        out.put("queueVersion", queueVersion);
+        out.put("historyVersion", historyVersion);
+        out.put("feedbackVersion", feedback.revision());
+        out.put("unplayableVersion", unplayableVersion);
+        if (knownQueue != queueVersion) out.put("tracks", tracksJson());
+        if (knownHistory != historyVersion) out.put("history", history);
+        if (knownFeedback != feedback.revision()) out.put("feedback", feedback.snapshot());
+        if (knownUnplayable != unplayableVersion) out.put("unplayableIds", new JSONArray(reportedUnplayable));
         return out;
     }
-    private void persist() {
-        if (player == null) return;
+
+    private void persistPositionOnly() {
+        if (player == null || saved == null) return;
+        MediaItem current = player.getCurrentMediaItem();
+        if (current == null) return;
+        long pos = Math.max(0L, player.getCurrentPosition());
+        String id = current.mediaId;
+        if (id.equals(lastPersistedPositionTrackId) && Math.abs(pos - lastPersistedPositionMs) < 1500) return;
+        lastPersistedPositionTrackId = id;
+        lastPersistedPositionMs = pos;
+        saved.edit().putLong("positionMs", pos).putString("positionTrackId", id).apply();
+    }
+
+    private void schedulePersist() {
+        if (persistScheduled) return;
+        persistScheduled = true;
+        handler.postDelayed(persistTask, 250);
+    }
+
+    private void persistNow() {
+        persistScheduled = false;
+        handler.removeCallbacks(persistTask);
+        if (player == null || saved == null) return;
+        if (!queueDirty && !historyDirty && !feedbackDirty && !policyDirty) {
+            persistPositionOnly();
+            return;
+        }
         try {
-            long oldest = System.currentTimeMillis() - 11 * 86400000L;
-            Iterator<String> keys = history.keys();
-            while (keys.hasNext()) if (history.optJSONObject(keys.next()).optLong("at") < oldest) keys.remove();
-            JSONObject state = snapshot(); state.put("position", player.getCurrentPosition());
-            saved.edit().putString("queue", state.toString()).putString("history", history.toString())
-                .putString("feedback", feedback.snapshot().toString()).putInt("repeatDays", repeatDays).apply();
+            SharedPreferences.Editor editor = saved.edit();
+            if (historyDirty) {
+                long oldest = System.currentTimeMillis() - 11 * 86400000L;
+                Iterator<String> keys = history.keys();
+                boolean pruned = false;
+                while (keys.hasNext()) {
+                    JSONObject ev = history.optJSONObject(keys.next());
+                    if (ev == null || ev.optLong("at") < oldest) {
+                        keys.remove();
+                        pruned = true;
+                    }
+                }
+                if (pruned) {
+                    historyVersion++;
+                    recentIndex = null;
+                }
+                editor.putString("history", history.toString());
+                historyDirty = false;
+            }
+            if (queueDirty) {
+                String currentId = player.getCurrentMediaItem() == null ? "" : player.getCurrentMediaItem().mediaId;
+                long pos = Math.max(0L, player.getCurrentPosition());
+                JSONObject queueState = new JSONObject();
+                queueState.put("tracks", tracksJson());
+                queueState.put("trackId", currentId);
+                queueState.put("position", pos);
+                editor.putString("queue", queueState.toString());
+                editor.putLong("positionMs", pos);
+                editor.putString("positionTrackId", currentId);
+                lastPersistedPositionMs = pos;
+                lastPersistedPositionTrackId = currentId;
+                queueDirty = false;
+            }
+            if (feedbackDirty) {
+                editor.putString("feedback", feedback.snapshot().toString());
+                feedbackDirty = false;
+            }
+            if (policyDirty) {
+                editor.putInt("repeatDays", repeatDays);
+                policyDirty = false;
+            }
+            editor.apply();
         } catch (Exception ignored) { }
     }
+
     @Override public MediaLibrarySession onGetSession(MediaSession.ControllerInfo controller) { return session; }
     @Override public void onDestroy() {
-        handler.removeCallbacks(tick); persist();
+        handler.removeCallbacks(tick);
+        handler.removeCallbacks(persistTask);
+        if (!measuredId.isEmpty() && measuredTrack != null && listened >= 1) {
+            recordHistoryEntry(measuredId, measuredTrack, listened, startedAt, System.currentTimeMillis());
+        }
+        queueDirty = true;
+        persistNow();
         if (connectivity != null) {
             try { connectivity.unregisterNetworkCallback(networkCallback); }
             catch (Exception ignored) { }

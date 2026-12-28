@@ -74,3 +74,74 @@ test('pause during initial native load wins over the late play response', async 
   assert.equal(player.state.wantPlay, false)
   assert.equal(player.state.status, 'paused')
 })
+
+test('delta snapshots preserve cached queue/history, use onmessage bridge, skip redundant state callbacks and avoid syncPolicy echo', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const requests: Record<string, any>[] = []
+  const bridge: { postMessage: (raw: string) => void; onmessage?: (event: MessageEvent<string>) => void } = {
+    postMessage: (raw: string) => requests.push(JSON.parse(raw)),
+  }
+  const window = Object.assign(new EventTarget(), { StormusicNative: bridge })
+  Object.assign(globalThis, { window, document: Object.assign(new EventTarget(), { hidden: false }) })
+  const states: any[] = [], snapshots: NativeSnapshot[] = []
+  const player = new NativePlayer(
+    { state: s => states.push(s), time: () => {}, source: () => {}, warning: () => {}, ended: () => {} },
+    snap => snapshots.push(snap),
+  )
+  t.after(() => { player.destroy(); Reflect.deleteProperty(globalThis, 'window'); Reflect.deleteProperty(globalThis, 'document') })
+
+  const respondMessage = async (req: Record<string, any>, payload: Record<string, unknown>, playShortcutId?: number) => {
+    bridge.onmessage!(new MessageEvent('message', {
+      data: JSON.stringify({ requestId: req.requestId, ...(playShortcutId ? { playShortcutId } : {}), payload }),
+    }))
+    await Promise.resolve(); await Promise.resolve()
+  }
+
+  const now = Date.now()
+  // Initial full snapshot with version markers
+  await respondMessage(requests[0], {
+    ...snapshot(a.ytId),
+    history: { [a.ytId]: { at: now, startedAt: now - 5000, seconds: 5, track: a } },
+    queueVersion: 1,
+    historyVersion: 2,
+    feedbackVersion: 0,
+    unplayableVersion: 1,
+    unplayableIds: [],
+  })
+  assert.equal(states.length, 1)
+  assert.equal(snapshots[0].tracksChanged, true)
+  assert.equal(snapshots[0].historyChanged, true)
+
+  // Calling syncPolicy with history already reported by native must NOT echo a redundant syncPolicy command
+  const beforeSync = requests.length
+  player.syncPolicy(1, [{ id: a.ytId, at: now, title: a.title, artist: a.artist }])
+  assert.equal(requests.length, beforeSync + 1, 'initial repeatDays policy sync runs once')
+  assert.deepEqual(requests.at(-1)!.recent, [], 'already-known native history is not echoed back')
+  await respondMessage(requests.at(-1)!, {
+    status: 'playing', wantPlay: true, trackId: a.ytId, position: 13, duration: 180, index: 0, ended: false, error: '',
+    queueVersion: 1, historyVersion: 2, feedbackVersion: 0, unplayableVersion: 1,
+  })
+  // Calling syncPolicy again with same repeatDays and no novel entries sends zero commands
+  const afterFirstSync = requests.length
+  player.syncPolicy(1, [{ id: a.ytId, at: now, title: a.title, artist: a.artist }])
+  assert.equal(requests.length, afterFirstSync)
+
+  // Next 1s poll sends known versions and receives a tiny delta snapshot without tracks/history
+  t.mock.timers.tick(1000)
+  const pollReq = requests.at(-1)!
+  assert.equal(pollReq.type, 'snapshot')
+  assert.equal(pollReq.knownQueue, 1)
+  assert.equal(pollReq.knownHistory, 2)
+  assert.equal(pollReq.knownFeedback, 0)
+  assert.equal(pollReq.knownUnplayable, 1)
+  await respondMessage(pollReq, {
+    status: 'playing', wantPlay: true, trackId: a.ytId, position: 14, duration: 180, index: 0, ended: false, error: '',
+    queueVersion: 1, historyVersion: 2, feedbackVersion: 0, unplayableVersion: 1,
+  })
+  assert.equal(states.length, 1, 'steady playback poll must not re-fire hooks.state')
+  const latest = snapshots.at(-1)!
+  assert.equal(latest.tracksChanged, false)
+  assert.equal(latest.historyChanged, false)
+  assert.equal(latest.tracks.length, 2, 'cached tracks remain populated on delta snapshot')
+  assert.equal(player.position, 14)
+})

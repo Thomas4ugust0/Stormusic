@@ -26,6 +26,7 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.media3.session.MediaController;
 import androidx.media3.session.SessionCommand;
 import androidx.media3.session.SessionToken;
+import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewAssetLoader;
 import androidx.webkit.WebViewFeature;
@@ -43,7 +44,12 @@ public final class MainActivity extends Activity {
     private WebView web;
     private MediaController controller;
     private ListenableFuture<MediaController> future;
-    private final ArrayDeque<String> pending = new ArrayDeque<>();
+    private static final class PendingCommand {
+        final String data;
+        final JavaScriptReplyProxy reply;
+        PendingCommand(String data, JavaScriptReplyProxy reply) { this.data = data; this.reply = reply; }
+    }
+    private final ArrayDeque<PendingCommand> pending = new ArrayDeque<>();
     private ValueCallback<Uri[]> fileChooserCallback;
     private boolean destroyed;
     private int playShortcutId;
@@ -76,8 +82,8 @@ public final class MainActivity extends Activity {
                 if (!mainFrame || !ORIGIN.equals(origin.toString())) return;
                 String data = message.getData();
                 if (data == null || data.length() > 200000) return;
-                if (controller == null) { if (pending.size() < 20) pending.add(data); }
-                else dispatch(data);
+                if (controller == null) { if (pending.size() < 20) pending.add(new PendingCommand(data, reply)); }
+                else dispatch(data, reply);
             });
         WebViewCompat.addWebMessageListener(web, "StormusicEngine", Collections.singleton(ORIGIN),
             (view, message, origin, mainFrame, reply) -> {
@@ -167,7 +173,13 @@ public final class MainActivity extends Activity {
         future = new MediaController.Builder(this, new SessionToken(this, new ComponentName(this, PlaybackService.class))).buildAsync();
         future.addListener(() -> {
             if (destroyed) return;
-            try { controller = future.get(); while (!pending.isEmpty()) dispatch(pending.remove()); }
+            try {
+                controller = future.get();
+                while (!pending.isEmpty()) {
+                    PendingCommand next = pending.remove();
+                    dispatch(next.data, next.reply);
+                }
+            }
             catch (Exception error) { showError("Não foi possível conectar ao serviço de áudio. Feche e abra o app novamente."); }
         }, ContextCompat.getMainExecutor(this));
         setContentView(content);
@@ -215,20 +227,21 @@ public final class MainActivity extends Activity {
         }, "stormusic-updater").start();
     }
 
-    private void dispatch(String raw) {
+    private void dispatch(String raw, JavaScriptReplyProxy reply) {
         try {
-            JSONObject request = new JSONObject(raw);
             Bundle args = new Bundle(); args.putString("json", raw);
             var result = controller.sendCustomCommand(new SessionCommand(PlaybackService.COMMAND, Bundle.EMPTY), args);
             result.addListener(() -> {
                 if (destroyed) return;
                 try {
-                    JSONObject response = new JSONObject();
-                    response.put("requestId", request.optLong("requestId"));
-                    JSONObject payload = new JSONObject(result.get().extras.getString("json", "{}"));
-                    if (playShortcutId != 0) payload.put("playShortcutId", playShortcutId);
-                    response.put("payload", payload);
-                    web.evaluateJavascript("window.dispatchEvent(new CustomEvent('stormusic-native',{detail:" + response + "}))", null);
+                    Bundle extras = result.get().extras;
+                    long requestId = extras.getLong("requestId", 0L);
+                    String payloadJson = extras.getString("json", "{}");
+                    StringBuilder response = new StringBuilder(payloadJson.length() + 64);
+                    response.append("{\"requestId\":").append(requestId);
+                    if (playShortcutId != 0) response.append(",\"playShortcutId\":").append(playShortcutId);
+                    response.append(",\"payload\":").append(payloadJson).append('}');
+                    reply.postMessage(response.toString());
                 } catch (Exception ignored) { /* The JS request timeout reports disconnection. */ }
             }, ContextCompat.getMainExecutor(this));
         } catch (Exception ignored) { /* Malformed commands never reach the service. */ }

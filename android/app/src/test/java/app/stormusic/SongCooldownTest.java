@@ -33,4 +33,24 @@ public final class SongCooldownTest {
         String b = PlaybackService.normalizeSongKey("Metallica - Master of Puppets - 2017 Remaster", "Metallica - Topic");
         assertTrue(PlaybackService.sameSongKeys(a, b));
     }
+
+    @Test public void handlesAccentedTitlesAndStaysFastUnderHeavyLoad() {
+        String a = PlaybackService.normalizeSongKey("Coração Partido (Ao Vivo)", "Menos é Mais");
+        String b = PlaybackService.normalizeSongKey("Menos é Mais - Coração Partido (Vídeo Oficial)", "Menos é Mais - Topic");
+        assertTrue(PlaybackService.sameSongKeys(a, b));
+
+        long startNs = System.nanoTime();
+        int matches = 0;
+        for (int q = 0; q < 40; q++) {
+            for (int h = 0; h < 200; h++) {
+                String k = PlaybackService.normalizeSongKey(
+                    "Sabrina Carpenter - Espresso (Official Video) [2024 Remaster]",
+                    "Sabrina Carpenter - Topic");
+                if (PlaybackService.sameSongKeys(k, "sabrinacarpenter::espresso")) matches++;
+            }
+        }
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+        assertEquals(8000, matches);
+        assertTrue("Expected cached/precompiled normalization under 300ms, took " + elapsedMs + "ms", elapsedMs < 300);
+    }
 }
