@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
-import { fmt, thumb, type Track } from '../lib/data'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { fmt, thumb, TRACKS, type Track } from '../lib/data'
+import { isDownloadRemoved, isUnplayable } from '../lib/listeningPolicy'
+import { isUnwantedTrack } from '../lib/musicFilter'
 import {
   deletePlaylist,
   movePlaylistItem,
@@ -8,20 +10,26 @@ import {
   resolvedPlaylistTracks,
   resolvePlaylistItemNow,
   resolvePlaylistPending,
+  toggleTrackInPlaylist,
   updatePlaylist,
   type PlaylistItem,
   type UserPlaylist,
 } from '../lib/playlists'
-import { knownDuration } from '../lib/taste'
+import { cachedSearch, searchMusic } from '../lib/stream'
+import { hitToTrack, knownDuration } from '../lib/taste'
 import Confirm from './Confirm'
 import {
   ArrowDownIcon,
   ArrowLeftIcon,
   ArrowUpIcon,
   CheckCircleIcon,
+  CheckIcon,
+  CloseIcon,
   EditIcon,
+  ExploreIcon,
   PlayIcon,
   PlaylistIcon,
+  PlusIcon,
   RefreshIcon,
   ShuffleIcon,
   TrashIcon,
@@ -59,14 +67,84 @@ export default function PlaylistView({
   const [syncing, setSyncing] = useState(false)
   const [syncProgress, setSyncProgress] = useState<{ done: number; total: number; resolved: number } | null>(null)
   const [resolvingItemId, setResolvingItemId] = useState<string | null>(null)
+  const [addQuery, setAddQuery] = useState('')
+  const [addHits, setAddHits] = useState<Track[]>([])
+  const [searchingAdd, setSearchingAdd] = useState(false)
+  const [searchAddErr, setSearchAddErr] = useState('')
+  const submitAddSearch = useRef<(() => void) | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     setNameInput(playlist.name)
     setDescInput(playlist.description || '')
+    setAddQuery('')
+    setAddHits([])
+    setSearchAddErr('')
   }, [playlist.id, playlist.name, playlist.description])
 
   useEffect(() => () => { abortRef.current?.abort() }, [])
+
+  const trimmedAddQuery = addQuery.trim()
+  const localCatalogHits = useMemo(() => {
+    if (trimmedAddQuery.length < 2) return []
+    const qLow = trimmedAddQuery.toLowerCase()
+    return TRACKS.filter(t =>
+      !isUnplayable(t.ytId) &&
+      !isDownloadRemoved(t.ytId) &&
+      !isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId) &&
+      (t.title + ' ' + t.artist).toLowerCase().includes(qLow),
+    ).slice(0, 6)
+  }, [trimmedAddQuery])
+
+  useEffect(() => {
+    setSearchAddErr('')
+    if (trimmedAddQuery.length < 2) {
+      setAddHits([])
+      setSearchingAdd(false)
+      return
+    }
+    if (!online) {
+      setAddHits(localCatalogHits)
+      setSearchingAdd(false)
+      return
+    }
+    const mapHits = (results: Awaited<ReturnType<typeof searchMusic>>) =>
+      results
+        .filter(h => !isUnwantedTrack(h.title, h.artist, '', h.album || '', h.id) && !isUnplayable(h.id) && !isDownloadRemoved(h.id))
+        .map(hitToTrack)
+
+    const cached = cachedSearch(trimmedAddQuery)
+    if (cached) {
+      setAddHits(mapHits(cached))
+      setSearchingAdd(false)
+      return
+    }
+
+    let alive = true
+    setSearchingAdd(true)
+    const run = () => {
+      clearTimeout(timer)
+      submitAddSearch.current = null
+      void searchMusic(trimmedAddQuery).then(results => {
+        if (alive) setAddHits(mapHits(results))
+      }).catch(err => {
+        if (alive) {
+          setAddHits(localCatalogHits)
+          setSearchAddErr(err instanceof Error ? err.message : 'Não foi possível buscar músicas agora.')
+        }
+      }).finally(() => {
+        if (alive) setSearchingAdd(false)
+      })
+    }
+    const timer = setTimeout(run, 220)
+    submitAddSearch.current = run
+    return () => { alive = false; clearTimeout(timer); submitAddSearch.current = null }
+  }, [trimmedAddQuery, online, localCatalogHits])
+
+  const playlistTrackIds = useMemo(
+    () => new Set(playlist.items.map(i => i.track?.ytId).filter((id): id is string => !!id)),
+    [playlist.items],
+  )
 
   const stats = playlistStats(playlist)
   const playable = resolvedPlaylistTracks(playlist)
@@ -321,11 +399,101 @@ export default function PlaylistView({
         )}
       </div>
 
+      {/* Inline Search to Add Tracks Directly */}
+      <div className="mt-4">
+        <div className="flex items-center gap-2.5 h-11 px-3.5 rounded-full bg-[#18181f] border border-white/[0.08] focus-within:border-white/25 transition-colors">
+          <ExploreIcon size={17} className="text-white/55 shrink-0" />
+          <input
+            value={addQuery}
+            onChange={e => setAddQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                e.currentTarget.blur()
+                submitAddSearch.current?.()
+              }
+            }}
+            enterKeyHint="search"
+            aria-label="Buscar músicas para adicionar à playlist"
+            placeholder={online ? 'Buscar músicas para adicionar…' : 'Buscar no catálogo local…'}
+            className="bg-transparent flex-1 text-[14px] text-white placeholder:text-white/40"
+          />
+          {searchingAdd && <RefreshIcon size={14} className="animate-spin text-white/60 shrink-0" />}
+          {addQuery && (
+            <button
+              type="button"
+              aria-label="Limpar busca na playlist"
+              onClick={() => setAddQuery('')}
+              className="pressable grid h-6 w-6 place-items-center rounded-full bg-white/10 text-white/75 hover:bg-white/20"
+            >
+              <CloseIcon size={12} />
+            </button>
+          )}
+        </div>
+
+        {trimmedAddQuery.length >= 2 && (
+          <div className="mt-3 rounded-2xl bg-[#121216] border border-white/[0.07] p-2">
+            <div className="px-2 py-1 flex items-center justify-between text-[12px] text-white/50">
+              <span>Adicionar em {playlist.name}</span>
+              <span className="tabular-nums">{addHits.length} resultados</span>
+            </div>
+            {addHits.length > 0 ? (
+              <div className="space-y-0.5 max-h-80 overflow-y-auto">
+                {addHits.slice(0, 15).map(t => {
+                  const included = playlistTrackIds.has(t.ytId)
+                  const duration = knownDuration(t.ytId, t.dur)
+                  return (
+                    <div key={t.ytId} className="track-row flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => onPlayTracks([t], 0, false)}
+                        className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                      >
+                        <img src={thumb(t, 'mq')} alt="" className="w-11 h-11 rounded-lg object-cover bg-white/[0.06] shrink-0" />
+                        <div className="flex-1 min-w-0">
+                          <div className="line-clamp-2 text-[14px] font-medium leading-[1.3] text-white/95">{t.title}</div>
+                          <div className="truncate text-[12.5px] text-white/55 mt-0.5">{t.artist}</div>
+                        </div>
+                        {duration > 0 && <span className="text-white/45 text-[12px] tabular-nums shrink-0">{fmt(duration)}</span>}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={included ? `Remover ${t.title} da playlist` : `Adicionar ${t.title} à playlist`}
+                        onClick={() => {
+                          try {
+                            const added = toggleTrackInPlaylist(playlist.id, t)
+                            onChanged()
+                            onToast(added ? `Adicionada em "${playlist.name}"` : `Removida de "${playlist.name}"`)
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : 'Não foi possível atualizar a playlist.')
+                          }
+                        }}
+                        className={`pressable grid h-8 w-8 shrink-0 place-items-center rounded-full border transition-colors ${
+                          included
+                            ? 'bg-white border-white text-[#0a0a0c]'
+                            : 'bg-white/[0.08] border-white/15 text-white hover:bg-white/[0.16]'
+                        }`}
+                      >
+                        {included ? <CheckIcon size={14} /> : <PlusIcon size={15} />}
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            ) : !searchingAdd ? (
+              <p className="px-2 py-3 text-[13px] text-white/50">
+                {searchAddErr || 'Nenhuma música encontrada.'}
+              </p>
+            ) : null}
+          </div>
+        )}
+      </div>
+
       {/* Track list */}
       <div className="mt-4 -mx-2.5 space-y-0.5">
-        {!playlist.items.length && (
+        {!playlist.items.length && trimmedAddQuery.length < 2 && (
           <div className="mx-2.5 rounded-2xl bg-[#121216] border border-white/[0.07] p-5 text-center text-[13px] text-white/55">
-            Esta playlist ainda está vazia. Use o botão de adicionar playlist no player ou na busca para incluir músicas.
+            Pesquise músicas acima para começar esta playlist.
           </div>
         )}
 

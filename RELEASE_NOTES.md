@@ -1,5 +1,11 @@
 # Notas da versão — Stormusic
 
+## [1.4.3] — Busca dentro de playlists e refinamento de interface
+- Busca integrada diretamente dentro de cada playlist: pesquise músicas sem sair da playlist e adicione ou remova faixas com um toque.
+- No Onboarding, pressionar Enter ao pesquisar um artista agora recolhe o teclado e exibe os artistas encontrados para seleção, sem adicionar texto digitado automaticamente.
+- Removida a borda vermelha retangular ao focar campos de busca para manter a estética limpa do app.
+- Correção automática do artista em faixas antigas que ainda estavam salvas em cache como "Desconhecido".
+
 ## [1.4.2] — Busca dedicada de artistas, metadados completos e ajuste visual
 - Busca dedicada de artistas e bandas no Onboarding (YouTube Music + fallback Deezer): agora encontrar qualquer artista — de grandes bandas como AC/DC e Twenty One Pilots até artistas independentes menores — exibe foto oficial, nome correto e funciona mesmo sem pontuação exata.
 - Busca de músicas migrada para metadados estruturados do YouTube Music, eliminando a exibição de "Desconhecido" e trazendo nome real do artista, álbum e duração correta (com extração inteligente também no rádio e ao resolver faixas).

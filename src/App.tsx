@@ -48,7 +48,7 @@ import SpotifyImportModal, { type SpotifyImportResult } from './components/Spoti
 import Confirm from './components/Confirm'
 import { backupTaste } from './lib/safety'
 import { getMode } from './lib/stream'
-import { rememberDuration, knownDuration, seedSpotifyTasteTracks, artistKey, rememberArtistSeed } from './lib/taste'
+import { rememberDuration, knownDuration, rememberTrackInfo, seedSpotifyTasteTracks, artistKey, titleKey, sameSong, rememberArtistSeed } from './lib/taste'
 import { loadPendingSpotifyLikes, loadSpotifyTaste, savePendingSpotifyLikes } from './lib/spotifyImport'
 import { resolveSpotifyBatch } from './lib/spotifyMatcher'
 import { createPlaylist, listPlaylists, playlistStats, resolvedPlaylistTracks, restorePlaylist } from './lib/playlists'
@@ -146,6 +146,7 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
   const [searchedArtists, setSearchedArtists] = useState<ArtistOption[]>([])
   const [searchingArtists, setSearchingArtists] = useState(false)
   const [seedMap, setSeedMap] = useState<Record<string, Track>>({})
+  const submitArtistSearch = useRef<(() => void) | null>(null)
 
   const catalogArtistNames = useMemo(() => new Set(ARTISTS.map(a => a.name)), [])
 
@@ -202,7 +203,9 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
 
     let alive = true
     setSearchingArtists(true)
-    const timer = setTimeout(() => {
+    const runSearch = () => {
+      clearTimeout(timer)
+      submitArtistSearch.current = null
       void (async () => {
         const byKey = new Map<string, ArtistOption>()
         const pushOption = (opt: ArtistOption) => {
@@ -242,9 +245,11 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
       })().finally(() => {
         if (alive) setSearchingArtists(false)
       })
-    }, 240)
+    }
+    const timer = setTimeout(runSearch, 240)
+    submitArtistSearch.current = runSearch
 
-    return () => { alive = false; clearTimeout(timer) }
+    return () => { alive = false; clearTimeout(timer); submitArtistSearch.current = null }
   }, [step, trimmedArtistQuery, online])
 
   const subs = GENRES.filter((g) => p.genres.includes(g.id))
@@ -349,14 +354,10 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
                 value={artistQuery}
                 onChange={e => setArtistQuery(e.target.value)}
                 onKeyDown={e => {
-                  if (e.key === 'Enter' && trimmedArtistQuery.length >= 2) {
-                    const topHit = searchedArtists[0]
-                    if (topHit && artistKey(topHit.name) === artistKey(trimmedArtistQuery)) {
-                      toggleArtistOption(topHit.name, topHit.seed)
-                    } else {
-                      toggleArtistOption(trimmedArtistQuery, topHit?.seed)
-                    }
-                    setArtistQuery('')
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    e.currentTarget.blur()
+                    submitArtistSearch.current?.()
                   }
                 }}
                 enterKeyHint="search"
@@ -643,6 +644,7 @@ export default function App() {
   const consecutiveWebFailures = useRef(0)
   const loadedTrackId = useRef<string | null>(null)
   const warmedIds = useRef(new Set<string>())
+  const healedArtistIds = useRef(new Set<string>())
   const activeIndexRef = useRef(0)
   activeIndexRef.current = idx
 
@@ -1076,6 +1078,34 @@ export default function App() {
     return () => { active = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx, queue, online, libraryError, playerState.status, playerState.trackId])
+
+  useEffect(() => {
+    if (!cur || !online || libraryError) return
+    if (cur.artist && cur.artist !== 'Desconhecido' && cur.artist !== 'Artista') return
+    if (healedArtistIds.current.has(cur.ytId)) return
+    healedArtistIds.current.add(cur.ytId)
+    let alive = true
+    void searchMusic(cur.title).then(results => {
+      if (!alive || !results.length) return
+      const exact = results.find(h => h.id === cur.ytId && h.artist && h.artist !== 'Desconhecido')
+        || results.find(h => h.artist && h.artist !== 'Desconhecido' && sameSong(titleKey(h.title), titleKey(cur.title)))
+      const resolvedArtist = exact?.artist?.trim()
+      if (!resolvedArtist) return
+      rememberTrackInfo(cur.ytId, { artist: resolvedArtist, duration: exact?.duration || undefined })
+      setQueue(current => current.map(t => t.ytId === cur.ytId && (!t.artist || t.artist === 'Desconhecido' || t.artist === 'Artista') ? { ...t, artist: resolvedArtist } : t))
+      setMix(current => {
+        if (!current || !current.tracks.some(t => t.ytId === cur.ytId)) return current
+        const updated = { ...current, tracks: current.tracks.map(t => t.ytId === cur.ytId ? { ...t, artist: resolvedArtist } : t) }
+        try { localStorage.setItem('ytm.supermix', JSON.stringify(updated)) } catch { /* ignore */ }
+        return updated
+      })
+      if (dayPlan.current?.tracks.some(t => t.ytId === cur.ytId)) {
+        dayPlan.current = { ...dayPlan.current, tracks: dayPlan.current.tracks.map(t => t.ytId === cur.ytId ? { ...t, artist: resolvedArtist } : t) }
+        try { localStorage.setItem('ytm.dailyPlan', JSON.stringify(dayPlan.current)) } catch { /* ignore */ }
+      }
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [cur?.ytId, cur?.artist, cur?.title, online, libraryError])
 
   useEffect(() => {
     const savePlayback = () => { const l = listen.current; if (l && l.sec >= 1) markPlayed(l.t, l.lastHeardAt) }
@@ -2291,7 +2321,12 @@ export default function App() {
                 <input
                   value={q}
                   onChange={(e) => setQ(e.target.value)}
-                  onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitSearch.current?.() }}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.currentTarget.blur()
+                      submitSearch.current?.()
+                    }
+                  }}
                   enterKeyHint="search"
                   aria-label="Pesquisar músicas e artistas"
                   placeholder={online && !libraryError ? 'Pesquisar músicas ou artistas' : 'Pesquisar nas baixadas'}
