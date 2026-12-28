@@ -1,5 +1,10 @@
 # Notas da versão — Stormusic
 
+## [1.4.7] — Supermix fiel aos artistas do onboarding
+- **Artistas do onboarding no centro do Supermix:** ao concluir ou refazer o onboarding, o plano anterior é limpo e um novo Supermix é gerado imediatamente com prioridade para todos os artistas escolhidos (até 6 artistas resolvidos e rotacionados diariamente, sem serem ofuscados pelo catálogo genérico fixo).
+- **Faixas diretas + proximidade musical sem monopólio:** o gerador agora combina faixas de estúdio dos seus artistas escolhidos (preservando os resultados da busca de cada artista) com descobertas próximas do rádio do YouTube Music, mantendo o limite anti-monopólio por artista e o filtro anti-plateia.
+- **Reconhecimento de canais oficiais e ordem preservada:** artistas escolhidos no onboarding passam a casar corretamente com canais `- Topic`, `VEVO` e `Official`, e o preenchimento offline no Android não reordena mais o Supermix por duração nem joga músicas antigas/longas para o topo.
+
 ## [1.4.6] — Correção de travamentos e resposta instantânea na reprodução
 - **Fim do congelamento ao tocar músicas:** eliminado o loop de sincronização por segundo entre o serviço Android e a interface que sobrecarregava a thread principal com recompilação de regex e filtragem repetitiva da fila durante a reprodução.
 - **Comunicação nativa ultra-leve:** snapshots incrementais (delta) e envio direto via `WebMessage` reduzem em até 1000× o tráfego de dados entre o player Android e a interface, com persistência agrupada e sem bloqueio ao pressionar play, pausar, pular ou curtir.

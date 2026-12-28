@@ -1,6 +1,6 @@
-import { artistKey, eligibleTracks, isSameTrackSong } from './taste'
-import { TRACKS, type Track, type Mood } from './data'
-import { loadSpotifyTaste } from './spotifyImport'
+import { artistCompactKey, artistKey, eligibleTracks, isSameTrackSong, loadArtistSeeds, loadArtistTracks, sameArtistKey } from './taste.ts'
+import { TRACKS, type Track, type Mood } from './data.ts'
+import { loadSpotifyTaste } from './spotifyImport.ts'
 
 export type Profile = { genres: string[]; subs: string[]; artists: string[] }
 export type Feedback = { liked: string[]; disliked: string[]; played: string[] }
@@ -11,6 +11,7 @@ type ScoreContext = {
   genreSet: Set<string>
   subSet: Set<string>
   artistSet: Set<string>
+  artistCompactList: string[]
   likedArtistCount: Map<string, number>
   likedSubCount: Map<string, number>
   dislikedArtistCount: Map<string, number>
@@ -51,7 +52,8 @@ function buildScoreContext(p: Profile, f: Feedback): ScoreContext {
     dislikedSet,
     genreSet: new Set(p.genres),
     subSet: new Set(p.subs),
-    artistSet: new Set(p.artists),
+    artistSet: new Set(p.artists.map(a => artistKey(a))),
+    artistCompactList: p.artists.map(a => artistCompactKey(a)).filter(Boolean),
     likedArtistCount,
     likedSubCount,
     dislikedArtistCount,
@@ -62,12 +64,19 @@ function buildScoreContext(p: Profile, f: Feedback): ScoreContext {
   }
 }
 
+function matchesProfileArtist(artist: string, ctx: ScoreContext): boolean {
+  if (ctx.artistSet.has(artistKey(artist))) return true
+  const ck = artistCompactKey(artist)
+  return !!ck && ctx.artistCompactList.some(chosen => sameArtistKey(chosen, ck))
+}
+
 function scoreWithContext(t: Track, ctx: ScoreContext, mood: Mood | 'all') {
   if (ctx.dislikedSet.has(t.id)) return -Infinity
-  if (!ctx.genreSet.has(t.genre)) return -Infinity // strictly inside interest tree
+  const chosenArtist = matchesProfileArtist(t.artist, ctx)
+  if (!chosenArtist && t.genre !== 'yt' && !ctx.genreSet.has(t.genre)) return -Infinity // strictly inside interest tree
   let s = 1
   if (ctx.subSet.has(t.sub)) s += 2
-  if (ctx.artistSet.has(t.artist)) s += 3
+  if (chosenArtist) s += 5
   const spotifyWeight = ctx.spotifyWeights?.[artistKey(t.artist)] ?? 0
   if (spotifyWeight > 0) s += Math.min(spotifyWeight, 4) * 0.9
   s += (ctx.likedArtistCount.get(t.artist) ?? 0) * 2.5 + (ctx.likedSubCount.get(t.sub) ?? 0) * 1.2
@@ -86,21 +95,31 @@ export function score(t: Track, p: Profile, f: Feedback, mood: Mood | 'all') {
 }
 
 export const isKnown = (t: Track, p: Profile, f: Feedback) =>
-  p.artists.includes(t.artist) ||
+  p.artists.some(a => artistKey(a) === artistKey(t.artist) || (artistCompactKey(a) && sameArtistKey(artistCompactKey(a), artistCompactKey(t.artist)))) ||
   f.liked.includes(t.id) ||
   TRACKS.some((x) => f.liked.includes(x.id) && x.artist === t.artist)
 
 export function buildBlock(p: Profile, f: Feedback, mood: Mood | 'all', exclude: string[] = [], size = 10): Track[] {
   const ctx = buildScoreContext(p, f)
   const excludeSet = new Set(exclude)
-  const ranked = eligibleTracks(TRACKS)
+  const customTracks: Track[] = []
+  if (p.artists.length) {
+    const catalog = loadArtistTracks()
+    const seeds = loadArtistSeeds()
+    for (const name of p.artists) {
+      const ak = artistKey(name)
+      if (catalog[ak]?.length) customTracks.push(...catalog[ak])
+      else if (seeds[ak]) customTracks.push(seeds[ak])
+    }
+  }
+  const ranked = eligibleTracks([...customTracks, ...TRACKS])
     .filter((t) => !excludeSet.has(t.id))
     .map((t) => ({ t, s: scoreWithContext(t, ctx, mood) }))
     .filter((x) => x.s > -Infinity)
     .sort((a, b) => b.s - a.s)
 
-  const known = ranked.filter((x) => ctx.artistSet.has(x.t.artist) || ctx.likedSet.has(x.t.id) || ctx.likedArtistCount.has(x.t.artist)).map((x) => x.t)
-  const disc = ranked.filter((x) => !(ctx.artistSet.has(x.t.artist) || ctx.likedSet.has(x.t.id) || ctx.likedArtistCount.has(x.t.artist))).map((x) => x.t)
+  const known = ranked.filter((x) => matchesProfileArtist(x.t.artist, ctx) || ctx.likedSet.has(x.t.id) || ctx.likedArtistCount.has(x.t.artist)).map((x) => x.t)
+  const disc = ranked.filter((x) => !(matchesProfileArtist(x.t.artist, ctx) || ctx.likedSet.has(x.t.id) || ctx.likedArtistCount.has(x.t.artist))).map((x) => x.t)
   const out: Track[] = []
 
   const takeDifferentArtist = (list: Track[]) => {

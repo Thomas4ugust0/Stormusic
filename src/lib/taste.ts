@@ -26,6 +26,7 @@ const W: Record<Signal, number> = { like: 4, listen: 1, skip: -1, dislike: -6, u
 const KEY = 'ytm.taste'
 const MIX_KEY = 'ytm.supermix'
 const ARTIST_SEEDS_KEY = 'ytm.artistSeeds.v1'
+const ARTIST_CATALOG_KEY = 'ytm.artistCatalog.v1'
 
 export function loadArtistSeeds(): Record<string, Track> {
   try {
@@ -34,6 +35,36 @@ export function loadArtistSeeds(): Record<string, Track> {
   } catch {
     return {}
   }
+}
+
+export function loadArtistTracks(): Record<string, Track[]> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ARTIST_CATALOG_KEY) || '{}')
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+export function rememberArtistTracks(artist: string, tracks: Track[]) {
+  const ak = artistKey(artist)
+  if (!ak || !tracks.length) return
+  const catalog = loadArtistTracks()
+  const dedup: Track[] = []
+  const seen = new Set<string>()
+  for (const t of tracks) {
+    if (!t?.ytId || seen.has(t.ytId)) continue
+    seen.add(t.ytId)
+    dedup.push({ ...t })
+    if (dedup.length >= 6) break
+  }
+  if (!dedup.length) return
+  catalog[ak] = dedup
+  const keys = Object.keys(catalog)
+  if (keys.length > 120) {
+    for (const oldKey of keys.slice(0, keys.length - 120)) delete catalog[oldKey]
+  }
+  try { localStorage.setItem(ARTIST_CATALOG_KEY, JSON.stringify(catalog)) } catch { /* quota safe */ }
 }
 
 export function rememberArtistSeed(artist: string, track: Track) {
@@ -56,27 +87,45 @@ export function rememberArtistSeed(artist: string, track: Track) {
   save()
 }
 
-async function resolveMissingArtistSeeds(profile: Profile | null, maxLookups = 3) {
+async function resolveMissingArtistSeeds(
+  profile: Profile | null,
+  maxLookups = 6,
+  dayOffset = Math.floor(Date.now() / DAY_MS),
+) {
   if (!profile?.artists?.length) return
-  const existing = loadArtistSeeds()
+  const existingSeeds = loadArtistSeeds()
+  const existingCatalog = loadArtistTracks()
+  const chosen = profile.artists
+  const rotated = chosen.map((_, i) => chosen[(i + dayOffset) % chosen.length])
   const missing: string[] = []
-  for (const name of profile.artists) {
+  const seenAk = new Set<string>()
+  for (const name of rotated) {
     const ak = artistKey(name)
-    if (!ak || existing[ak]) continue
-    if (TRACKS.some(t => artistKey(t.artist) === ak)) continue
+    if (!ak || seenAk.has(ak)) continue
+    seenAk.add(ak)
+    const hasSeed = !!existingSeeds[ak] || TRACKS.some(t => sameArtistKey(artistCompactKey(t.artist), artistCompactKey(name)))
+    const hasCatalog = (existingCatalog[ak]?.length ?? 0) >= 2 || TRACKS.filter(t => sameArtistKey(artistCompactKey(t.artist), artistCompactKey(name))).length >= 2
+    if (hasSeed && hasCatalog) continue
     missing.push(name)
     if (missing.length >= maxLookups) break
   }
   if (!missing.length) return
   await mapBounded(missing, 2, async (name) => {
     const hits = await searchMusic(name)
-    const target = artistKey(name)
-    const match = hits.find(h =>
-      !isUnwantedTrack(h.title, h.artist, '', h.album || '', h.id) &&
-      !isUnplayable(h.id) &&
-      (artistKey(h.artist) === target || artistKey(h.artist).includes(target) || target.includes(artistKey(h.artist))),
-    ) || hits.find(h => !isUnwantedTrack(h.title, h.artist, '', h.album || '', h.id) && !isUnplayable(h.id))
-    if (match) rememberArtistSeed(name, hitToTrack(match))
+    const targetCompact = artistCompactKey(name)
+    const targetKey = artistKey(name)
+    const cleanHits = hits.filter(h => !isUnwantedTrack(h.title, h.artist, '', h.album || '', h.id) && !isUnplayable(h.id))
+    const exactMatches = cleanHits.filter(h => {
+      const hCompact = artistCompactKey(h.artist)
+      const hKey = artistKey(h.artist)
+      return (targetCompact && hCompact && sameArtistKey(hCompact, targetCompact)) ||
+        (hKey && targetKey && (hKey === targetKey || hKey.includes(targetKey) || targetKey.includes(hKey)))
+    })
+    const chosenTracks = (exactMatches.length ? exactMatches : cleanHits.slice(0, 2)).slice(0, 6).map(hitToTrack)
+    if (chosenTracks.length) {
+      rememberArtistSeed(name, chosenTracks[0])
+      rememberArtistTracks(name, chosenTracks)
+    }
   })
 }
 
@@ -415,6 +464,14 @@ export function scoreTaste(
 ) {
   const track = new Map<string, number>()
   const artist = new Map<string, number>()
+  const artistCompact = new Map<string, number>()
+  const bumpArtistWeight = (rawName: string, delta: number) => {
+    const cleaned = (rawName || '').replace(CHANNEL_SUFFIX_CLEAN, '').replace(/^official\s+/i, '').trim()
+    const ak = artistKey(cleaned || rawName)
+    if (ak) artist.set(ak, (artist.get(ak) ?? 0) + delta)
+    const ck = artistCompactKey(rawName)
+    if (ck) artistCompact.set(ck, (artistCompact.get(ck) ?? 0) + delta)
+  }
   const recent = recentIds(events, now)
   const recentKeys: string[] = []
   const recentMs = getRepeatDays() * DAY_MS
@@ -422,23 +479,39 @@ export function scoreTaste(
     const m = metadata[e.y]; if (!m) continue
     const w = W[e.k] * decay(e.at, now)
     track.set(e.y, (track.get(e.y) ?? 0) + w)
-    const ak = artistKey(m.artist)
-    artist.set(ak, (artist.get(ak) ?? 0) + w * (e.k === 'listen' || e.k === 'skip' ? 0.5 : 0.8))
+    bumpArtistWeight(m.artist, w * (e.k === 'listen' || e.k === 'skip' ? 0.5 : 0.8))
     if (e.at <= now && now - e.at < recentMs && (e.k === 'listen' || e.k === 'skip')) { recent.add(e.y); recentKeys.push(titleKey(m.title, m.artist)) }
   }
   // explicit like/dislike state = last explicit vote
   const vote = new Map<string, Signal>()
   for (const e of events) if (e.k === 'like' || e.k === 'dislike') vote.set(e.y, e.k); else if (e.k === 'unlike') vote.delete(e.y)
-  for (const a of profile?.artists ?? []) artist.set(artistKey(a), (artist.get(artistKey(a)) ?? 0) + 2)
+  for (const a of profile?.artists ?? []) bumpArtistWeight(a, 3)
   const spWeights = spotifyWeights === undefined ? loadSpotifyTaste()?.artistWeights : spotifyWeights
   if (spWeights) {
     for (const [ak, weight] of Object.entries(spWeights)) {
       if (ak && Number.isFinite(weight) && weight > 0) {
         artist.set(ak, (artist.get(ak) ?? 0) + weight * 0.75)
+        const ck = ak.replace(/\s+/g, '')
+        if (ck) artistCompact.set(ck, (artistCompact.get(ck) ?? 0) + weight * 0.75)
       }
     }
   }
-  return { track, artist, recent, recentKeys, vote }
+  return { track, artist, artistCompact, recent, recentKeys, vote }
+}
+
+function lookupArtistAffinity(m: ReturnType<typeof scoreTaste>, rawArtist: string): number {
+  const cleaned = (rawArtist || '').replace(CHANNEL_SUFFIX_CLEAN, '').replace(/^official\s+/i, '').trim()
+  const ak = artistKey(cleaned || rawArtist)
+  const direct = ak ? m.artist.get(ak) : undefined
+  if (direct !== undefined) return direct
+  const ck = artistCompactKey(rawArtist)
+  if (!ck) return 0
+  const compactHit = m.artistCompact.get(ck)
+  if (compactHit !== undefined) return compactHit
+  for (const [key, val] of m.artistCompact) {
+    if (key && sameArtistKey(key, ck)) return val
+  }
+  return 0
 }
 
 /**
@@ -585,7 +658,12 @@ async function mapBounded<T, R>(items: T[], concurrency: number, fn: (item: T) =
   return results
 }
 
-function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: number): Track[] {
+export function pickSeeds(
+  profile: Profile | null,
+  m: ReturnType<typeof scoreTaste>,
+  n: number,
+  dayOffset = Math.floor(Date.now() / DAY_MS),
+): Track[] {
   const pos = [...m.track]
     .filter(([y, s]) => s > 0.3 && m.vote.get(y) !== 'dislike')
     .map(([y, s]) => ({ t: toTrack(y), s }))
@@ -594,29 +672,40 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
   const out: Track[] = []
   const per = new Map<string, number>()
   const addSeed = (t: Track) => {
-    const ak = artistKey(t.artist)
+    const ak = artistCompactKey(t.artist) || artistKey(t.artist)
     if (out.some(o => o.ytId === t.ytId) || (per.get(ak) ?? 0) >= 2) return false
     per.set(ak, (per.get(ak) ?? 0) + 1)
     out.push(t)
     return true
   }
 
-  // 1. Balanced representation for user's chosen/searched artists (max 1 seed per artist, rotated daily).
-  // This lets searched artists (e.g. Bon Jovi) steer musical proximity without monopolizing the mix.
-  const dayOffset = Math.floor(Date.now() / DAY_MS)
+  // 1. Prioritize the user's chosen onboarding artists (rotated daily across all chosen artists).
+  // Fresh profiles anchor primarily on chosen artists; established profiles still reserve a majority of seeds for them.
   const customSeeds = loadArtistSeeds()
+  const customCatalog = loadArtistTracks()
   const chosenArtists = profile?.artists?.length ? profile.artists : []
   if (chosenArtists.length) {
     const rotatedArtists = chosenArtists.map((_, i) => chosenArtists[(i + dayOffset) % chosenArtists.length])
-    const maxArtistSeeds = Math.min(3, Math.max(1, Math.floor(n / 2)))
+    const maxArtistSeeds = pos.length < 4
+      ? Math.min(chosenArtists.length, n)
+      : Math.min(chosenArtists.length, Math.max(3, Math.ceil(n * 0.65)))
     let addedFromArtists = 0
     for (const artistName of rotatedArtists) {
       if (addedFromArtists >= maxArtistSeeds || out.length >= n) break
       const ak = artistKey(artistName)
-      if (!ak || per.has(ak)) continue
-      const positiveByArtist = pos.filter(x => artistKey(x.t.artist) === ak).sort((a, b) => b.s - a.s)[0]?.t
-      const catalogByArtist = TRACKS.filter(x => artistKey(x.artist) === ak && m.vote.get(x.ytId) !== 'dislike')
+      const ck = artistCompactKey(artistName)
+      const dedupKey = ck || ak
+      if (!dedupKey || per.has(dedupKey)) continue
+      const positiveByArtist = pos
+        .filter(x => (ck && sameArtistKey(artistCompactKey(x.t.artist), ck)) || artistKey(x.t.artist) === ak)
+        .sort((a, b) => b.s - a.s)[0]?.t
+      const cachedList = (customCatalog[ak] || []).filter(t => m.vote.get(t.ytId) !== 'dislike' && !isUnplayable(t.ytId))
+      const catalogByArtist = TRACKS.filter(x =>
+        ((ck && sameArtistKey(artistCompactKey(x.artist), ck)) || artistKey(x.artist) === ak) &&
+        m.vote.get(x.ytId) !== 'dislike' && !isUnplayable(x.ytId),
+      )
       const pick = positiveByArtist
+        ?? (cachedList.length ? cachedList[dayOffset % cachedList.length] : undefined)
         ?? customSeeds[ak]
         ?? (catalogByArtist.length ? catalogByArtist[dayOffset % catalogByArtist.length] : undefined)
       if (pick && m.vote.get(pick.ytId) !== 'dislike' && !isUnplayable(pick.ytId)) {
@@ -625,16 +714,14 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
     }
   }
 
-  // 2. Ensure genre diversity across the user's chosen genres (rotated daily).
-  // When the user already has rich personal taste tracks (including Spotify-imported seeds),
-  // avoid crowding out their personal tracks with generic catalog seeds.
+  // 2. Ensure genre diversity across the user's chosen genres without crowding out explicitly chosen artists.
   const chosenGenres = profile?.genres?.length ? profile.genres : []
-  const maxCatalogFallback = pos.length >= 4 ? 1 : Math.min(n, 4)
+  const maxCatalogFallback = out.length >= Math.min(n, 3) ? 0 : (pos.length >= 4 ? 1 : Math.min(n - out.length, 4))
   let catalogFallbacksUsed = 0
-  if (chosenGenres.length) {
+  if (chosenGenres.length && out.length < n) {
     const rotated = chosenGenres.map((_, i) => chosenGenres[(i + dayOffset) % chosenGenres.length])
     for (const gid of rotated) {
-      if (out.length >= Math.min(n, 5)) break
+      if (out.length >= n) break
       const positiveInGenre = pos.filter(x => x.t.genre === gid).sort((a, b) => b.s - a.s)
       if (positiveInGenre.length) {
         addSeed(positiveInGenre[0].t)
@@ -665,7 +752,11 @@ function pickSeeds(profile: Profile | null, m: ReturnType<typeof model>, n: numb
   if (out.length < Math.min(n, 4)) {
     for (const a of [...chosenArtists].sort(() => Math.random() - 0.5)) {
       const ak = artistKey(a)
-      const t = customSeeds[ak] || TRACKS.filter((x) => artistKey(x.artist) === ak).sort(() => Math.random() - 0.5)[0]
+      const ck = artistCompactKey(a)
+      const cachedList = customCatalog[ak] || []
+      const t = cachedList[0] || customSeeds[ak] || TRACKS.filter((x) =>
+        (ck && sameArtistKey(artistCompactKey(x.artist), ck)) || artistKey(x.artist) === ak,
+      ).sort(() => Math.random() - 0.5)[0]
       if (t) addSeed(t)
       if (out.length >= n) break
     }
@@ -730,7 +821,7 @@ export function blendCandidates(
   for (const c of pool.values()) {
     const y = c.t.ytId
     const key = titleKey(c.t.title, c.t.artist)
-    const aff = m.artist.get(artistKey(c.t.artist)) ?? 0
+    const aff = lookupArtistAffinity(m, c.t.artist)
     if (isUnwantedTrack(c.t.title, c.t.artist, c.t.genre, c.t.sub, y) || isDownloadRemoved(y) || isUnplayable(y) || avoid.ids.has(y) || m.recent.has(y) || m.vote.get(y) === 'dislike' || aff < -1.5) continue
     if ((m.track.get(y) ?? 0) < -0.5) continue
     if (banned.some((b) => sameSong(b, key))) continue
@@ -809,12 +900,43 @@ export function blendCandidates(
   return { tracks: out, kinds }
 }
 
-/** Full Supermix: genre-balanced seeds across the taste profile. */
+/** Full Supermix: anchored on chosen onboarding artists + validated taste + adjacent discovery. */
 export async function generateSupermix(profile: Profile | null, size = 30): Promise<Mix> {
-  await resolveMissingArtistSeeds(profile, 3)
+  const dayOffset = Math.floor(Date.now() / DAY_MS)
+  await resolveMissingArtistSeeds(profile, 6, dayOffset)
   const m = model(profile)
-  const seeds = pickSeeds(profile, m, 6)
+  const seeds = pickSeeds(profile, m, 6, dayOffset)
   const { pool, byGenre } = await candidates(seeds)
+
+  // Include direct studio tracks of chosen onboarding artists (and the seed tracks themselves,
+  // which YouTube radio excludes) so chosen artists always anchor the mix without monopolizing it.
+  if (profile?.artists?.length) {
+    const customCatalog = loadArtistTracks()
+    const customSeeds = loadArtistSeeds()
+    const addDirect = (track: Track, rank = 0.88) => {
+      if (!track?.ytId || isUnwantedTrack(track.title, track.artist, track.genre, track.sub, track.ytId) || isUnplayable(track.ytId) || isDownloadRemoved(track.ytId)) return
+      const existing = pool.get(track.ytId)
+      if (!existing) pool.set(track.ytId, { t: track, rank, votes: 1 })
+      else existing.rank = Math.max(existing.rank, rank)
+    }
+    for (const seed of seeds) addDirect(seed, 0.92)
+    for (const artistName of profile.artists) {
+      const ak = artistKey(artistName)
+      const ck = artistCompactKey(artistName)
+      const directList = [
+        ...(customCatalog[ak] || []),
+        ...(customSeeds[ak] ? [customSeeds[ak]] : []),
+        ...TRACKS.filter(t => (ck && sameArtistKey(artistCompactKey(t.artist), ck)) || artistKey(t.artist) === ak),
+      ]
+      let added = 0
+      for (const track of directList) {
+        if (added >= 5) break
+        addDirect(track, 0.9 - added * 0.03)
+        added++
+      }
+    }
+  }
+
   const { tracks, kinds } = blendCandidates(pool, m, size, { ids: new Set(), keys: [] }, [])
   const mix: Mix = { at: Date.now(), tracks: eligibleTracks(tracks), kinds, online: true, harvestedByGenre: byGenre }
   if (tracks.length >= 8) {

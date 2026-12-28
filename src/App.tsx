@@ -191,7 +191,8 @@ function DesktopPlayerWithClock({
 }
 const DESKTOP_VOLUME_KEY = 'ytm.desktopVolume'
 const OFFLINE_TARGET_SECONDS = 120 * 60
-const totalDuration = (tracks: Track[]) => tracks.reduce((seconds, track) => seconds + track.dur, 0)
+const DEFAULT_TRACK_DURATION = 210
+const totalDuration = (tracks: Track[]) => tracks.reduce((seconds, track) => seconds + (track.dur > 0 ? track.dur : DEFAULT_TRACK_DURATION), 0)
 const downloadedTracks = (library: ServerLibrary | null) => (library?.tracks || [])
   .filter(track => track.status === 'done')
   .map(track => ({ ...hitToTrack(track), dur: track.duration || knownDuration(track.id) }))
@@ -803,6 +804,7 @@ export default function App() {
   const dayPlan = useStoredRef<DailyPlan | null>('ytm.dailyPlan', null)
   const planning = useRef(false)
   const planClock = useRef(0)
+  const forceNextMix = useRef(false)
   const latest = useRef({ profile, mix, library, fb })
   latest.current = { profile, mix, library, fb }
   const [offRev, setOffRev] = useState(0)
@@ -937,22 +939,22 @@ export default function App() {
           ...track, dur: durations.get(track.ytId) || knownDuration(track.ytId, track.dur),
         }))
         if (!NATIVE) return buildPlan({ previous: preferFresh ? null : previous, events, candidates: withDurations(candidates), now })
-        const pending = withDurations(preferFresh ? [...candidates, ...(previous?.tracks || [])] : [...(previous?.tracks || []), ...candidates])
+        const pending = withDurations(
+          preferFresh
+            ? candidates
+            : [...(previous?.tracks || []), ...candidates],
+        )
         const options = { previous: null, events, now, size: 1 }
         const freshPool = pending.filter(track => !failed.has(track.ytId))
         const available = eligibleTracks(
           preferFresh
-            ? [...freshPool, ...downloads, ...pending.filter(track => failed.has(track.ytId))]
+            ? [...freshPool, ...pending.filter(track => failed.has(track.ytId)), ...downloads]
             : [...downloads, ...freshPool, ...pending.filter(track => failed.has(track.ytId))],
         )
-        const plan = buildPlan({ ...options, candidates: available })
-        if (expectedDuration(plan.tracks) >= OFFLINE_TARGET_SECONDS || available.length <= plan.tracks.length) return plan
-        const longer = buildPlan({ ...options, candidates: [...available].sort((a, b) =>
-          Number(failed.has(a.ytId)) - Number(failed.has(b.ytId)) || b.dur - a.dur) })
-        return expectedDuration(longer.tracks) > expectedDuration(plan.tracks) ? longer : plan
+        return buildPlan({ ...options, candidates: available })
       }
-      let candidates = context.mix?.tracks || []
-      let plan = makePlan(candidates, false)
+      let candidates = force ? [] : (context.mix?.tracks || [])
+      let plan = makePlan(candidates, force)
       if (force || (!NATIVE && plan.tracks.length < 25) || expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
         try {
           const generated = await generateSupermix(context.profile, 40)
@@ -960,9 +962,12 @@ export default function App() {
           absorbSupermixHarvest(generated.harvestedByGenre, context.profile)
           setGenreRev(r => r + 1)
         }
-        catch { setMixErr('Não foi possível buscar novas músicas. O intervalo e as remoções continuam sendo respeitados.') }
+        catch {
+          if (!candidates.length && context.mix?.tracks?.length) candidates = context.mix.tracks
+          setMixErr('Não foi possível buscar novas músicas. O intervalo e as remoções continuam sendo respeitados.')
+        }
         plan = makePlan(candidates, force)
-        if (NATIVE && expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
+        if (NATIVE && (plan.tracks.length < 20 || expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS)) {
           plan = makePlan([...candidates, ...buildBlock(context.profile, context.fb, 'all', plan.tracks.map(track => track.id), 40)], force)
         }
       }
@@ -991,7 +996,12 @@ export default function App() {
           await sendPlan(eligibleTracks(previous.tracks), localStorage.getItem('ytm.planPending') === '1'); localStorage.setItem('ytm.planPending', '0')
         } catch { /* Retry when reconnected. */ }
       }
-      if (!NATIVE || latest.current.library) void refreshMix()
+      const shouldForce = forceNextMix.current
+      if (shouldForce) {
+        forceNextMix.current = false
+        planClock.current = 0
+      }
+      if (shouldForce || !NATIVE || latest.current.library) void refreshMix(shouldForce)
     }
     void sync()
     const timer = setInterval(() => void refreshMix(), 1800000)
@@ -1737,7 +1747,18 @@ export default function App() {
     <div className="h-full max-w-[480px] mx-auto">
       <Onboarding
         online={online && !libraryError}
-        onDone={(p) => setProfile(p)}
+        onDone={(p) => {
+          dayPlan.current = null
+          planClock.current = 0
+          forceNextMix.current = true
+          try {
+            localStorage.removeItem('ytm.dailyPlan')
+            localStorage.removeItem('ytm.supermix')
+            localStorage.setItem('ytm.profile', JSON.stringify(p))
+          } catch { /* ignore */ }
+          setMix(null)
+          setProfile(p)
+        }}
         onOpenSpotify={() => setSpotifyImportOpen(true)}
         onImported={() => {
           dayPlan.current = null; planClock.current = 0; setMix(null)

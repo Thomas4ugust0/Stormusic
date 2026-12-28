@@ -309,3 +309,56 @@ test('repeat cooldown blocks Artist - Title official videos, VEVO channels, gene
   const cooldownOut = eligibleTracks([espressoVideo, espressoVevo, espressoGeneric, tasteVideo], now)
   assert.deepEqual(cooldownOut.map(x => x.ytId), ['KEG7b851Ric'])
 })
+
+test('onboarding artists anchor pickSeeds, match Topic/VEVO channel variants, and populate buildBlock without unchosen catalog takeover', async t => {
+  const map = new Map<string, string>()
+  const prevStorage = globalThis.localStorage
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v) },
+      removeItem: (k: string) => { map.delete(k) },
+    },
+  })
+  t.after(() => { Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage }) })
+
+  const { pickSeeds, rememberArtistSeed, rememberArtistTracks, reloadTaste } = await import('./taste.ts')
+  const { buildBlock } = await import('./supermix.ts')
+  reloadTaste()
+
+  const customArtists = ['Bon Jovi', 'AC/DC', 'Twenty One Pilots', 'Djavan', 'Radiohead']
+  customArtists.forEach((artist, i) => {
+    const t1 = makeTrack(`seed${i}track1`.padEnd(11, '0'), `${artist} Hit 1`, artist, 'yt')
+    const t2 = makeTrack(`seed${i}track2`.padEnd(11, '0'), `${artist} Hit 2`, artist, 'yt')
+    rememberArtistSeed(artist, t1)
+    rememberArtistTracks(artist, [t1, t2])
+  })
+
+  const profile = { genres: ['rock', 'pop', 'mpb'], subs: ['Clássico'], artists: customArtists }
+  const m = scoreTaste(profile, [], {}, 40_000_000_000)
+  const seeds = pickSeeds(profile, m, 6, 3)
+  assert.equal(seeds.length, 5, 'fresh profile with 5 chosen artists anchors seeds on all 5 chosen artists')
+  const seedArtists = new Set(seeds.map(s => s.artist))
+  for (const artist of customArtists) {
+    assert.ok(seedArtists.has(artist), `expected chosen artist ${artist} in Supermix seeds`)
+  }
+
+  // Topic and VEVO variants must match onboarding artist affinity
+  const pool = new Map<string, Cand>()
+  pool.set('acdc0000001', { t: makeTrack('acdc0000001', 'Back In Black', 'AC/DC - Topic', 'rock'), rank: 0.7, votes: 1 })
+  pool.set('bonj0000001', { t: makeTrack('bonj0000001', 'Livin On A Prayer', 'BonJoviVEVO', 'rock'), rank: 0.7, votes: 1 })
+  for (let i = 0; i < 8; i++) {
+    const id = `random0000${i}`.slice(0, 11)
+    pool.set(id, { t: makeTrack(id, `Random Song ${i}`, `Other Band ${i}`, 'rock'), rank: 0.8, votes: 1 })
+  }
+  const { tracks, kinds } = blendCandidates(pool, m, 10, { ids: new Set(), keys: [] }, [], undefined, () => 0.1)
+  assert.equal(kinds['acdc0000001'], 'fav', 'AC/DC - Topic must match onboarding artist AC/DC as validated comfort')
+  assert.equal(kinds['bonj0000001'], 'fav', 'BonJoviVEVO must match onboarding artist Bon Jovi as validated comfort')
+  assert.ok(tracks.slice(0, 3).some(tr => tr.ytId === 'acdc0000001' || tr.ytId === 'bonj0000001'))
+
+  // Local fallback buildBlock must surface cached custom onboarding artist tracks immediately
+  const localBlock = buildBlock(profile, { liked: [], disliked: [], played: [] }, 'all', [], 10)
+  const customInBlock = localBlock.filter(tr => customArtists.includes(tr.artist))
+  assert.ok(customInBlock.length >= 4, `expected >= 4 chosen onboarding artist tracks in local block, got ${customInBlock.length}`)
+})
