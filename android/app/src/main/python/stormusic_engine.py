@@ -1,8 +1,10 @@
+import http.client
 import json
 import math
 import os
 from pathlib import Path
 from itertools import chain, islice
+import random
 import re
 import ssl
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -22,11 +24,17 @@ DAY = 86400
 RETRY_DELAY = 5 * 60 * 1000
 UNPLAYABLE_TTL_MS = 7 * DAY * 1000
 UNPLAYABLE_LIMIT = 500
+DOWNLOAD_CONCURRENCY = 2
+DOWNLOAD_CHUNK_SIZE = 131072
+CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 AUDIO_CONTENT_TYPES = (
     "audio/mp4",
     "audio/x-m4a",
     "audio/webm",
     "audio/ogg",
+    "audio/mpeg",
+    "audio/aac",
+    "audio/opus",
     "application/octet-stream",
 )
 UNWANTED_INSTRUMENTAL_RE = re.compile(
@@ -102,9 +110,23 @@ CHAPTER_AUDIENCE_RE = re.compile(
 )
 BRACKETED_QUALIFIER_RE = re.compile(r"\(([^)]+)\)|\[([^\]]+)\]|\{([^}]+)\}")
 TRAILING_QUALIFIER_RE = re.compile(r"\s(?:[-–—|/:])\s(.+)$")
+TRAILING_SONG_NOISE_RE = re.compile(
+    r"\b(remaster(ed)?|(?:19|20)\d{2}|official|oficial|audio|video|clipe|visualizer|lyric(s)?|letra|"
+    r"legendado|edit|radio|extended|version|versao|remix|mix|acoustic|acustico|live|ao vivo|single|"
+    r"explicit|clean|deluxe|bonus|mono|stereo|demo|sped up|slowed|reverb|nightcore|8d|hd|4k|feat|ft|"
+    r"from|original|soundtrack|theme)\b"
+)
+SONG_NOISE_WORDS_RE = re.compile(
+    r"\b(feat|ft|featuring|with|remaster(ed)?|\d{4}\s+remaster|live|ao vivo|acoustic|acustico|remix|"
+    r"mix|edit|radio edit|extended|version|versao|cover|karaoke|instrumental|lyrics?|letra|legendado|"
+    r"official|oficial|video|clipe|audio|visualizer|hd|4k|sped up|slowed|reverb|nightcore|8d|mono|"
+    r"stereo|demo|deluxe|bonus track|single|explicit|clean)\b"
+)
+GENERIC_ARTISTS = {"various artists", "unknown", "desconhecido", "artista", "topic", "music"}
 DEAD_TITLE_RE = re.compile(r"^\[(deleted|private) video\]$", re.I)
 
-RESOLVE_BUDGET_PLAY_SEC = 9.0
+RESOLVE_BUDGET_PLAY_SEC = 10.0
+RESOLVE_BUDGET_DOWNLOAD_SEC = 14.0
 RESOLVE_BUDGET_PREFETCH_SEC = 5.0
 
 
@@ -205,10 +227,42 @@ def is_audience_info(info):
     return False
 
 
-def song_dedup_key(title, artist):
-    base_title = re.sub(r"[^a-z0-9]+", " ", TRAILING_QUALIFIER_RE.sub(" ", BRACKETED_QUALIFIER_RE.sub(" ", normalize_text(title)))).strip()
-    base_artist = re.sub(r"[^a-z0-9]+", " ", re.split(r",|&| feat\.?| ft\.?", normalize_text(artist))[0]).strip()
-    return f"{base_artist}::{base_title}" if base_title and base_artist else ""
+def compact_artist_key(artist):
+    cleaned = clean_channel_artist(artist)
+    norm = normalize_text(cleaned)
+    if not norm or norm in GENERIC_ARTISTS:
+        return ""
+    primary = re.split(r",|&| x | e | feat\.?| ft\.?", norm)[0]
+    compact = re.sub(r"[^a-z0-9]+", "", primary)
+    return "" if compact in ("variousartists", "unknown", "desconhecido", "artista", "topic", "music") else compact
+
+
+def song_dedup_key(title, artist=""):
+    norm_title = normalize_text(title)
+    if not norm_title:
+        return ""
+    compact_artist = compact_artist_key(artist)
+    stripped = BRACKETED_QUALIFIER_RE.sub(" ", norm_title).strip()
+    sep = ARTIST_SEPARATOR_RE.match(stripped)
+    if sep:
+        left_compact = compact_artist_key(sep.group(1))
+        right = sep.group(2).strip()
+        if compact_artist and left_compact and (
+            left_compact == compact_artist
+            or (len(left_compact) >= 4 and (left_compact in compact_artist or compact_artist in left_compact))
+        ):
+            stripped = right
+        elif TRAILING_SONG_NOISE_RE.search(right):
+            stripped = sep.group(1).strip()
+    trailing = TRAILING_QUALIFIER_RE.search(stripped)
+    if trailing and TRAILING_SONG_NOISE_RE.search(trailing.group(1)):
+        stripped = stripped[:trailing.start()].strip()
+    stripped = re.sub(r"\b(?:feat|ft)\.?\s.*$", " ", stripped)
+    stripped = SONG_NOISE_WORDS_RE.sub(" ", stripped)
+    base_title = re.sub(r"[^a-z0-9]+", " ", stripped).strip()
+    if not base_title:
+        return ""
+    return f"{compact_artist}::{base_title}" if compact_artist else f"::{base_title}"
 
 
 class Quiet:
@@ -336,23 +390,41 @@ def extract_artist_and_title(raw_title, raw_artists=None, raw_channel=""):
         artist = raw_artists.strip()
     if not artist:
         artist = clean_channel_artist(raw_channel)
-    if not artist or normalize_text(artist) in ("various artists", "unknown", "desconhecido", "topic", "music"):
-        sep = ARTIST_SEPARATOR_RE.match(title)
+    sep = ARTIST_SEPARATOR_RE.match(title)
+    if not artist or normalize_text(artist) in GENERIC_ARTISTS:
         if sep:
             cand_artist = sep.group(1).strip()
             cand_title = sep.group(2).strip()
             if cand_artist and cand_title:
                 artist = cand_artist
                 title = cand_title
+    elif sep:
+        left_compact = compact_artist_key(sep.group(1))
+        artist_compact = compact_artist_key(artist)
+        cand_title = sep.group(2).strip()
+        if cand_title and left_compact and artist_compact and (
+            left_compact == artist_compact
+            or (len(left_compact) >= 4 and (left_compact in artist_compact or artist_compact in left_compact))
+        ):
+            title = cand_title
     return artist, title
 
 
+_SSL_LOCK = RLock()
+_CACHED_SSL_CONTEXT = None
+
+
 def _ssl_context():
-    try:
-        import certifi
-        return ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        return ssl.create_default_context()
+    global _CACHED_SSL_CONTEXT
+    if _CACHED_SSL_CONTEXT is None:
+        with _SSL_LOCK:
+            if _CACHED_SSL_CONTEXT is None:
+                try:
+                    import certifi
+                    _CACHED_SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+                except ImportError:
+                    _CACHED_SSL_CONTEXT = ssl.create_default_context()
+    return _CACHED_SSL_CONTEXT
 
 
 def ytm_innertube_search(query, params):
@@ -619,12 +691,12 @@ def fetch_spotify_public_playlist(value):
     return result
 
 
-def open_audio(source):
-    import certifi
-
-    context = ssl.create_default_context(cafile=certifi.where())
-    return build_opener(HTTPSHandler(context=context), AudioRedirect()).open(
-        Request(source["url"], headers=source["headers"]), timeout=15)
+def open_audio(source, offset=0):
+    headers = dict(source.get("headers") or {})
+    # YouTube's googlevideo CDN throttles non-ranged GETs to ~30 KB/s; sending a byte Range unlocks full speed and resume.
+    headers["Range"] = f"bytes={max(0, int(offset))}-"
+    return build_opener(HTTPSHandler(context=_ssl_context()), AudioRedirect()).open(
+        Request(source["url"], headers=headers), timeout=20)
 
 
 class Engine:
@@ -639,12 +711,14 @@ class Engine:
         self.tracks = {}
         self.removed = set()
         self.retired = {}
+        self.retired_songs = {}
         self.unplayable = {}
         self.repeat_days = 1
         self.plan = []
         self.last_run = 0
         self.run_status = ""
         self.current = None
+        self.active_downloads = set()
         self.running = False
         self.cache = {}
         if self.state_path.exists():
@@ -652,6 +726,12 @@ class Engine:
             self.tracks = state["tracks"]
             self.removed = set(state["removed"])
             self.retired = state.get("retired", {})
+            raw_retired_songs = state.get("retiredSongs") or {}
+            if isinstance(raw_retired_songs, dict):
+                self.retired_songs = {
+                    key: at for key, at in raw_retired_songs.items()
+                    if isinstance(key, str) and key and isinstance(at, (int, float))
+                }
             now = milliseconds()
             raw_unplayable = state.get("unplayableV2") or {}
             if isinstance(raw_unplayable, dict):
@@ -729,7 +809,8 @@ class Engine:
     def save(self):
         draft = self.state_path.with_suffix(".tmp")
         draft.write_text(json.dumps(dict(tracks=self.tracks, removed=sorted(self.removed), plan=self.plan,
-                                         retired=self.retired, unplayableV2=self.unplayable, repeatDays=self.repeat_days,
+                                         retired=self.retired, retiredSongs=self.retired_songs,
+                                         unplayableV2=self.unplayable, repeatDays=self.repeat_days,
                                          lastRunAt=self.last_run, lastRunStatus=self.run_status)), encoding="utf-8")
         os.replace(draft, self.state_path)
 
@@ -791,7 +872,7 @@ class Engine:
             except (DownloadError, ExtractorError) as failure:
                 raise self._map_extract_error(failure) from failure
 
-    def resolve(self, ident, refresh=False, local_only=False, fast_only=False):
+    def resolve(self, ident, refresh=False, local_only=False, fast_only=False, skip_fast=False, for_download=False):
         if not valid_id(ident):
             raise EngineError("ID inválido.", 400)
         with self.lock:
@@ -816,16 +897,17 @@ class Engine:
         if pending is not None:
             return pending.result()
         try:
-            # Order fastest innertube JSON clients first; keep slow webpage+JS fallback last.
+            # Keep fast visionos first (even on refresh when re-signing an expired URL),
+            # fall back directly to full default extraction before legacy clients.
             if fast_only:
                 strategies = [(True, None), (False, "android_vr")]
                 budget = RESOLVE_BUDGET_PREFETCH_SEC
-            elif refresh:
-                strategies = [(False, "android_vr"), (False, "tv"), (False, None)]
-                budget = RESOLVE_BUDGET_PLAY_SEC
+            elif skip_fast:
+                strategies = [(False, None), (False, "android_vr"), (False, "tv")]
+                budget = RESOLVE_BUDGET_DOWNLOAD_SEC if for_download else RESOLVE_BUDGET_PLAY_SEC
             else:
-                strategies = [(True, None), (False, "android_vr"), (False, "tv"), (False, None)]
-                budget = RESOLVE_BUDGET_PLAY_SEC
+                strategies = [(True, None), (False, None), (False, "android_vr"), (False, "tv")]
+                budget = RESOLVE_BUDGET_DOWNLOAD_SEC if for_download else RESOLVE_BUDGET_PLAY_SEC
             deadline = time.monotonic() + budget
             result = None
             last_error = None
@@ -898,6 +980,7 @@ class Engine:
             info.get("channel") or info.get("uploader") or "",
         )
         return dict(url=url, ext="webm" if info.get("ext") == "webm" else "m4a",
+                    client="visionos" if fast else (client or "default"),
                     loudnessDb=source_loudness(info.get("stormusic_loudness_db")), duration=positive_number(info.get("duration")), source="Motor Android",
                     artist=resolved_artist or None, title=resolved_title or None,
                     headers=dict(info.get("http_headers", {})), expires=(int(expires) if expires.isdecimal() else time.time() + 600) - 60)
@@ -1027,15 +1110,33 @@ class Engine:
             now = milliseconds()
             self._prune_unplayable(now)
             self.retired = {ident: at for ident, at in self.retired.items() if at > now - 10 * DAY * 1000}
+            self.retired_songs = {key: at for key, at in self.retired_songs.items() if at > now - 10 * DAY * 1000}
             cutoff = now - self.repeat_days * DAY * 1000
-            incoming = {track["id"]: self.metadata(track) for track in raw
-                        if track["id"] not in self.removed
-                        and not self.is_unplayable(track["id"])
-                        and not is_likely_live_or_audience(text(track.get("title")), text(track.get("artist")), text(track.get("album")))
-                        and (self.repeat_days == 0 or self.retired.get(track["id"], 0) <= cutoff)}
+            incoming = {}
+            seen_songs = set()
+            for track in raw:
+                ident = track["id"]
+                if ident in incoming or ident in self.removed or self.is_unplayable(ident):
+                    continue
+                t_title = text(track.get("title"))
+                t_artist = text(track.get("artist"))
+                t_album = text(track.get("album"))
+                if is_likely_live_or_audience(t_title, t_artist, t_album):
+                    continue
+                if self.repeat_days > 0 and self.retired.get(ident, 0) > cutoff:
+                    continue
+                skey = song_dedup_key(t_title, t_artist)
+                if skey:
+                    if self.repeat_days > 0 and self.retired_songs.get(skey, 0) > cutoff:
+                        continue
+                    if skey in seen_songs:
+                        continue
+                    seen_songs.add(skey)
+                incoming[ident] = self.metadata(track)
             self.plan = list(incoming)
             for ident in list(self.tracks):
-                if ident != self.current and ident not in incoming and self.tracks[ident]["status"] != "done":
+                if (ident != self.current and ident not in self.active_downloads
+                        and ident not in incoming and self.tracks[ident]["status"] != "done"):
                     del self.tracks[ident]
             for ident, track in incoming.items():
                 if ident not in self.tracks:
@@ -1052,12 +1153,16 @@ class Engine:
 
     def retire_download(self, ident, at):
         with self.lock:
-            if ident not in self.tracks:
+            track = self.tracks.get(ident)
+            if track is None:
                 return
+            skey = song_dedup_key(track.get("title", ""), track.get("artist", ""))
             self.audio_path(ident).unlink(missing_ok=True)
             self.tracks.pop(ident)
             self.plan = [item for item in self.plan if item != ident]
             self.retired[ident] = at
+            if skey:
+                self.retired_songs[skey] = at
             self.save()
 
     def delete(self, ident):
@@ -1068,6 +1173,15 @@ class Engine:
             self.cache.pop(ident, None)
             self.plan = [item for item in self.plan if item != ident]
             self.save()
+
+    def _active_current_id(self):
+        # Prefer showing an actively downloading track with live progress over a resolving one.
+        downloading = [ident for ident in self.active_downloads if self.tracks.get(ident, {}).get("status") == "downloading"]
+        if downloading:
+            return downloading[0]
+        if self.active_downloads:
+            return next(iter(self.active_downloads))
+        return self.current
 
     def snapshot(self):
         with self.lock:
@@ -1080,7 +1194,7 @@ class Engine:
                                      failed=sum(track["status"] == "failed" for track in tracks),
                                      bytes=sum(track["bytes"] for track in done),
                                      minutes=sum(track["duration"] for track in done) / 60,
-                                     etaSec=None, running=self.running, currentId=self.current,
+                                     etaSec=None, running=self.running, currentId=self._active_current_id(),
                                      nextRunAt=0, windowEndAt=0,
                                      lastRunAt=self.last_run, lastRunStatus=self.run_status, pauseUntil=0))
 
@@ -1091,7 +1205,7 @@ class Engine:
 
     def start(self, retry_failed=True):
         with self.lock:
-            if self.running or not any(self.pending(self.tracks[ident], retry_failed) for ident in self.plan):
+            if self.running or not any(ident in self.tracks and self.pending(self.tracks[ident], retry_failed) for ident in self.plan):
                 return
             self.running = True
             Thread(target=self.run_queue, args=(retry_failed,), daemon=True).start()
@@ -1099,19 +1213,29 @@ class Engine:
     def run_queue(self, retry_failed):
         failed = 0
         attempted = set()
-        try:
-            while True:
-                with self.lock:
-                    ident = next((ident for ident in self.plan if ident not in attempted
-                                  and self.pending(self.tracks[ident], retry_failed)), None)
-                    if ident is None:
-                        self.finish_run(failed)
-                        return
+
+        def claim_next():
+            with self.lock:
+                for ident in list(self.plan):
+                    track = self.tracks.get(ident)
+                    if track is None or ident in attempted or ident in self.active_downloads:
+                        continue
+                    if not self.pending(track, retry_failed):
+                        continue
                     attempted.add(ident)
-                    track = self.tracks[ident]
+                    self.active_downloads.add(ident)
                     self.current = ident
                     track.update(status="resolving", bytes=0, percent=0, total=0,
                                  error=None, attempts=track["attempts"] + 1)
+                    return ident, track
+                return None, None
+
+        def worker():
+            nonlocal failed
+            while True:
+                ident, track = claim_next()
+                if ident is None:
+                    return
                 try:
                     self.download(ident, track)
                 except TrackUnavailable:
@@ -1123,14 +1247,34 @@ class Engine:
                             failed += 1
                             error = str(failure) if isinstance(failure, EngineError) else "Download interrompido. Tente de novo."
                             track.update(status="failed", error=error, bytes=0, updatedAt=milliseconds())
-        except BaseException:
+                finally:
+                    with self.lock:
+                        self.active_downloads.discard(ident)
+                        if self.current == ident:
+                            self.current = next(iter(self.active_downloads), None)
+
+        try:
+            with self.lock:
+                pending_count = sum(
+                    1 for ident in self.plan
+                    if ident in self.tracks and self.pending(self.tracks[ident], retry_failed)
+                )
+            workers = min(DOWNLOAD_CONCURRENCY, max(1, pending_count))
+            if workers <= 1:
+                worker()
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(worker) for _ in range(workers)]
+                    for fut in futures:
+                        fut.result()
+        finally:
             with self.lock:
                 self.finish_run(failed)
-            raise
 
     def finish_run(self, failed):
         self.running = False
         self.current = None
+        self.active_downloads.clear()
         self.last_run = milliseconds()
         self.run_status = f"{failed} download(s) com falha." if failed else "Downloads atualizados."
         self.save()
@@ -1140,61 +1284,137 @@ class Engine:
             with self.lock:
                 track = self.tracks[ident]
         partial = self.directory / (ident + ".part")
-        for attempt in range(2):
-            source = self.resolve(ident, refresh=(attempt > 0 or track.get("attempts", 0) > 1))
-            count = 0
-            try:
-                with open_audio(source) as response:
-                    length = int(response.headers.get("Content-Length", "0"))
-                    if (response.status != 200 or not audio_url(response.url) or
-                            response.headers.get_content_type() not in AUDIO_CONTENT_TYPES or
-                            not 0 < length <= FILE_LIMIT):
-                        raise EngineError("A fonte não retornou um arquivo de áudio completo compatível.")
-                    with partial.open("wb") as output:
-                        while chunk := response.read(65536):
-                            count += len(chunk)
-                            if count > length:
-                                raise EngineError("Tamanho do áudio inválido.")
-                            with self.lock:
-                                if self.tracks.get(ident) is not track:
-                                    return
-                                track.update(status="downloading", bytes=count, total=length, percent=count * 100 // length)
-                            output.write(chunk)
-                        if count != length:
-                            raise EngineError("Download incompleto.")
-                        output.flush()
-                        os.fsync(output.fileno())
-                with self.lock:
-                    if self.tracks.get(ident) is not track:
-                        return
-                    done = sorted((item for item in self.tracks.values() if item["status"] == "done"),
-                                  key=lambda item: item["updatedAt"])
-                    used = sum(item["bytes"] for item in done)
-                    obsolete = [item for item in done if item["id"] not in self.plan]
-                    while len(done) >= TRACK_LIMIT or used + count > TOTAL_LIMIT:
-                        if not obsolete:
-                            raise EngineError("Limite de armazenamento de áudio atingido.")
-                        victim = obsolete.pop(0)
-                        self.audio_path(victim["id"]).unlink(missing_ok=True)
-                        done.remove(victim)
-                        used -= victim["bytes"]
-                        del self.tracks[victim["id"]]
-                    os.replace(partial, self.directory / (ident + "." + source["ext"]))
-                    track.update(status="done", ext=source["ext"], loudnessDb=source["loudnessDb"], bytes=count, total=count, percent=100, updatedAt=milliseconds(),
-                                 duration=source["duration"] or track["duration"])
-                    self.save()
-                return
-            except HTTPError as failure:
-                partial.unlink(missing_ok=True)
-                if attempt == 0 and failure.code in (403, 410):
+        partial.unlink(missing_ok=True)
+        offset = 0
+        expected_total = 0
+        source = None
+        skip_fast = False
+        completed = False
+        try:
+            for attempt in range(3):
+                need_refresh = source is None or attempt > 0
+                if source is None:
+                    source = self.resolve(ident, refresh=(track.get("attempts", 0) > 1), skip_fast=skip_fast, for_download=True)
+                elif need_refresh and offset == 0:
+                    source = self.resolve(ident, refresh=True, skip_fast=skip_fast, for_download=True)
+                if "file" in source:
+                    completed = True
+                    return
+                received_this_attempt = 0
+                try:
+                    with open_audio(source, offset) as response:
+                        status = response.status
+                        content_type = response.headers.get_content_type()
+                        if not audio_url(response.url) or content_type not in AUDIO_CONTENT_TYPES:
+                            raise EngineError("A fonte não retornou um arquivo de áudio completo compatível.")
+                        if status == 206:
+                            match = CONTENT_RANGE_RE.match(response.headers.get("Content-Range", "").strip())
+                            if not match:
+                                raise EngineError("A fonte não retornou um arquivo de áudio completo compatível.")
+                            start, end, length = int(match.group(1)), int(match.group(2)), int(match.group(3))
+                            if start != offset or end + 1 != length or not 0 < length <= FILE_LIMIT:
+                                raise EngineError("A fonte não retornou um arquivo de áudio completo compatível.")
+                            cl = int(response.headers.get("Content-Length", "0") or "0")
+                            if cl and cl != length - offset:
+                                raise EngineError("A fonte não retornou um arquivo de áudio completo compatível.")
+                        elif status == 200:
+                            length = int(response.headers.get("Content-Length", "0") or "0")
+                            if not 0 < length <= FILE_LIMIT:
+                                raise EngineError("A fonte não retornou um arquivo de áudio completo compatível.")
+                            offset = 0
+                        else:
+                            raise EngineError("A fonte não retornou um arquivo de áudio completo compatível.")
+
+                        if expected_total and expected_total != length:
+                            offset = 0
+                            expected_total = length
+                            partial.unlink(missing_ok=True)
+                            if status == 206:
+                                source = self.resolve(ident, refresh=True, skip_fast=skip_fast, for_download=True)
+                                continue
+                        else:
+                            expected_total = length
+
+                        count = offset
+                        last_report = 0.0
+                        mode = "ab" if offset > 0 else "wb"
+                        with partial.open(mode) as output:
+                            while chunk := response.read(DOWNLOAD_CHUNK_SIZE):
+                                count += len(chunk)
+                                received_this_attempt += len(chunk)
+                                if count > length:
+                                    raise EngineError("Tamanho do áudio inválido.")
+                                output.write(chunk)
+                                now_m = time.monotonic()
+                                if now_m - last_report >= 0.15 or count == length:
+                                    last_report = now_m
+                                    with self.lock:
+                                        if self.tracks.get(ident) is not track:
+                                            return
+                                        track.update(status="downloading", bytes=count, total=length, percent=count * 100 // length)
+                            if count != length:
+                                output.flush()
+                                offset = count
+                                if status == 206 and attempt < 2:
+                                    if received_this_attempt == 0:
+                                        with self.lock:
+                                            self.cache.pop(ident, None)
+                                        source = None
+                                    continue
+                                raise EngineError("Download incompleto.")
+                            output.flush()
+                            os.fsync(output.fileno())
+
                     with self.lock:
-                        self.cache.pop(ident, None)
-                    continue
-                raise EngineError("A fonte recusou o download temporariamente.") from failure
-            except URLError as failure:
-                partial.unlink(missing_ok=True)
-                raise NetworkError("Conexão interrompida durante o download.") from failure
-            finally:
+                        if self.tracks.get(ident) is not track:
+                            return
+                        done = sorted((item for item in self.tracks.values() if item["status"] == "done"),
+                                      key=lambda item: item["updatedAt"])
+                        used = sum(item["bytes"] for item in done)
+                        obsolete = [item for item in done if item["id"] not in self.plan]
+                        while len(done) >= TRACK_LIMIT or used + count > TOTAL_LIMIT:
+                            if not obsolete:
+                                raise EngineError("Limite de armazenamento de áudio atingido.")
+                            victim = obsolete.pop(0)
+                            self.audio_path(victim["id"]).unlink(missing_ok=True)
+                            done.remove(victim)
+                            used -= victim["bytes"]
+                            del self.tracks[victim["id"]]
+                        os.replace(partial, self.directory / (ident + "." + source["ext"]))
+                        completed = True
+                        track.update(status="done", ext=source["ext"], loudnessDb=source["loudnessDb"], bytes=count, total=count, percent=100, updatedAt=milliseconds(),
+                                     duration=source["duration"] or track["duration"])
+                        self.save()
+                    return
+                except HTTPError as failure:
+                    code = failure.code
+                    if code == 416:
+                        offset = 0
+                        expected_total = 0
+                        partial.unlink(missing_ok=True)
+                    if attempt < 2 and code in (403, 410, 416, 429, 500, 502, 503, 504):
+                        with self.lock:
+                            self.cache.pop(ident, None)
+                        if code == 403 and offset == 0 and source and source.get("client") == "visionos":
+                            skip_fast = True
+                        if code in (429, 500, 502, 503, 504):
+                            time.sleep(0.6 * (attempt + 1) + random.uniform(0.1, 0.4))
+                        source = None
+                        continue
+                    raise EngineError("A fonte recusou o download temporariamente.") from failure
+                except (URLError, TimeoutError, http.client.HTTPException, OSError) as failure:
+                    if partial.exists():
+                        offset = partial.stat().st_size
+                    if attempt < 2:
+                        if received_this_attempt == 0:
+                            with self.lock:
+                                self.cache.pop(ident, None)
+                            source = None
+                        time.sleep(0.4 * (attempt + 1))
+                        continue
+                    raise NetworkError("Conexão interrompida durante o download.") from failure
+        finally:
+            if not completed:
                 partial.unlink(missing_ok=True)
 
     def prefetch(self, ids):

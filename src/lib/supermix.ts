@@ -1,4 +1,4 @@
-import { artistKey, eligibleTracks } from './taste'
+import { artistKey, eligibleTracks, isSameTrackSong } from './taste'
 import { TRACKS, type Track, type Mood } from './data'
 import { loadSpotifyTaste } from './spotifyImport'
 
@@ -45,8 +45,10 @@ export function buildBlock(p: Profile, f: Feedback, mood: Mood | 'all', exclude:
   const takeDifferentArtist = (list: Track[]) => {
     if (!list.length) return undefined
     const prev = out.length ? artistKey(out[out.length - 1].artist) : ''
-    const idx = list.findIndex(t => artistKey(t.artist) !== prev)
-    return list.splice(idx >= 0 ? idx : 0, 1)[0]
+    const idx = list.findIndex(t => artistKey(t.artist) !== prev && !out.some(existing => isSameTrackSong(existing, t)))
+    if (idx >= 0) return list.splice(idx, 1)[0]
+    const nonDup = list.findIndex(t => !out.some(existing => isSameTrackSong(existing, t)))
+    return nonDup >= 0 ? list.splice(nonDup, 1)[0] : undefined
   }
 
   while (out.length < size && (known.length || disc.length)) {

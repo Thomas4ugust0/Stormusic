@@ -52,6 +52,7 @@ export class NativePlayer {
   ignoreRepeatNext = false
   feedbackRevision = 0
   feedbackSignature = ''
+  policySignature = ''
   received = 0
   mutation = 0
   pollGeneration = 0
@@ -116,6 +117,14 @@ export class NativePlayer {
       this.repeatDays = days
       void this.command({ type: 'queue', tracks, selected, expected: selected, preserve: true, repeatDays: getRepeatDays() })
     }
+  }
+  syncPolicy(days: number, recent: { id: string; at: number; title: string; artist: string }[]) {
+    const normalized = Math.max(0, Math.min(10, Math.floor(days)))
+    const signature = `${normalized}|${recent.map(item => `${item.id}:${item.at}`).join(',')}`
+    if (signature === this.policySignature) return
+    this.policySignature = signature
+    this.repeatDays = normalized
+    void this.command({ type: 'syncPolicy', repeatDays: normalized, recent })
   }
   syncFeedback(votes: NativeVote[]) {
     const signature = JSON.stringify(votes.map(vote => [vote.track.ytId, vote.kind]).sort())

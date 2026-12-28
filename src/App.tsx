@@ -12,7 +12,7 @@ import {
   isPermanentTrackFailure,
   markUnplayableBatch,
 } from './lib/listeningPolicy'
-import { eligibleTracks, markPlayed, reloadTaste } from './lib/taste'
+import { eligibleTracks, markPlayed, recentPlayedSummary, reloadTaste } from './lib/taste'
 import Downloads from './components/Downloads'
 import Lyrics from './components/Lyrics'
 import WaveformProgress from './components/WaveformProgress'
@@ -971,13 +971,13 @@ export default function App() {
   }
   const playRadio = (t: Track) => {
     if (!online || libraryError) { flash('Busca e rádio indisponíveis. Use as faixas baixadas.'); return }
-    const backup = eligibleTracks([...hits.filter(h => h.ytId !== t.ytId), ...preview.slice(0, 6)])
+    const backup = eligibleTracks([...hits.filter(h => h.ytId !== t.ytId), ...preview.slice(0, 6)], Date.now(), [t])
     const initial = [t, ...backup.filter(x => x.ytId !== t.ytId).slice(0, 4)]
     if (!startMix(initial, 0)) return
     radioSeed.current = t
     flash('Rádio: ' + t.title)
     void radioFrom(t, []).then(result => {
-      const radioTail = eligibleTracks(result.tracks).filter(x => x.ytId !== t.ytId)
+      const radioTail = eligibleTracks(result.tracks, Date.now(), [t]).filter(x => x.ytId !== t.ytId)
       if (!radioTail.length) return
       setQueue(current => {
         if (!current.length || current[0]?.ytId !== t.ytId) return current
@@ -1069,7 +1069,7 @@ export default function App() {
     if (!profile || !queue.length || idx + 4 < queue.length) return
     if (!online || libraryError) {
       if (NATIVE) return
-      const pool = eligibleTracks(preview).filter(t => !queue.some(q => q.ytId === t.ytId))
+      const pool = eligibleTracks(preview, Date.now(), queue).filter(t => !queue.some(q => q.ytId === t.ytId))
       if (pool.length) setQueue(qq => [...qq, ...pool])
       return
     }
@@ -1084,7 +1084,7 @@ export default function App() {
       .catch(() => buildBlock(profile, fb, mood, snapshot.slice(-15).map((t) => t.id)))
       .then(add => {
         if (!active) return
-        const tail = eligibleTracks(add).filter(t => !snapshot.some(x => x.ytId === t.ytId))
+        const tail = eligibleTracks(add, Date.now(), snapshot).filter(t => !snapshot.some(x => x.ytId === t.ytId))
         if (tail.length) setQueue(current => current === snapshot ? [...current, ...tail] : current)
       })
     return () => { active = false }
@@ -1134,7 +1134,7 @@ export default function App() {
   useEffect(() => {
     if (cur && isDownloadRemoved(cur.ytId)) { next(); return }
     setQueue(current => {
-      const head = current.slice(0, idx + 1), tail = eligibleTracks(current.slice(idx + 1))
+      const head = current.slice(0, idx + 1), tail = eligibleTracks(current.slice(idx + 1), Date.now(), head)
       return tail.length === current.length - head.length ? current : [...head, ...tail]
     })
   }, [tasteRev, repeatDays, offRev, library])
@@ -1176,7 +1176,7 @@ export default function App() {
               ? extend(seed, activeProfile).then(r => r.tracks).catch(() => buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
               : Promise.resolve(buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
             void nextTracks.then(added => {
-              const tail = eligibleTracks(added).filter(t => !seed.some(x => x.ytId === t.ytId))
+              const tail = eligibleTracks(added, Date.now(), seed).filter(t => !seed.some(x => x.ytId === t.ytId))
               if (tail.length && player.current instanceof NativePlayer) {
                 setQueue(tail); setIdx(0)
                 void player.current.command({ type: 'queue', tracks: tail, selected: tail[0].ytId, play: true, repeatDays: getRepeatDays() })
@@ -1292,6 +1292,11 @@ export default function App() {
     saveAudioSettings(settings); setAudioSettings(settings)
     player.current?.setAudioSettings(settings)
   }
+  useEffect(() => {
+    if (player.current instanceof NativePlayer) {
+      player.current.syncPolicy(repeatDays, recentPlayedSummary(Date.now(), repeatDays))
+    }
+  }, [repeatDays, tasteRev])
   useEffect(() => {
     if (player.current instanceof NativePlayer) player.current.setQueue(queue, cur?.ytId)
   }, [queue, idx, repeatDays])
@@ -2785,31 +2790,31 @@ export default function App() {
                 <button
                   aria-label="Não gostei"
                   onClick={(e) => { e.stopPropagation(); react('dislike') }}
-                  className="pressable grid h-8 w-8 place-items-center rounded-full text-white/75 hover:bg-white/10 hover:text-white"
+                  className="pressable grid h-10 w-10 place-items-center rounded-full text-white/85 hover:bg-white/10 hover:text-white"
                 >
-                  <ThumbDownIcon size={17} />
+                  <ThumbDownIcon size={22} />
                 </button>
                 <button
                   aria-label={isLiked(cur.ytId) ? 'Remover curtida' : 'Gostei'}
                   aria-pressed={isLiked(cur.ytId)}
                   onClick={(e) => { e.stopPropagation(); react('like') }}
-                  className={`pressable grid h-8 w-8 place-items-center rounded-full hover:bg-white/10 ${isLiked(cur.ytId) ? 'text-[#ff4e6b]' : 'text-white/75 hover:text-white'}`}
+                  className={`pressable grid h-10 w-10 place-items-center rounded-full hover:bg-white/10 ${isLiked(cur.ytId) ? 'text-[#ff4e6b]' : 'text-white/85 hover:text-white'}`}
                 >
-                  <ThumbUpIcon size={17} filled={isLiked(cur.ytId)} />
+                  <ThumbUpIcon size={22} filled={isLiked(cur.ytId)} />
                 </button>
                 <button
                   aria-label={playRequested ? 'Pausar' : 'Reproduzir'}
                   onClick={(e) => { e.stopPropagation(); togglePlay() }}
-                  className="pressable mx-0.5 grid h-9 w-9 place-items-center rounded-full bg-white text-[#0a0a0c]"
+                  className="pressable mx-0.5 grid h-10 w-10 place-items-center rounded-full bg-white text-[#0a0a0c]"
                 >
-                  {playRequested ? <PauseIcon size={18} /> : <PlayIcon size={18} className="ml-0.5" />}
+                  {playRequested ? <PauseIcon size={19} /> : <PlayIcon size={19} className="ml-0.5" />}
                 </button>
                 <button
                   aria-label="Próxima faixa"
                   onClick={(e) => { e.stopPropagation(); next() }}
-                  className="pressable grid h-8 w-8 place-items-center rounded-full text-white/85 hover:bg-white/10"
+                  className="pressable grid h-9 w-9 place-items-center rounded-full text-white/85 hover:bg-white/10"
                 >
-                  <NextIcon size={18} />
+                  <NextIcon size={19} />
                 </button>
               </div>
             </div>
@@ -2939,28 +2944,28 @@ export default function App() {
                   type="button"
                   onClick={() => setAddToPlaylistTrack(cur)}
                   aria-label="Salvar na playlist"
-                  className="pressable grid h-10 w-10 place-items-center rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-white/85"
+                  className="pressable grid h-11 w-11 place-items-center rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-white/85"
                 >
-                  <PlaylistAddIcon size={19} />
+                  <PlaylistAddIcon size={20} />
                 </button>
                 <button
                   onClick={() => react('dislike')}
                   aria-label="Não gostei"
-                  className="pressable grid h-10 w-10 place-items-center rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-white/80"
+                  className="pressable grid h-11 w-11 place-items-center rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-white/85"
                 >
-                  <ThumbDownIcon size={19} />
+                  <ThumbDownIcon size={22} />
                 </button>
                 <button
                   onClick={() => react('like')}
                   aria-label={isLiked(cur.ytId) ? 'Remover curtida' : 'Gostei'}
                   aria-pressed={isLiked(cur.ytId)}
-                  className={`pressable grid h-10 w-10 place-items-center rounded-full transition-colors ${
+                  className={`pressable grid h-11 w-11 place-items-center rounded-full transition-colors ${
                     isLiked(cur.ytId)
                       ? 'bg-[#ff4e6b]/20 text-[#ff4e6b]'
                       : 'bg-white/[0.08] hover:bg-white/[0.15] text-white/85'
                   }`}
                 >
-                  <ThumbUpIcon size={19} filled={isLiked(cur.ytId)} />
+                  <ThumbUpIcon size={22} filled={isLiked(cur.ytId)} />
                 </button>
               </div>
             </div>

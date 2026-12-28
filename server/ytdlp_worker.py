@@ -221,9 +221,9 @@ with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink), contextlib
             if not isinstance(request_id, int) or not isinstance(video, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video):
                 raise ValueError('invalid_input')
             fast = request.get('fast') is True
-            # Try fastest innertube clients first; leave slow web+JS default client last.
-            modes = ['fast'] if fast else ['android_vr', 'tv', 'default']
-            deadline = time.monotonic() + (5.5 if fast else 10.0)
+            # Try fast visionos first; on fallback go straight to full default extractor before legacy clients.
+            modes = ['fast'] if fast else ['default', 'android_vr', 'tv']
+            deadline = time.monotonic() + (5.5 if fast else 12.0)
             info = None
             last_code = 'extractor_outdated'
             for idx, mode in enumerate(modes):

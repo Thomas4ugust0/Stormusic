@@ -1,5 +1,10 @@
 # Notas da versão — Stormusic
 
+## [1.4.5] — Downloads muito mais rápidos, anti-repetição corrigido e botões de curtir maiores
+- **Downloads acelerados e estáveis:** envio automático de `Range` HTTP para evitar o limite de ~30 KB/s do YouTube, downloads simultâneos em paralelo (2 faixas por vez), retomada automática de arquivos parciais em quedas de rede e cascata de extração corrigida para eliminar falhas repetidas em retentativas.
+- **Anti-repetição corrigido em todas as camadas:** resolvido o bug que permitia tocar duas versões da mesma música seguidas (como `"Espresso"` e `"Sabrina Carpenter - Espresso (Official Video)"`), sincronização imediata do intervalo de não repetição e do histórico entre a interface e o serviço Android, além de poda automática em tempo real de duplicatas na fila e nas baixadas offline.
+- **Botões de Gostei e Não gostei maiores:** ícones e áreas de toque ampliados no miniplayer flutuante e no player em tela cheia para facilitar o uso com uma mão.
+
 ## [1.4.4] — Migração do Spotify, Playlists completas, busca de artistas e anti-repetição reforçado
 - Migração completa do Spotify: importe o pacote oficial ("Baixe seus dados" em .zip ou .json, Dados da conta e Histórico ampliado) para calibrar recomendações do Supermix com o seu gosto e mesclar sua biblioteca direto nas Curtidas, ou traga playlists públicas instantaneamente por link (`open.spotify.com/playlist/...`).
 - Nova aba dedicada **Playlists** no lugar de Amostras: concentra Supermix, Músicas baixadas, Curtidas, playlists criadas e playlists migradas do Spotify, com busca integrada dentro da própria playlist para adicionar músicas com um toque.

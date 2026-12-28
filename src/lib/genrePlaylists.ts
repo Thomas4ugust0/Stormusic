@@ -92,7 +92,7 @@ function mergeAndRank(
     if (t.dur > 720) continue
     if (isUnwantedTrack(t.title, t.artist, genreId, t.sub, t.ytId)) continue
     if (m.vote.get(t.ytId) === 'dislike') continue
-    const tk = titleKey(t.title)
+    const tk = titleKey(t.title, t.artist)
     if (seenTitles.some(prev => sameSong(prev, tk))) continue
 
     seenIds.add(t.ytId)

@@ -267,3 +267,45 @@ test('eligibleTracks blocks remastered/alternate ytId variations of recently hea
   const out = eligibleTracks([remaster, another1, another2], now)
   assert.deepEqual(out.map(x => x.ytId), ['oneorig0001'])
 })
+
+test('repeat cooldown blocks Artist - Title official videos, VEVO channels, generic artists, and active queue songs without false collisions', async t => {
+  const map = new Map<string, string>()
+  const prevStorage = globalThis.localStorage
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v) },
+      removeItem: (k: string) => { map.delete(k) },
+    },
+  })
+  t.after(() => { Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage }) })
+
+  const { setRepeatDays } = await import('./listeningPolicy.ts')
+  const { eligibleTracks, isSameTrackSong, markPlayed, reloadTaste, titleKey } = await import('./taste.ts')
+  reloadTaste()
+  setRepeatDays(7)
+
+  const espressoAudio = makeTrack('kIft-LUHHVA', 'Espresso', 'Sabrina Carpenter', 'pop')
+  const espressoVideo = makeTrack('eVli-tstM5E', 'Sabrina Carpenter - Espresso (Official Video)', 'Sabrina Carpenter', 'pop')
+  const espressoVevo = makeTrack('espressovv1', 'Sabrina Carpenter - Espresso', 'SabrinaCarpenterVEVO', 'pop')
+  const espressoGeneric = makeTrack('espressogn1', 'Espresso (Sped Up)', 'Artista', 'pop')
+  const tasteVideo = makeTrack('KEG7b851Ric', 'Sabrina Carpenter - Taste (Official Video)', 'Sabrina Carpenter', 'pop')
+
+  assert.equal(titleKey(espressoVideo.title, espressoVideo.artist), 'espresso')
+  assert.equal(titleKey(tasteVideo.title, tasteVideo.artist), 'taste')
+  assert.equal(isSameTrackSong(espressoAudio, espressoVideo), true)
+  assert.equal(isSameTrackSong(espressoAudio, espressoVevo), true)
+  assert.equal(isSameTrackSong(espressoAudio, espressoGeneric), true)
+  assert.equal(isSameTrackSong(espressoVideo, tasteVideo), false)
+
+  // Even before markPlayed fires (e.g., track just started), excludeTracks blocks all alternate versions immediately
+  const now = 30_000_000_000
+  const immediateOut = eligibleTracks([espressoVideo, espressoVevo, espressoGeneric, tasteVideo], now, [espressoAudio])
+  assert.deepEqual(immediateOut.map(x => x.ytId), ['KEG7b851Ric'])
+
+  // Once played, 7-day repeat window blocks all alternate versions for 7 days
+  markPlayed(espressoAudio, now - 3 * 86400000)
+  const cooldownOut = eligibleTracks([espressoVideo, espressoVevo, espressoGeneric, tasteVideo], now)
+  assert.deepEqual(cooldownOut.map(x => x.ytId), ['KEG7b851Ric'])
+})

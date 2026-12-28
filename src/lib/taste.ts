@@ -138,16 +138,63 @@ export function rememberTrackInfo(id: string, info: { artist?: string; title?: s
 }
 
 // --- normalisation: detects "variations of the same song" ----------------------------------
-const NOISE = /\b(feat|ft|featuring|with|remaster(ed)?|\d{4} remaster|live|ao vivo|acoustic|acustico|remix|mix|edit|radio edit|extended|version|versao|cover|karaoke|instrumental|lyrics?|letra|legendado|official|oficial|video|clipe|audio|visualizer|hd|4k|sped up|slowed|reverb|nightcore|8d|mono|stereo|demo|deluxe|bonus track)\b/g
-export function titleKey(t: string): string {
-  return t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+const NOISE = /\b(feat|ft|featuring|with|remaster(ed)?|\d{4} remaster|live|ao vivo|acoustic|acustico|remix|mix|edit|radio edit|extended|version|versao|cover|karaoke|instrumental|lyrics?|letra|legendado|official|oficial|video|clipe|audio|visualizer|hd|4k|sped up|slowed|reverb|nightcore|8d|mono|stereo|demo|deluxe|bonus track|single|explicit|clean)\b/g
+const TRAILING_NOISE = /\b(remaster(ed)?|(?:19|20)\d{2}|official|oficial|audio|video|clipe|visualizer|lyrics?|letra|legendado|edit|radio|extended|version|versao|remix|mix|acoustic|acustico|live|ao vivo|single|explicit|clean|deluxe|bonus|mono|stereo|demo|sped up|slowed|reverb|nightcore|8d|hd|4k|feat|ft|from|original|soundtrack|theme)\b/
+const GENERIC_ARTISTS = new Set(['', 'desconhecido', 'unknown', 'artista', 'various artists', 'variousartists', 'topic', 'music'])
+const CHANNEL_SUFFIX_CLEAN = /\s*(?:-?\s*topic|vevo|official(?:\s+channel)?|oficial)\s*$/i
+
+export const artistKey = (a: string) => a.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, ' ').trim()
+
+export function artistCompactKey(a: string): string {
+  const cleaned = (a || '').replace(CHANNEL_SUFFIX_CLEAN, '').replace(/^official\s+/i, '').trim()
+  const primary = artistKey(cleaned)
+  const compact = primary.replace(/\s+/g, '')
+  return GENERIC_ARTISTS.has(primary) || GENERIC_ARTISTS.has(compact) ? '' : compact
+}
+
+export function sameArtistKey(a: string, b: string): boolean {
+  if (!a || !b) return true
+  if (a === b) return true
+  return Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))
+}
+
+export function titleKey(t: string, artist?: string): string {
+  let s = (t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/\(.*?\)|\[.*?\]|\{.*?\}/g, ' ')
-    .replace(/\s[-–—|:]\s.*$/, ' ')
+    .trim()
+  const aCompact = artist ? artistCompactKey(artist) : ''
+  const sep = /^(.{2,60}?)\s+[-–—|:]\s+(.{2,})$/.exec(s)
+  if (sep) {
+    const left = sep[1].trim()
+    const right = sep[2].trim()
+    const leftCompact = artistCompactKey(left)
+    if (aCompact && leftCompact && sameArtistKey(leftCompact, aCompact)) {
+      s = right
+    } else if (TRAILING_NOISE.test(right)) {
+      s = left
+    }
+  }
+  const trailing = /\s[-–—|:]\s(.+)$/.exec(s)
+  if (trailing && TRAILING_NOISE.test(trailing[1])) {
+    s = s.slice(0, trailing.index).trim()
+  }
+  return s
     .replace(/\b(feat|ft)\.?\s.*$/, ' ')
     .replace(NOISE, ' ').replace(/[^a-z0-9]+/g, ' ').trim()
 }
-export const artistKey = (a: string) => a.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, ' ').trim()
+
 export const sameSong = (a: string, b: string) => !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 5 && (a.includes(b) || b.includes(a))))
+
+export function isSameTrackSong(
+  a: Pick<Track, 'ytId' | 'title' | 'artist'>,
+  b: Pick<Track, 'ytId' | 'title' | 'artist'>,
+): boolean {
+  if (a.ytId && b.ytId && a.ytId === b.ytId) return true
+  const ta = titleKey(a.title, a.artist)
+  const tb = titleKey(b.title, b.artist)
+  if (!sameSong(ta, tb)) return false
+  return sameArtistKey(artistCompactKey(a.artist), artistCompactKey(b.artist))
+}
 
 const CATALOG_GENRE_BY_ARTIST = new Map<string, string>(
   TRACKS.map(t => [artistKey(t.artist), t.genre]),
@@ -220,40 +267,57 @@ export function markPlayed(t: Track, now = Date.now()) {
   for (const [id, at] of Object.entries(store.playedAt)) if (now - at >= 10 * DAY_MS) delete store.playedAt[id]
   save()
 }
-export function eligibleTracks(tracks: Track[], now = Date.now()): Track[] {
-  if (!tracks.length) return []
-  const events = tasteEvents(), recent = recentIds(events, now), disliked = dislikedIds(store.ev), removed = new Set(removedDownloads()), broken = unplayableIds(now)
-  const heardByArtist = new Map<string, string[]>()
-  const heardGenericTitles: string[] = []
-  for (const id of recent) {
-    const meta = store.meta[id]
-    if (!meta) continue
-    const title = titleKey(meta.title)
-    if (!title) continue
-    const artist = artistKey(meta.artist)
-    if (!artist || ['desconhecido', 'unknown', 'artista', 'various artists'].includes(artist)) {
-      heardGenericTitles.push(title)
-    } else {
-      const titles = heardByArtist.get(artist) ?? []
-      titles.push(title)
-      heardByArtist.set(artist, titles)
+export function recentPlayedSummary(now = Date.now(), days = getRepeatDays()): { id: string; at: number; title: string; artist: string }[] {
+  const windowDays = Math.max(0, Math.min(10, Math.floor(days)))
+  if (windowDays <= 0) return []
+  const cutoff = now - windowDays * DAY_MS
+  const latest = new Map<string, number>()
+  for (const e of tasteEvents()) {
+    if ((e.k === 'listen' || e.k === 'skip') && e.at <= now && e.at > cutoff) {
+      latest.set(e.y, Math.max(latest.get(e.y) ?? 0, e.at))
     }
   }
+  return [...latest.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 200)
+    .map(([id, at]) => {
+      const m = store.meta[id]
+      const cat = m ? null : TRACKS.find(t => t.ytId === id)
+      return { id, at, title: m?.title || cat?.title || '', artist: m?.artist || cat?.artist || '' }
+    })
+}
+
+export function eligibleTracks(
+  tracks: Track[],
+  now = Date.now(),
+  excludeTracks?: Pick<Track, 'ytId' | 'title' | 'artist'>[],
+): Track[] {
+  if (!tracks.length) return []
+  const events = tasteEvents(), recent = recentIds(events, now), disliked = dislikedIds(store.ev), removed = new Set(removedDownloads()), broken = unplayableIds(now)
+  const heardEntries: { artist: string; title: string }[] = []
+  const excludedIds = new Set<string>()
+  for (const id of recent) {
+    const meta = store.meta[id] || TRACKS.find(t => t.ytId === id)
+    if (!meta) continue
+    const title = titleKey(meta.title, meta.artist)
+    if (!title) continue
+    heardEntries.push({ artist: artistCompactKey(meta.artist), title })
+  }
+  for (const ex of excludeTracks || []) {
+    if (ex.ytId) excludedIds.add(ex.ytId)
+    const title = titleKey(ex.title, ex.artist)
+    if (title) heardEntries.push({ artist: artistCompactKey(ex.artist), title })
+  }
   const seen = new Set<string>()
-  const seenByArtist = new Map<string, string[]>()
+  const seenEntries: { artist: string; title: string }[] = []
   return tracks.filter(t => {
-    if (isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId) || seen.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || broken.has(t.ytId)) return false
-    const ak = artistKey(t.artist)
-    const title = titleKey(t.title)
+    if (isUnwantedTrack(t.title, t.artist, t.genre, t.sub, t.ytId) || seen.has(t.ytId) || excludedIds.has(t.ytId) || recent.has(t.ytId) || disliked.has(t.ytId) || removed.has(t.ytId) || broken.has(t.ytId)) return false
+    const ak = artistCompactKey(t.artist)
+    const title = titleKey(t.title, t.artist)
     if (title) {
-      const heard = heardByArtist.get(ak)
-      if (heard && heard.some(previous => sameSong(previous, title))) return false
-      if (heardGenericTitles.some(previous => sameSong(previous, title))) return false
-      const key = ak || '__generic__'
-      const alreadyInList = seenByArtist.get(key) ?? []
-      if (alreadyInList.some(prev => sameSong(prev, title))) return false
-      alreadyInList.push(title)
-      seenByArtist.set(key, alreadyInList)
+      if (heardEntries.some(prev => sameSong(prev.title, title) && sameArtistKey(prev.artist, ak))) return false
+      if (seenEntries.some(prev => sameSong(prev.title, title) && sameArtistKey(prev.artist, ak))) return false
+      seenEntries.push({ artist: ak, title })
     }
     seen.add(t.ytId); return true
   })
@@ -283,7 +347,7 @@ export function scoreTaste(
     track.set(e.y, (track.get(e.y) ?? 0) + w)
     const ak = artistKey(m.artist)
     artist.set(ak, (artist.get(ak) ?? 0) + w * (e.k === 'listen' || e.k === 'skip' ? 0.5 : 0.8))
-    if (e.at <= now && now - e.at < recentMs && (e.k === 'listen' || e.k === 'skip')) { recent.add(e.y); recentKeys.push(titleKey(m.title)) }
+    if (e.at <= now && now - e.at < recentMs && (e.k === 'listen' || e.k === 'skip')) { recent.add(e.y); recentKeys.push(titleKey(m.title, m.artist)) }
   }
   // explicit like/dislike state = last explicit vote
   const vote = new Map<string, Signal>()
@@ -364,7 +428,7 @@ export const model = (profile: Profile | null, now = Date.now()) => {
   const result = scoreTaste(profile, store.ev, store.meta, now)
   for (const [id, at] of Object.entries(store.playedAt)) if (at <= now && now - at < getRepeatDays() * DAY_MS) {
     result.recent.add(id)
-    if (store.meta[id]) result.recentKeys.push(titleKey(store.meta[id].title))
+    if (store.meta[id]) result.recentKeys.push(titleKey(store.meta[id].title, store.meta[id].artist))
   }
   return result
 }
@@ -396,10 +460,16 @@ function resolveArtistAndTitleFromHit(h: SearchHit): { artist: string; title: st
     const saved = store.meta[h.id]?.artist?.trim()
     if (saved && !INVALID_ARTIST_RE.test(saved)) artist = saved
   }
+  const split = ARTIST_TITLE_SPLIT_RE.exec(title)
   if (!artist || INVALID_ARTIST_RE.test(artist)) {
-    const split = ARTIST_TITLE_SPLIT_RE.exec(title)
     if (split && split[1].trim() && split[2].trim()) {
       artist = split[1].trim()
+      title = split[2].trim()
+    }
+  } else if (split && split[1].trim() && split[2].trim()) {
+    const leftCompact = artistCompactKey(split[1])
+    const artistCompact = artistCompactKey(artist)
+    if (leftCompact && artistCompact && sameArtistKey(leftCompact, artistCompact)) {
       title = split[2].trim()
     }
   }
@@ -578,7 +648,7 @@ export function blendCandidates(
 
   for (const c of pool.values()) {
     const y = c.t.ytId
-    const key = titleKey(c.t.title)
+    const key = titleKey(c.t.title, c.t.artist)
     const aff = m.artist.get(artistKey(c.t.artist)) ?? 0
     if (isUnwantedTrack(c.t.title, c.t.artist, c.t.genre, c.t.sub, y) || isDownloadRemoved(y) || isUnplayable(y) || avoid.ids.has(y) || m.recent.has(y) || m.vote.get(y) === 'dislike' || aff < -1.5) continue
     if ((m.track.get(y) ?? 0) < -0.5) continue
@@ -598,7 +668,7 @@ export function blendCandidates(
   for (const [y, sc] of m.track) {
     if (isDownloadRemoved(y) || isUnplayable(y) || sc < 1 || m.recent.has(y) || avoid.ids.has(y) || pool.has(y) || m.vote.get(y) === 'dislike') continue
     const t = toTrack(y)
-    if (t && !isUnwantedTrack(t.title, t.artist, t.genre, t.sub, y) && !banned.some(b => sameSong(b, titleKey(t.title)))) {
+    if (t && !isUnwantedTrack(t.title, t.artist, t.genre, t.sub, y) && !banned.some(b => sameSong(b, titleKey(t.title, t.artist)))) {
       comfort.push({ t, s: 0.4 + Math.min(sc, 6) * 0.25 + jitter() * 0.6 })
     }
   }
@@ -614,14 +684,14 @@ export function blendCandidates(
   const take = (list: { t: Track; s: number }[], maxPerArtist: number) => {
     const prevA = out.length ? artistKey(out[out.length - 1].artist) : ''
     const i = list.findIndex(({ t }) => {
-      const ak = artistKey(t.artist), k = titleKey(t.title)
+      const ak = artistKey(t.artist), k = titleKey(t.title, t.artist)
       return ak !== prevA && (per.get(ak) ?? 0) < maxPerArtist && !keys.some((x) => sameSong(x, k))
     })
     if (i < 0) return null
     const [{ t }] = list.splice(i, 1)
     const ak = artistKey(t.artist)
     per.set(ak, (per.get(ak) ?? 0) + 1)
-    keys.push(titleKey(t.title))
+    keys.push(titleKey(t.title, t.artist))
     return t
   }
 
@@ -677,7 +747,7 @@ export async function generateSupermix(profile: Profile | null, size = 30): Prom
 export async function radioFrom(seed: Track, exclude: Track[], size = 20) {
   const m = model(null)
   const { pool } = await candidates([seed])
-  return blendCandidates(pool, m, size, { ids: new Set([seed.ytId, ...exclude.map((t) => t.ytId)]), keys: exclude.map((t) => titleKey(t.title)) }, [titleKey(seed.title)], artistKey(seed.artist))
+  return blendCandidates(pool, m, size, { ids: new Set([seed.ytId, ...exclude.map((t) => t.ytId)]), keys: exclude.map((t) => titleKey(t.title, t.artist)) }, [titleKey(seed.title, seed.artist)], artistKey(seed.artist))
 }
 
 /** Infinite queue: seeds = recently enjoyed tracks in the queue + global taste. */
@@ -686,7 +756,7 @@ export async function extend(queue: Track[], profile: Profile | null, size = 12)
   const tail = queue.slice(-8).filter((t) => (m.track.get(t.ytId) ?? 0) >= 0).slice(-2)
   const seeds = [...tail, ...pickSeeds(profile, m, 2)].filter((t, i, a) => a.findIndex((x) => x.ytId === t.ytId) === i)
   const { pool } = await candidates(seeds)
-  return blendCandidates(pool, m, size, { ids: new Set(queue.map((t) => t.ytId)), keys: queue.slice(-40).map((t) => titleKey(t.title)) }, [])
+  return blendCandidates(pool, m, size, { ids: new Set(queue.map((t) => t.ytId)), keys: queue.slice(-40).map((t) => titleKey(t.title, t.artist)) }, [])
 }
 
 export function savedMix(): Mix | null {

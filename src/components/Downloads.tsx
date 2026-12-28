@@ -89,7 +89,7 @@ export default function Downloads({ data, error, refresh, play, native = false }
 
       <div className="mt-4 flex flex-wrap gap-2">
         <button
-          disabled={starting || summary?.running || !tracks.some(t => t.status !== 'done')}
+          disabled={starting || summary?.running || (!tracks.some(t => t.status !== 'done') && !(summary?.failed || 0))}
           onClick={async () => {
             setStarting(true); setMessage('')
             try { await libraryRequest('/run', 'POST'); setMessage('Fila iniciada. Acompanhe o progresso abaixo.'); refresh() }
