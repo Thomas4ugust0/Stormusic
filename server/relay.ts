@@ -7,7 +7,7 @@ import type { Plugin, Connect } from 'vite'
 // Resolution order: local yt-dlp -> public Piped/Invidious (probed).
 import { Readable } from 'node:stream'
 import { ApiError, extract, Lru, mapError, videoId } from './runtime.ts'
-import { music } from './music.ts'
+import { music, searchArtistsApi } from './music.ts'
 import { fetchPublicSpotifyPlaylist } from './spotify.ts'
 import { healthStatus, startUpdate } from './admin.ts'
 import { noteCache, requestMetric } from './metrics.ts'
@@ -139,6 +139,12 @@ export const handler: Connect.NextHandleFunction = async (req, res, next) => {
       const target = (u.searchParams.get('url') ?? u.searchParams.get('id') ?? '').trim()
       if (!target || target.length > 500) throw new ApiError('invalid_input', 'Informe um link ou ID de playlist do Spotify.', 400)
       return send(res, 200, await fetchPublicSpotifyPlaylist(target))
+    }
+    if (u.pathname === '/api/v1/audio/artists') {
+      const value = (u.searchParams.get('q') ?? '').trim()
+      const limit = Number(u.searchParams.get('limit') ?? 12)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 30 || !value || value.length > 120) throw new ApiError('invalid_input', 'Busca de artista ou limite inválido.', 400)
+      return send(res, 200, { query: value, results: await searchArtistsApi(value, limit) })
     }
     if (['/api/v1/audio/search', '/api/v1/audio/related'].includes(u.pathname)) {
       const kind = u.pathname.endsWith('search') ? 'search' : 'related'

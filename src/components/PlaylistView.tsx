@@ -332,8 +332,8 @@ export default function PlaylistView({
         {playlist.items.map((item, i) => {
           const track = item.track
           const active = !!track && currentTrackId === track.ytId
-          const title = track?.title || item.spotify?.title || 'Faixa desconhecida'
-          const artist = track?.artist || item.spotify?.artist || 'Desconhecido'
+          const title = track?.title || item.spotify?.title || 'Faixa sem título'
+          const artist = track?.artist || item.spotify?.artist || 'Artista'
           const duration = track ? knownDuration(track.ytId, track.dur) : (item.spotify?.durationSec || 0)
           const busy = resolvingItemId === item.id
 

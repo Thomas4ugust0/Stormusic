@@ -104,10 +104,227 @@ export function isAudienceTrackInfo(info: Record<string, any> | null | undefined
 }
 
 const DEAD_TITLE = /^\[(deleted|private) video\]$/i
+const YTM_INNERTUBE_URL = 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false'
+const YTM_SONGS_PARAMS = 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D'
+const YTM_ARTISTS_PARAMS = 'EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D'
+const DURATION_RE = /^(?:(\d+):)?(\d{1,2}):(\d{2})$/
+const ARTIST_SEP_RE = /^(.{2,60}?)\s+(?:-|–|—)\s+(.{2,})$/
+const CHANNEL_SUFFIX_RE = /\s*(?:-?\s*Topic|VEVO|Official(?:\s+Channel)?|Oficial)\s*$/i
+const CHANNEL_PREFIX_RE = /^Official\s+/i
 
-type Hit = { id: string; title: string; artist: string; album: string | null; duration: number | null }
+export type Hit = { id: string; title: string; artist: string; album: string | null; duration: number | null }
+export type ArtistHit = { name: string; subtitle: string; image: string | null }
 const cache = new Lru<Hit[]>()
 const pending = new Map<string, Promise<Hit[]>>()
+const artistCache = new Lru<ArtistHit[]>()
+const artistPending = new Map<string, Promise<ArtistHit[]>>()
+
+function parseDurationText(raw: string): number | null {
+  const m = DURATION_RE.exec(raw.trim())
+  if (!m) return null
+  const total = Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3])
+  return total > 0 ? total : null
+}
+
+function cleanChannelArtist(channel: string): string {
+  return channel.trim().replace(CHANNEL_SUFFIX_RE, '').replace(CHANNEL_PREFIX_RE, '').trim()
+}
+
+export function extractArtistAndTitle(rawTitle: string, rawArtists: unknown, rawChannel = ''): { artist: string; title: string } {
+  let title = String(rawTitle || '').trim()
+  let artist = ''
+  if (Array.isArray(rawArtists)) {
+    artist = rawArtists.filter((a): a is string => typeof a === 'string' && !!a.trim()).map(a => a.trim()).join(', ')
+  } else if (typeof rawArtists === 'string') {
+    artist = rawArtists.trim()
+  }
+  if (!artist) artist = cleanChannelArtist(rawChannel)
+  const norm = normalizeText(artist)
+  if (!artist || ['various artists', 'unknown', 'desconhecido', 'topic', 'music'].includes(norm)) {
+    const sep = ARTIST_SEP_RE.exec(title)
+    if (sep && sep[1].trim() && sep[2].trim()) {
+      artist = sep[1].trim()
+      title = sep[2].trim()
+    }
+  }
+  return { artist, title }
+}
+
+async function ytmInnertubeSearch(query: string, params: string): Promise<any> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8000)
+  try {
+    const response = await fetch(YTM_INNERTUBE_URL, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        origin: 'https://music.youtube.com',
+        'accept-language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20241201.01.00', hl: 'pt', gl: 'BR' } },
+        query,
+        params,
+      }),
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    return await response.json()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function iterYtmRows(data: any): any[] {
+  const rows: any[] = []
+  const tabs = data?.contents?.tabbedSearchResultsRenderer?.tabs || []
+  for (const tab of tabs) {
+    const sections = tab?.tabRenderer?.content?.sectionListRenderer?.contents || []
+    for (const sec of sections) {
+      const shelf = sec?.musicShelfRenderer
+      if (!shelf || !Array.isArray(shelf.contents)) continue
+      for (const item of shelf.contents) {
+        if (item?.musicResponsiveListItemRenderer) rows.push(item.musicResponsiveListItemRenderer)
+      }
+    }
+  }
+  return rows
+}
+
+function parseYtmSongRows(data: any): any[] {
+  const out: any[] = []
+  for (const row of iterYtmRows(data)) {
+    const id = row?.playlistItemData?.videoId
+    if (!videoId.test(id || '')) continue
+    const cols = Array.isArray(row.flexColumns) ? row.flexColumns : []
+    const runs0 = cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []
+    const title = runs0.map((r: any) => String(r?.text || '')).join('').trim()
+    const artists: string[] = []
+    let album: string | null = null
+    let duration: number | null = null
+    const fallbackParts: string[] = []
+    const runs1 = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []
+    for (const r of runs1) {
+      const txt = String(r?.text || '').trim()
+      if (!txt || ['•', '&', ',', '·', 'Música', 'Song', 'Vídeo', 'Video'].includes(txt)) continue
+      const pageType = r?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
+      if (pageType === 'MUSIC_PAGE_TYPE_ARTIST') artists.push(txt)
+      else if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' && !album) album = txt
+      else {
+        const dur = parseDurationText(txt)
+        if (dur !== null) duration = dur
+        else fallbackParts.push(txt)
+      }
+    }
+    if (!artists.length && fallbackParts.length && !/tocou|plays|views|visualiza/i.test(fallbackParts[0])) {
+      artists.push(fallbackParts[0])
+    }
+    out.push({ id, title, artists, album, duration })
+  }
+  return out
+}
+
+function artistRankScore(name: string, subtitle: string, query: string): number {
+  const normName = normalizeText(name).replace(/[^a-z0-9]+/g, '')
+  const normQ = normalizeText(query).replace(/[^a-z0-9]+/g, '')
+  let score = 0
+  if (normName && normQ) {
+    if (normName === normQ) score += 100
+    else if (normName.startsWith(normQ)) score += 65
+    else if (normName.includes(normQ)) score += 40
+  }
+  const sub = normalizeText(subtitle || '')
+  if (sub.includes('ouvintes mensais') || sub.includes('monthly')) {
+    score += 30
+    if (` ${sub} `.includes(' mi ') || ` ${sub} `.includes(' m ')) score += 20
+    else if (` ${sub} `.includes(' mil ') || ` ${sub} `.includes(' k ')) score += 10
+  } else if (sub.includes('inscritos') || sub.includes('subscribers')) {
+    score += 5
+  }
+  return score
+}
+
+function parseYtmArtistRows(data: any, query: string, limit: number): ArtistHit[] {
+  const ranked = new Map<string, { score: number; hit: ArtistHit }>()
+  for (const row of iterYtmRows(data)) {
+    const cols = Array.isArray(row.flexColumns) ? row.flexColumns : []
+    const runs0 = cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []
+    const name = runs0.map((r: any) => String(r?.text || '')).join('').trim()
+    if (!name) continue
+    const runs1 = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []
+    const subtitle = runs1.map((r: any) => String(r?.text || '')).join('').replace(/\u00a0/g, ' ').trim() || 'Artista'
+    const thumbs = row?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || []
+    const image = thumbs.length ? String(thumbs[thumbs.length - 1]?.url || '') || null : null
+    const key = normalizeText(name).replace(/[^a-z0-9]+/g, ' ').trim()
+    if (!key) continue
+    const score = artistRankScore(name, subtitle, query)
+    const prev = ranked.get(key)
+    if (!prev || score > prev.score) ranked.set(key, { score, hit: { name, subtitle, image } })
+  }
+  return [...ranked.values()].sort((a, b) => b.score - a.score).slice(0, limit).map(x => x.hit)
+}
+
+async function deezerArtistSearch(query: string, limit: number): Promise<ArtistHit[]> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 6000)
+  try {
+    const response = await fetch(`https://api.deezer.com/search/artist?q=${encodeURIComponent(query)}&limit=${Math.min(Math.max(limit, 1), 20)}`, {
+      signal: controller.signal,
+      headers: { 'user-agent': 'Stormusic/1.4', accept: 'application/json' },
+    })
+    if (!response.ok) return []
+    const payload = await response.json() as { data?: any[] }
+    const out: ArtistHit[] = []
+    const seen = new Set<string>()
+    for (const row of payload.data || []) {
+      const name = String(row?.name || '').trim()
+      const key = normalizeText(name).replace(/[^a-z0-9]+/g, ' ').trim()
+      if (!name || !key || seen.has(key)) continue
+      seen.add(key)
+      const fans = typeof row?.nb_fan === 'number' && row.nb_fan > 0 ? row.nb_fan : 0
+      const subtitle = fans >= 1_000_000 ? `${(fans / 1_000_000).toFixed(1)} mi fãs` : fans >= 1_000 ? `${Math.round(fans / 1_000)} mil fãs` : 'Artista'
+      out.push({ name, subtitle, image: row?.picture_medium || row?.picture || null })
+      if (out.length >= limit) break
+    }
+    return out
+  } catch {
+    return []
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function searchArtistsApi(value: string, limit = 12): Promise<ArtistHit[]> {
+  const key = JSON.stringify([value.toLowerCase(), limit])
+  const hit = artistCache.get(key)
+  if (hit) return hit
+  if (artistPending.has(key)) return artistPending.get(key)!
+  const work = (async () => {
+    const out: ArtistHit[] = []
+    const seen = new Set<string>()
+    const add = (items: ArtistHit[]) => {
+      for (const item of items) {
+        const k = normalizeText(item.name).replace(/[^a-z0-9]+/g, ' ').trim()
+        if (!k || seen.has(k)) continue
+        seen.add(k)
+        out.push(item)
+        if (out.length >= limit) break
+      }
+    }
+    try {
+      const ytm = await ytmInnertubeSearch(value, YTM_ARTISTS_PARAMS)
+      add(parseYtmArtistRows(ytm, value, limit))
+    } catch { /* fall through to Deezer */ }
+    if (out.length < Math.min(limit, 5)) {
+      add(await deezerArtistSearch(value, limit))
+    }
+    if (out.length) artistCache.set(key, out, Date.now() + 600_000)
+    return out
+  })()
+  artistPending.set(key, work)
+  try { return await work } finally { artistPending.delete(key) }
+}
 
 function songDedupKey(title: string, artist: string): string {
   const baseTitle = normalizeText(title)
@@ -136,15 +353,14 @@ export function musicEntries(entries: any[], limit: number, officialOnly: boolea
     const isTopic = channel.endsWith(' - Topic')
     if (officialOnly && !isTopic && !/vevo/i.test(channel)) continue
     seen.add(en.id)
-    const artists = Array.isArray(en.artists) ? en.artists.filter((a: unknown) => typeof a === 'string') : []
-    const artist = artists.join(', ') || channel.replace(/ - Topic$|VEVO$/i, '').trim()
-    const hit: Hit = { id: en.id, title, artist, album, duration }
-    const key = songDedupKey(title, artist)
+    const extracted = extractArtistAndTitle(title, en.artists ?? en.artist ?? en.creator, channel)
+    const hit: Hit = { id: en.id, title: extracted.title, artist: extracted.artist, album, duration }
+    const key = songDedupKey(extracted.title, extracted.artist)
     const existingIndex = key ? bySong.get(key) : undefined
     if (existingIndex !== undefined) {
       // Upgrade an earlier non-Topic upload in place when an official studio Topic master is found.
-      if (isTopic && !out[existingIndex].topic) {
-        out[existingIndex] = { hit, topic: true, key }
+      if ((isTopic && !out[existingIndex].topic) || (extracted.artist && !out[existingIndex].hit.artist)) {
+        out[existingIndex] = { hit, topic: isTopic, key }
       }
       continue
     }
@@ -162,6 +378,16 @@ export async function music(kind: 'search' | 'related', value: string, limit: nu
   if (pending.has(key)) return pending.get(key)!
   const work = (async () => {
     const fetchWindow = Math.min(Math.max(limit * 3, 25), 60)
+    if (kind === 'search' && !process.env.FIXTURE_STATE) {
+      try {
+        const ytmData = await ytmInnertubeSearch(value, YTM_SONGS_PARAMS)
+        const ytmResults = musicEntries(parseYtmSongRows(ytmData), limit, false)
+        if (ytmResults.length) {
+          cache.set(key, ytmResults, Date.now() + 600000)
+          return ytmResults
+        }
+      } catch { /* fall back to yt-dlp */ }
+    }
     const urls = kind === 'search' ? [`https://music.youtube.com/search?q=${encodeURIComponent(value)}#songs`, `ytsearch${fetchWindow}:${value}`] : [`https://music.youtube.com/watch?v=${value}&list=RDAMVM${value}`, `https://www.youtube.com/watch?v=${value}&list=RD${value}`]
     let lastError: unknown
     for (const [i, url] of urls.entries()) {

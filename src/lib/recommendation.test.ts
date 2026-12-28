@@ -230,3 +230,13 @@ test('custom onboarding artist steers taste proximity without monopolizing the m
     assert.notEqual(tracks[i].artist, tracks[i - 1].artist, 'adjacent tracks must not repeat artist')
   }
 })
+
+test('hitToTrack extracts artist from title separators and avoids Desconhecido', async () => {
+  const { hitToTrack } = await import('./taste.ts')
+  const fromSep = hitToTrack({ id: 'abcdefghijk', title: 'AC/DC - Back In Black', artist: '', album: null, duration: 255 })
+  assert.equal(fromSep.artist, 'AC/DC')
+  assert.equal(fromSep.title, 'Back In Black')
+
+  const noArtist = hitToTrack({ id: '12345678901', title: 'Instrumental Piece', artist: '', album: null, duration: 180 })
+  assert.notEqual(noArtist.artist, 'Desconhecido')
+})

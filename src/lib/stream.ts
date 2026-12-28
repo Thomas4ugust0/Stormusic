@@ -7,7 +7,7 @@
 //  3. Royalty-free demo stream, so the UI never dead-ends.
 // Only a plain HTML5 <audio> is used: no YouTube IFrame, Data API or ad scripts.
 import { offlineUrl } from './offline.ts'
-import { rememberDuration } from './taste.ts'
+import { rememberDuration, rememberTrackInfo } from './taste.ts'
 import { hasNativeEngine, nativeEngineRequest } from './nativeEngine.ts'
 
 export const getMode = (): 'local' | 'audioflow' => !hasNativeEngine() && localStorage.getItem('ytm.mode') === 'audioflow' ? 'audioflow' : 'local'
@@ -26,6 +26,7 @@ async function localAudio(id: string, purpose: RequestPurpose = 'play'): Promise
   const timeout = purpose === 'prefetch' ? 10000 : purpose === 'play' ? 15000 : 30000
   const r = await (await localRequest(`/api/resolve/${id}`, { headers: { 'X-Stormusic-Purpose': purpose } }, timeout)).json()
   if (r.duration) rememberDuration(id, r.duration)
+  if (r.artist || r.title) rememberTrackInfo(id, { artist: r.artist, title: r.title, duration: r.duration })
   return { ...r, url: r.url ?? '', real: true }
 }
 
@@ -309,10 +310,37 @@ export const invalidate = (ytId: string) => {
 
 // --- Busca (YouTube Music, somente aba "Músicas") -------------------------
 export type SearchHit = { id: string; title: string; artist: string; album?: string | null; duration?: number | null }
+export type ArtistSearchHit = { name: string; subtitle?: string; image?: string | null }
 
 const searchResults = new Map<string, { hits: SearchHit[]; until: number }>()
 const searching = new Map<string, Promise<SearchHit[]>>()
+const artistResults = new Map<string, { hits: ArtistSearchHit[]; until: number }>()
+const searchingArtists = new Map<string, Promise<ArtistSearchHit[]>>()
 const searchKey = (q: string) => q.trim().toLowerCase()
+
+export async function searchArtists(q: string, limit = 12): Promise<ArtistSearchHit[]> {
+  const clean = q.trim()
+  if (clean.length < 2) return []
+  const key = `${searchKey(clean)}:${limit}`
+  const entry = artistResults.get(key)
+  if (entry && entry.until > Date.now()) return entry.hits
+  artistResults.delete(key)
+  const pending = searchingArtists.get(key)
+  if (pending) return pending
+  const request = localRequest(`/api/v1/audio/artists?q=${encodeURIComponent(clean)}&limit=${limit}`, {}, 12000)
+    .then(response => response.json())
+    .then(({ results }: { results: ArtistSearchHit[] }) => {
+      const list = Array.isArray(results) ? results : []
+      if (list.length) {
+        artistResults.set(key, { hits: list, until: Date.now() + 600_000 })
+        if (artistResults.size > 50) artistResults.delete(artistResults.keys().next().value!)
+      }
+      return list
+    })
+    .finally(() => searchingArtists.delete(key))
+  searchingArtists.set(key, request)
+  return request
+}
 
 export function cachedSearch(q: string): SearchHit[] | undefined {
   if (getMode() !== 'local') return

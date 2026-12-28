@@ -1,5 +1,10 @@
 # Notas da versão — Stormusic
 
+## [1.4.2] — Busca dedicada de artistas, metadados completos e ajuste visual
+- Busca dedicada de artistas e bandas no Onboarding (YouTube Music + fallback Deezer): agora encontrar qualquer artista — de grandes bandas como AC/DC e Twenty One Pilots até artistas independentes menores — exibe foto oficial, nome correto e funciona mesmo sem pontuação exata.
+- Busca de músicas migrada para metadados estruturados do YouTube Music, eliminando a exibição de "Desconhecido" e trazendo nome real do artista, álbum e duração correta (com extração inteligente também no rádio e ao resolver faixas).
+- Nome "Stormusic" no cabeçalho ajustado para exibição inteiramente em branco.
+
 ## [1.4.1] — Aba Playlists dedicada, busca livre de artistas no onboarding e correções
 - Nova aba **Playlists** no lugar de Amostras: reúne em um só lugar o **Supermix**, **Músicas baixadas**, **Curtidas**, suas playlists criadas e playlists migradas do Spotify — deixando a aba **Biblioteca** limpa e focada em preferências, perfil musical, áudio e atualizações.
 - Busca livre de artistas no Onboarding: pesquise e adicione qualquer artista (ex.: Bon Jovi, Djavan…) além das sugestões por gênero; o algoritmo usa seus artistas escolhidos para guiar a proximidade musical do Supermix com limite anti-monopólio (sem inundar a fila com um único artista).

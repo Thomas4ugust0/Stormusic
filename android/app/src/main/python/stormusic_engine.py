@@ -295,6 +295,239 @@ class AudioRedirect(HTTPRedirectHandler):
 SPOTIFY_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{16,32}$")
 SPOTIFY_URL_PLAYLIST_RE = re.compile(r"/(?:intl-[a-z-]+/)?(?:embed/)?playlist/([A-Za-z0-9]{16,32})", re.I)
 SPOTIFY_NEXT_DATA_RE = re.compile(r'<script\s+id="__NEXT_DATA__"\s+type="application/json">(.*?)</script>', re.I | re.S)
+YTM_INNERTUBE_URL = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+YTM_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+YTM_ARTISTS_PARAMS = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
+DURATION_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})$")
+ARTIST_SEPARATOR_RE = re.compile(r"^(.{2,60}?)\s+(?:-|–|—)\s+(.{2,})$")
+CHANNEL_SUFFIX_RE = re.compile(r"\s*(?:-?\s*Topic|VEVO|Official(?:\s+Channel)?|Oficial)\s*$", re.I)
+CHANNEL_PREFIX_RE = re.compile(r"^Official\s+", re.I)
+
+
+def parse_duration_text(raw):
+    if not isinstance(raw, str):
+        return None
+    m = DURATION_RE.match(raw.strip())
+    if not m:
+        return None
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2))
+    seconds = int(m.group(3))
+    total = hours * 3600 + minutes * 60 + seconds
+    return total if total > 0 else None
+
+
+def clean_channel_artist(channel):
+    value = text(channel).strip()
+    if not value:
+        return ""
+    value = CHANNEL_SUFFIX_RE.sub("", value).strip()
+    value = CHANNEL_PREFIX_RE.sub("", value).strip()
+    return value
+
+
+def extract_artist_and_title(raw_title, raw_artists=None, raw_channel=""):
+    title = text(raw_title).strip()
+    artist = ""
+    if isinstance(raw_artists, list):
+        names = [a.strip() for a in raw_artists if isinstance(a, str) and a.strip()]
+        artist = ", ".join(names)
+    elif isinstance(raw_artists, str):
+        artist = raw_artists.strip()
+    if not artist:
+        artist = clean_channel_artist(raw_channel)
+    if not artist or normalize_text(artist) in ("various artists", "unknown", "desconhecido", "topic", "music"):
+        sep = ARTIST_SEPARATOR_RE.match(title)
+        if sep:
+            cand_artist = sep.group(1).strip()
+            cand_title = sep.group(2).strip()
+            if cand_artist and cand_title:
+                artist = cand_artist
+                title = cand_title
+    return artist, title
+
+
+def _ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def ytm_innertube_search(query, params):
+    body = json.dumps({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20241201.01.00",
+                "hl": "pt",
+                "gl": "BR",
+            }
+        },
+        "query": query,
+        "params": params,
+    }).encode("utf-8")
+    context = _ssl_context()
+    req = Request(
+        YTM_INNERTUBE_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Origin": "https://music.youtube.com",
+            "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+        },
+    )
+    with build_opener(HTTPSHandler(context=context)).open(req, timeout=8) as response:
+        return json.loads(response.read(3 * 1024 * 1024).decode("utf-8", errors="replace"))
+
+
+def _iter_ytm_shelf_rows(data):
+    tabs = ((data.get("contents") or {}).get("tabbedSearchResultsRenderer") or {}).get("tabs") or []
+    for tab in tabs:
+        sections = (((tab.get("tabRenderer") or {}).get("content") or {}).get("sectionListRenderer") or {}).get("contents") or []
+        for section in sections:
+            shelf = section.get("musicShelfRenderer")
+            if not isinstance(shelf, dict):
+                continue
+            for item in shelf.get("contents") or []:
+                row = item.get("musicResponsiveListItemRenderer")
+                if isinstance(row, dict):
+                    yield row
+
+
+def parse_ytm_song_rows(data):
+    entries = []
+    for row in _iter_ytm_shelf_rows(data):
+        vid = (row.get("playlistItemData") or {}).get("videoId")
+        if not valid_id(vid):
+            continue
+        cols = row.get("flexColumns") or []
+        title = ""
+        if cols:
+            runs = ((cols[0].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs") or []
+            title = "".join(r.get("text", "") for r in runs if isinstance(r, dict)).strip()
+        artists = []
+        album = None
+        duration = None
+        fallback_parts = []
+        if len(cols) > 1:
+            runs = ((cols[1].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs") or []
+            for r in runs:
+                if not isinstance(r, dict):
+                    continue
+                txt = (r.get("text") or "").strip()
+                if not txt or txt in ("•", "&", ",", "·", "Música", "Song", "Vídeo", "Video"):
+                    continue
+                page_type = (
+                    (((r.get("navigationEndpoint") or {}).get("browseEndpoint") or {})
+                     .get("browseEndpointContextSupportedConfigs") or {})
+                    .get("browseEndpointContextMusicConfig") or {}
+                ).get("pageType")
+                if page_type == "MUSIC_PAGE_TYPE_ARTIST":
+                    artists.append(txt)
+                elif page_type == "MUSIC_PAGE_TYPE_ALBUM" and not album:
+                    album = txt
+                else:
+                    parsed_dur = parse_duration_text(txt)
+                    if parsed_dur is not None:
+                        duration = parsed_dur
+                    else:
+                        fallback_parts.append(txt)
+        if not artists and fallback_parts:
+            # First non-metric metadata token on YTM song rows is the artist name when unlinkable.
+            cand = fallback_parts[0]
+            if not re.search(r"tocou|plays|views|visualiza", cand, re.I):
+                artists.append(cand)
+        entries.append(dict(
+            id=vid,
+            title=title,
+            artists=artists,
+            album=album,
+            duration=duration,
+        ))
+    return entries
+
+
+def _artist_rank_score(name, subtitle, query):
+    norm_name = re.sub(r"[^a-z0-9]+", "", normalize_text(name))
+    norm_q = re.sub(r"[^a-z0-9]+", "", normalize_text(query))
+    score = 0.0
+    if norm_name and norm_q:
+        if norm_name == norm_q:
+            score += 100.0
+        elif norm_name.startswith(norm_q):
+            score += 65.0
+        elif norm_q in norm_name:
+            score += 40.0
+    sub_low = normalize_text(subtitle or "")
+    if "ouvintes mensais" in sub_low or "monthly" in sub_low:
+        score += 30.0
+        if " mi " in f" {sub_low} " or " m " in f" {sub_low} ":
+            score += 20.0
+        elif " mil " in f" {sub_low} " or " k " in f" {sub_low} ":
+            score += 10.0
+    elif "inscritos" in sub_low or "subscribers" in sub_low:
+        score += 5.0
+    return score
+
+
+def parse_ytm_artist_rows(data, query, limit=12):
+    ranked = {}
+    for row in _iter_ytm_shelf_rows(data):
+        cols = row.get("flexColumns") or []
+        if not cols:
+            continue
+        runs0 = ((cols[0].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs") or []
+        name = "".join(r.get("text", "") for r in runs0 if isinstance(r, dict)).strip()
+        if not name:
+            continue
+        subtitle = ""
+        if len(cols) > 1:
+            runs1 = ((cols[1].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs") or []
+            subtitle = "".join(r.get("text", "") for r in runs1 if isinstance(r, dict)).replace("\u00a0", " ").strip()
+        thumbs = (((row.get("thumbnail") or {}).get("musicThumbnailRenderer") or {}).get("thumbnail") or {}).get("thumbnails") or []
+        image = thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else None
+        key = re.sub(r"[^a-z0-9]+", " ", normalize_text(name)).strip()
+        if not key:
+            continue
+        score = _artist_rank_score(name, subtitle, query)
+        existing = ranked.get(key)
+        if existing is None or score > existing[0]:
+            ranked[key] = (score, dict(name=name, subtitle=subtitle or "Artista", image=image))
+    ordered = sorted(ranked.values(), key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in ordered[:limit]]
+
+
+def deezer_artist_search(query, limit=12):
+    context = _ssl_context()
+    url = f"https://api.deezer.com/search/artist?q={quote(query)}&limit={min(max(limit, 1), 20)}"
+    req = Request(url, headers={"User-Agent": "Stormusic/1.4", "Accept": "application/json"})
+    with build_opener(HTTPSHandler(context=context)).open(req, timeout=6) as response:
+        payload = json.loads(response.read(1024 * 1024).decode("utf-8", errors="replace"))
+    out = []
+    seen = set()
+    for row in payload.get("data") or []:
+        if not isinstance(row, dict):
+            continue
+        name = text(row.get("name")).strip()
+        key = re.sub(r"[^a-z0-9]+", " ", normalize_text(name)).strip()
+        if not name or not key or key in seen:
+            continue
+        seen.add(key)
+        fans = row.get("nb_fan") if isinstance(row.get("nb_fan"), int) and row.get("nb_fan") > 0 else 0
+        if fans >= 1_000_000:
+            sub = f"{fans / 1_000_000:.1f} mi fãs"
+        elif fans >= 1_000:
+            sub = f"{round(fans / 1_000)} mil fãs"
+        else:
+            sub = "Artista"
+        image = row.get("picture_medium") or row.get("picture") or None
+        out.append(dict(name=name, subtitle=sub, image=image))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def parse_spotify_playlist_id(value):
@@ -318,9 +551,7 @@ def fetch_spotify_public_playlist(value):
     playlist_id = parse_spotify_playlist_id(value)
     if not playlist_id:
         raise EngineError("Link de playlist do Spotify inválido. Use um link como https://open.spotify.com/playlist/...", 400)
-    import certifi
-
-    context = ssl.create_default_context(cafile=certifi.where())
+    context = _ssl_context()
     req = Request(
         f"https://open.spotify.com/embed/playlist/{playlist_id}",
         headers={
@@ -660,20 +891,98 @@ class Engine:
         if not url or not audio_url(url):
             raise FormatUnavailable("A fonte não retornou áudio compatível.")
         expires = parse_qs(urlsplit(url).query).get("expire", [""])[0]
+        raw_artist = info.get("artists") or info.get("artist") or info.get("creator")
+        resolved_artist, resolved_title = extract_artist_and_title(
+            info.get("track") or info.get("title") or "",
+            raw_artist,
+            info.get("channel") or info.get("uploader") or "",
+        )
         return dict(url=url, ext="webm" if info.get("ext") == "webm" else "m4a",
                     loudnessDb=source_loudness(info.get("stormusic_loudness_db")), duration=positive_number(info.get("duration")), source="Motor Android",
+                    artist=resolved_artist or None, title=resolved_title or None,
                     headers=dict(info.get("http_headers", {})), expires=(int(expires) if expires.isdecimal() else time.time() + 600) - 60)
+
+    def search_artists(self, value, limit=12):
+        results = []
+        seen = set()
+        try:
+            ytm_data = ytm_innertube_search(value, YTM_ARTISTS_PARAMS)
+            for item in parse_ytm_artist_rows(ytm_data, value, limit):
+                key = re.sub(r"[^a-z0-9]+", " ", normalize_text(item["name"])).strip()
+                if key and key not in seen:
+                    seen.add(key)
+                    results.append(item)
+        except Exception:
+            pass
+        if len(results) < min(limit, 5):
+            try:
+                for item in deezer_artist_search(value, limit):
+                    key = re.sub(r"[^a-z0-9]+", " ", normalize_text(item["name"])).strip()
+                    if key and key not in seen:
+                        seen.add(key)
+                        results.append(item)
+                    if len(results) >= limit:
+                        break
+            except Exception:
+                pass
+        return results[:limit]
+
+    def _filter_music_entries(self, entries, limit, official_only, seen):
+        results = []
+        by_song = {}
+        for entry in entries:
+            if not entry:
+                continue
+            ident = entry.get("id")
+            raw_title = text(entry.get("title")).strip()
+            channel = text(entry.get("channel") or entry.get("uploader"))
+            album = text(entry.get("album")) or None
+            availability = entry.get("availability")
+            duration = positive_number(entry.get("duration"))
+            if (not valid_id(ident) or ident in seen or ident in self.removed or self.is_unplayable(ident)
+                    or not raw_title or DEAD_TITLE_RE.match(raw_title)
+                    or entry.get("is_live") or entry.get("was_live")
+                    or entry.get("live_status") in ("is_live", "is_upcoming", "was_live", "post_live")
+                    or availability in ("private", "premium_only", "subscriber_only", "needs_auth", "unlisted")
+                    or (duration and (duration < 45 or duration > 720))
+                    or is_unwanted_instrumental(raw_title, channel)
+                    or is_likely_live_or_audience(raw_title, channel, album or "")):
+                continue
+            is_topic = channel.endswith(" - Topic")
+            if official_only and not (is_topic or "vevo" in channel.lower()):
+                continue
+            raw_artists = entry.get("artists") or entry.get("artist") or entry.get("creator")
+            clean_artist, title = extract_artist_and_title(raw_title, raw_artists, channel)
+            item = dict(id=ident, title=title, artist=clean_artist, album=album, duration=duration or None)
+            seen.add(ident)
+            key = song_dedup_key(title, clean_artist)
+            existing = by_song.get(key) if key else None
+            if existing is not None:
+                if (is_topic and not results[existing][1]) or (clean_artist and not results[existing][0].get("artist")):
+                    results[existing] = (item, is_topic)
+                continue
+            if len(results) < limit:
+                if key:
+                    by_song[key] = len(results)
+                results.append((item, is_topic))
+        return [item for item, _ in results]
 
     def search(self, kind, value, limit):
         fetch_window = min(max(limit * 3, 25), 60)
+        seen = {value} if kind == "related" else set()
         if kind == "search":
+            # Primary fast path: YouTube Music Innertube returns full artist, album, and duration metadata.
+            try:
+                ytm_data = ytm_innertube_search(value, YTM_SONGS_PARAMS)
+                ytm_hits = self._filter_music_entries(parse_ytm_song_rows(ytm_data), limit, False, set(seen))
+                if ytm_hits:
+                    return ytm_hits
+            except Exception:
+                pass
             urls = ["https://music.youtube.com/search?q=" + quote(value) + "#songs", f"ytsearch{fetch_window}:{value}"]
         else:
             urls = [f"https://music.youtube.com/watch?v={value}&list=RDAMVM{value}",
                     f"https://www.youtube.com/watch?v={value}&list=RD{value}"]
-        seen = {value} if kind == "related" else set()
-        results = []
-        by_song = {}
         last_error = None
         for index, url in enumerate(urls):
             try:
@@ -691,46 +1000,12 @@ class Engine:
             except EngineError as failure:
                 last_error = failure
                 continue
-            for entry in entries:
-                if not entry:
-                    continue
-                ident = entry.get("id")
-                title = text(entry.get("title")).strip()
-                channel = text(entry.get("channel") or entry.get("uploader"))
-                album = text(entry.get("album")) or None
-                availability = entry.get("availability")
-                duration = positive_number(entry.get("duration"))
-                if (not valid_id(ident) or ident in seen or ident in self.removed or self.is_unplayable(ident)
-                        or not title or DEAD_TITLE_RE.match(title)
-                        or entry.get("is_live") or entry.get("was_live")
-                        or entry.get("live_status") in ("is_live", "is_upcoming", "was_live", "post_live")
-                        or availability in ("private", "premium_only", "subscriber_only", "needs_auth", "unlisted")
-                        or (duration and (duration < 45 or duration > 720))
-                        or is_unwanted_instrumental(title, channel)
-                        or is_likely_live_or_audience(title, channel, album or "")):
-                    continue
-                is_topic = channel.endswith(" - Topic")
-                if index and not (is_topic or "vevo" in channel.lower()):
-                    continue
-                artist = ", ".join(artist for artist in (entry.get("artists") or []) if isinstance(artist, str))
-                clean_artist = text(artist) or re.sub(r" - Topic$|VEVO$", "", channel, flags=re.I).strip()
-                item = dict(id=ident, title=title, artist=clean_artist, album=album, duration=duration or None)
-                seen.add(ident)
-                key = song_dedup_key(title, clean_artist)
-                existing = by_song.get(key) if key else None
-                if existing is not None:
-                    if is_topic and not results[existing][1]:
-                        results[existing] = (item, True)
-                    continue
-                if len(results) < limit:
-                    if key:
-                        by_song[key] = len(results)
-                    results.append((item, is_topic))
-            if results:
-                return [item for item, _ in results]
+            filtered = self._filter_music_entries(entries, limit, bool(index), seen)
+            if filtered:
+                return filtered
         if last_error:
             raise last_error
-        return [item for item, _ in results]
+        return []
 
     @staticmethod
     def metadata(track):
@@ -1007,7 +1282,19 @@ class Engine:
             return 204, None
         if method == "GET" and url.path.startswith("/api/resolve/"):
             source = self.resolve(url.path.removeprefix("/api/resolve/"))
-            return 200, {key: source[key] for key in ("source", "duration")}
+            out = {key: source[key] for key in ("source", "duration") if key in source}
+            if source.get("artist"):
+                out["artist"] = source["artist"]
+            if source.get("title"):
+                out["title"] = source["title"]
+            return 200, out
+        if method == "GET" and url.path == "/api/v1/audio/artists":
+            query = parse_qs(url.query)
+            value = query.get("q", [""])[0].strip()
+            limit = query.get("limit", ["12"])[0]
+            if not re.fullmatch(r"[0-9]{1,2}", limit) or not 1 <= int(limit) <= 30 or not 0 < len(value) <= 120:
+                raise EngineError("Busca de artista ou limite inválido.", 400)
+            return 200, dict(query=value, results=self.search_artists(value, int(limit)))
         if method == "GET" and url.path == "/api/v1/spotify/playlist":
             query = parse_qs(url.query)
             target = (query.get("url", [""])[0] or query.get("id", [""])[0]).strip()

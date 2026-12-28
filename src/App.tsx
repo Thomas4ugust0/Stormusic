@@ -89,7 +89,7 @@ import { buildBlock, type Profile, type Feedback } from './lib/supermix'
 import { generateSupermix, savedMix, radioFrom, extend, record, recordPlayback, likedTracks, isLiked, hitToTrack, type Mix as MixT } from './lib/taste'
 import { absorbSupermixHarvest, getGenrePlaylist, loadGenrePlaylist, purgeUnplayableFromGenrePlaylists, syncUserGenrePlaylists } from './lib/genrePlaylists'
 import { offlineTracks, offlineState, isOffline, storageInfo } from './lib/offline'
-import { resolveAudio, prefetch, invalidate, getRelay, setRelay, getAudioFlow, setAudioFlow, testAudioFlow, afFromHost, lastAudioFlowError, localRequest, cachedSearch, searchMusic, type AudioFlowCfg } from './lib/stream'
+import { resolveAudio, prefetch, invalidate, getRelay, setRelay, getAudioFlow, setAudioFlow, testAudioFlow, afFromHost, lastAudioFlowError, localRequest, cachedSearch, searchMusic, searchArtists, type AudioFlowCfg } from './lib/stream'
 
 const load = <T,>(k: string, d: T): T => { try { return JSON.parse(localStorage.getItem(k) ?? '') as T } catch { return d } }
 function useStoredRef<T>(key: string, fallback: T) {
@@ -117,7 +117,7 @@ function Logo() {
         <path fill="#fff" d="M168.6 829.2 L514.5 1037.5 L514.5 1085.2 L168.6 879 Z"/>
         <path fill="#fff" d="M450 648.1 Q450 632.2 463.6 640.3 L619.5 733.6 Q632.6 741.4 619.5 749.1 L463.5 840.2 Q450 848.1 450 832.4 Z"/>
       </svg>
-      <span className="font-semibold tracking-tight text-[19px] leading-none">Storm<span style={{ color: '#ff4e6b' }}>usic</span></span>
+      <span className="font-semibold tracking-tight text-[19px] leading-none text-white">Stormusic</span>
     </div>
   )
 }
@@ -132,7 +132,7 @@ function EqBars({ paused }: { paused?: boolean }) {
   )
 }
 
-type ArtistOption = { name: string; seed?: Track }
+type ArtistOption = { name: string; subtitle?: string; image?: string | null; seed?: Track }
 
 function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
   onDone: (p: Profile) => void
@@ -186,8 +186,12 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
       return
     }
     const qLow = trimmedArtistQuery.toLowerCase()
+    const qCompact = qLow.replace(/[^a-z0-9]+/g, '')
     const localMatches: ArtistOption[] = ARTISTS
-      .filter(a => a.name.toLowerCase().includes(qLow))
+      .filter(a => {
+        const low = a.name.toLowerCase()
+        return low.includes(qLow) || (qCompact.length >= 2 && low.replace(/[^a-z0-9]+/g, '').includes(qCompact))
+      })
       .map(a => ({ name: a.name, seed: TRACKS.find(t => t.artist === a.name) }))
 
     if (!online) {
@@ -199,28 +203,46 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
     let alive = true
     setSearchingArtists(true)
     const timer = setTimeout(() => {
-      void searchMusic(trimmedArtistQuery).then(results => {
-        if (!alive) return
+      void (async () => {
         const byKey = new Map<string, ArtistOption>()
-        for (const item of localMatches) {
-          const k = artistKey(item.name)
-          if (k && !byKey.has(k)) byKey.set(k, item)
+        const pushOption = (opt: ArtistOption) => {
+          const k = artistKey(opt.name)
+          if (!opt.name.trim() || !k) return
+          const existing = byKey.get(k)
+          if (!existing) byKey.set(k, opt)
+          else if (!existing.image && opt.image) byKey.set(k, { ...existing, image: opt.image, subtitle: existing.subtitle || opt.subtitle })
         }
-        for (const hit of results) {
-          if (isUnwantedTrack(hit.title, hit.artist, '', hit.album || '', hit.id) || isUnplayable(hit.id)) continue
-          const primaryArtist = (hit.artist || '').split(/,|&| feat\.?| ft\.?/i)[0].trim()
-          const k = artistKey(primaryArtist)
-          if (!primaryArtist || !k || byKey.has(k)) continue
-          byKey.set(k, { name: primaryArtist, seed: hitToTrack(hit) })
-          if (byKey.size >= 12) break
+
+        // Primary: dedicated YTM + Deezer artist directory (finds major & independent bands accurately).
+        try {
+          const hits = await searchArtists(trimmedArtistQuery, 12)
+          for (const hit of hits) {
+            pushOption({ name: hit.name, subtitle: hit.subtitle, image: hit.image })
+          }
+        } catch { /* fall through to song-based extraction */ }
+
+        for (const item of localMatches) pushOption(item)
+
+        // Secondary fallback: extract artist names from song search if directory returned sparse results.
+        if (byKey.size < 3) {
+          try {
+            const songHits = await searchMusic(trimmedArtistQuery)
+            for (const hit of songHits) {
+              if (isUnwantedTrack(hit.title, hit.artist, '', hit.album || '', hit.id) || isUnplayable(hit.id)) continue
+              const track = hitToTrack(hit)
+              const primaryArtist = (track.artist || '').split(/,|&| feat\.?| ft\.?/i)[0].trim()
+              if (!primaryArtist || primaryArtist === 'Artista') continue
+              pushOption({ name: primaryArtist, seed: track })
+              if (byKey.size >= 12) break
+            }
+          } catch { /* keep whatever we found */ }
         }
-        setSearchedArtists([...byKey.values()])
-      }).catch(() => {
-        if (alive) setSearchedArtists(localMatches)
-      }).finally(() => {
+
+        if (alive) setSearchedArtists([...byKey.values()].slice(0, 12))
+      })().finally(() => {
         if (alive) setSearchingArtists(false)
       })
-    }, 260)
+    }, 240)
 
     return () => { alive = false; clearTimeout(timer) }
   }, [step, trimmedArtistQuery, online])
@@ -400,14 +422,15 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
                     const key = artistKey(a.name)
                     const on = p.artists.some(chosen => artistKey(chosen) === key)
                     const artTrack = a.seed || seedMap[key] || TRACKS.find((x) => artistKey(x.artist) === key)
+                    const photoUrl = a.image || (artTrack ? thumb(artTrack, 'mq') : null)
                     return (
-                      <button key={a.name} type="button" onClick={() => toggleArtistOption(a.name, a.seed)} className="pressable flex flex-col items-center gap-2">
+                      <button key={a.name} type="button" onClick={() => toggleArtistOption(a.name, a.seed)} className="pressable flex flex-col items-center gap-1.5">
                         <div className="relative">
-                          {artTrack ? (
+                          {photoUrl ? (
                             <img
-                              src={thumb(artTrack, 'mq')}
+                              src={photoUrl}
                               alt=""
-                              className={`w-22 h-22 sm:w-24 sm:h-24 rounded-full object-cover transition ${on ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0a0a0c]' : 'opacity-85 hover:opacity-100'}`}
+                              className={`w-22 h-22 sm:w-24 sm:h-24 rounded-full object-cover bg-[#1a1a20] transition ${on ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0a0a0c]' : 'opacity-85 hover:opacity-100'}`}
                             />
                           ) : (
                             <div className={`w-22 h-22 sm:w-24 sm:h-24 rounded-full bg-[#1a1a20] grid place-items-center text-white/55 transition ${on ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0a0a0c]' : ''}`}>
@@ -420,7 +443,10 @@ function Onboarding({ onDone, onImported, onOpenSpotify, online }: {
                             </span>
                           )}
                         </div>
-                        <span className={`text-[12px] text-center leading-tight line-clamp-2 ${on ? 'text-white font-medium' : 'text-white/75'}`}>{a.name}</span>
+                        <span className={`text-[12px] text-center leading-tight line-clamp-2 ${on ? 'text-white font-medium' : 'text-white/80'}`}>{a.name}</span>
+                        {a.subtitle && trimmedArtistQuery.length >= 2 && (
+                          <span className="text-[10.5px] text-white/45 text-center leading-tight line-clamp-1">{a.subtitle.replace(/^Artista\s*•\s*/i, '')}</span>
+                        )}
                       </button>
                     )
                   })}

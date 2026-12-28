@@ -108,6 +108,35 @@ export function rememberDuration(id: string, duration: number, track?: Track) {
 }
 export const knownDuration = (id: string, fallback = 0) => store.meta[id]?.dur || fallback
 
+/** Upgrade previously unknown artist/title metadata once resolved from the engine. */
+export function rememberTrackInfo(id: string, info: { artist?: string; title?: string; duration?: number }) {
+  const cleanArtist = (info.artist || '').trim()
+  const cleanTitle = (info.title || '').trim()
+  if (!cleanArtist && !cleanTitle) return
+  const prev = store.meta[id]
+  let changed = false
+  if (prev) {
+    const nextArtist = (!prev.artist || prev.artist === 'Desconhecido') && cleanArtist ? cleanArtist : prev.artist
+    const nextTitle = !prev.title && cleanTitle ? cleanTitle : prev.title
+    const nextDur = (info.duration && info.duration > 0) ? info.duration : prev.dur
+    if (nextArtist !== prev.artist || nextTitle !== prev.title || nextDur !== prev.dur) {
+      store.meta[id] = { ...prev, artist: nextArtist, title: nextTitle, dur: nextDur }
+      changed = true
+    }
+  }
+  const mix = savedMix()
+  if (mix?.tracks.some(t => t.ytId === id)) {
+    let mixDirty = false
+    for (const t of mix.tracks) {
+      if (t.ytId !== id) continue
+      if ((!t.artist || t.artist === 'Desconhecido') && cleanArtist) { t.artist = cleanArtist; mixDirty = true }
+      if (info.duration && info.duration > 0 && !t.dur) { t.dur = info.duration; mixDirty = true }
+    }
+    if (mixDirty) localStorage.setItem(MIX_KEY, JSON.stringify(mix))
+  }
+  if (changed) save()
+}
+
 // --- normalisation: detects "variations of the same song" ----------------------------------
 const NOISE = /\b(feat|ft|featuring|with|remaster(ed)?|\d{4} remaster|live|ao vivo|acoustic|acustico|remix|mix|edit|radio edit|extended|version|versao|cover|karaoke|instrumental|lyrics?|letra|legendado|official|oficial|video|clipe|audio|visualizer|hd|4k|sped up|slowed|reverb|nightcore|8d|mono|stereo|demo|deluxe|bonus track)\b/g
 export function titleKey(t: string): string {
@@ -341,9 +370,29 @@ function toTrack(y: string): Track | null {
   const m = store.meta[y]; if (!m) return null
   return { id: 'yt:' + y, ytId: y, title: m.title, artist: m.artist, genre: m.genre || inferGenre({ artist: m.artist, genre: 'yt' }), sub: m.sub || 'Música', moods: [], energy: 0.5, dur: m.dur }
 }
+const ARTIST_TITLE_SPLIT_RE = /^(.{2,60}?)\s+(?:-|–|—)\s+(.{2,})$/
+const INVALID_ARTIST_RE = /^(?:desconhecido|unknown|various artists|topic|music)$/i
+
+function resolveArtistAndTitleFromHit(h: SearchHit): { artist: string; title: string } {
+  let title = (h.title || '').trim()
+  let artist = (h.artist || '').trim()
+  if (!artist || INVALID_ARTIST_RE.test(artist)) {
+    const saved = store.meta[h.id]?.artist?.trim()
+    if (saved && !INVALID_ARTIST_RE.test(saved)) artist = saved
+  }
+  if (!artist || INVALID_ARTIST_RE.test(artist)) {
+    const split = ARTIST_TITLE_SPLIT_RE.exec(title)
+    if (split && split[1].trim() && split[2].trim()) {
+      artist = split[1].trim()
+      title = split[2].trim()
+    }
+  }
+  return { artist: artist || 'Artista', title: title || h.title }
+}
+
 export const hitToTrack = (h: SearchHit): Track => {
-  const artist = h.artist || 'Desconhecido'
-  return { id: 'yt:' + h.id, ytId: h.id, title: h.title, artist, genre: inferGenre({ artist, genre: 'yt' }), sub: h.album || 'Música', moods: [], energy: 0.5, dur: knownDuration(h.id, h.duration ?? 0) }
+  const { artist, title } = resolveArtistAndTitleFromHit(h)
+  return { id: 'yt:' + h.id, ytId: h.id, title, artist, genre: inferGenre({ artist, genre: 'yt' }), sub: h.album || 'Música', moods: [], energy: 0.5, dur: knownDuration(h.id, h.duration ?? 0) }
 }
 export const hitToGenreTrack = (h: SearchHit, genreHint: string): Track => {
   const track = hitToTrack(h)

@@ -39,7 +39,7 @@ final class LocalEngine {
     }
 
     static Executor executorFor(String path) {
-        if (path.startsWith("/api/v1/audio/search?")) return SEARCH;
+        if (path.startsWith("/api/v1/audio/search?") || path.startsWith("/api/v1/audio/artists?")) return SEARCH;
         if (path.startsWith("/api/v1/audio/related?")) return RELATED;
         if (path.startsWith("/api/resolve/")) return RESOLVE;
         if (path.equals("/api/v1/prefetch")) return PREFETCH;
