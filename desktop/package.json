@@ -1,7 +1,9 @@
 {
   "name": "stormusic-desktop",
   "productName": "Stormusic",
-  "version": "1.0.0",
+  "version": "1.4.6",
+  "stormusicVersionCode": 20,
+  "stormusicChannel": "stable",
   "description": "Stormusic para Windows com miniplayer flutuante",
   "private": true,
   "type": "module",
@@ -11,7 +13,7 @@
     "start": "electron .",
     "tools": "node prepare-tools.mjs",
     "package:windows": "electron-builder --win portable --x64 --publish never",
-    "test": "node --test relay.test.mjs tool-download.test.mjs",
+    "test": "node --test relay.test.mjs tool-download.test.mjs updater.test.mjs",
     "test:windows": "node smoke.mjs"
   },
   "devDependencies": {
@@ -25,7 +27,7 @@
       "buildResources": "../public",
       "output": "build/windows"
     },
-    "files": ["main.mjs", "preload.cjs", "relay.mjs", "tool-download.mjs"],
+    "files": ["main.mjs", "preload.cjs", "relay.mjs", "tool-download.mjs", "updater.mjs"],
     "extraResources": [
       { "from": "build/web", "to": "web" },
       { "from": "build/tools", "to": "tools" },

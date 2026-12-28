@@ -7,7 +7,7 @@
 //  3. Royalty-free demo stream, so the UI never dead-ends.
 // Only a plain HTML5 <audio> is used: no YouTube IFrame, Data API or ad scripts.
 import { offlineUrl } from './offline.ts'
-import { rememberDuration } from './taste.ts'
+import { rememberDuration, rememberTrackInfo } from './taste.ts'
 import { hasNativeEngine, nativeEngineRequest } from './nativeEngine.ts'
 
 export const getMode = (): 'local' | 'audioflow' => !hasNativeEngine() && localStorage.getItem('ytm.mode') === 'audioflow' ? 'audioflow' : 'local'
@@ -23,8 +23,10 @@ export async function localRequest(path: string, init: RequestInit = {}, timeout
 }
 type RequestPurpose = 'play' | 'prefetch' | 'download'
 async function localAudio(id: string, purpose: RequestPurpose = 'play'): Promise<Resolved> {
-  const r = await (await localRequest(`/api/resolve/${id}`, { headers: { 'X-Stormusic-Purpose': purpose } })).json()
+  const timeout = purpose === 'prefetch' ? 10000 : purpose === 'play' ? 15000 : 30000
+  const r = await (await localRequest(`/api/resolve/${id}`, { headers: { 'X-Stormusic-Purpose': purpose } }, timeout)).json()
   if (r.duration) rememberDuration(id, r.duration)
+  if (r.artist || r.title) rememberTrackInfo(id, { artist: r.artist, title: r.title, duration: r.duration })
   return { ...r, url: r.url ?? '', real: true }
 }
 
@@ -272,18 +274,33 @@ async function run(ytId: string, idx: number, live: boolean, onStatus?: (s: stri
 
 export let lastAudioFlowError = ''
 
-export function resolveAudio(ytId: string, idx: number, live: boolean, onStatus?: (s: string) => void, purpose: RequestPurpose = 'play'): Promise<Resolved> {
+export function resolveAudio(ytId: string, idx: number, live: boolean, onStatus?: (s: string) => void, purpose: RequestPurpose = 'play', forceRefresh = false): Promise<Resolved> {
   const key = ytId + live
+  if (forceRefresh) invalidate(ytId)
   const hit = cache.get(key); if (hit && getMode() !== 'local') return Promise.resolve(hit)
   if (!inflight.has(key)) inflight.set(key, run(ytId, idx, live, onStatus, purpose).then((r) => { if (r.real || !live) cache.set(key, r); return r }).finally(() => { inflight.delete(key) }))
   return inflight.get(key)!
 }
 
-// Warm the next tracks so skips are instant.
-export const prefetch = (ids: { ytId: string; idx: number }[], live: boolean) => {
-  if (!ids.length) return
-  if (getMode() === 'local') { void localRequest('/api/v1/prefetch', { method: 'POST', headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: ids.slice(0, 5).map(t => t.ytId) }) }, 10000).catch(() => {}); return }
+// Warm the next tracks so skips are instant and permanently broken tracks are pruned early.
+export const prefetch = async (ids: { ytId: string; idx: number }[], live: boolean): Promise<string[]> => {
+  if (!ids.length) return []
+  if (getMode() === 'local') {
+    try {
+      const response = await localRequest('/api/v1/prefetch', {
+        method: 'POST',
+        headers: { 'X-Stormusic': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ids.slice(0, 5).map(t => t.ytId) }),
+      }, 12000)
+      if (response.status === 200) {
+        const body = await response.json().catch(() => null)
+        if (Array.isArray(body?.unplayableIds)) return body.unplayableIds
+      }
+    } catch { /* background warm-up never disrupts playback */ }
+    return []
+  }
   ids.forEach(t => void resolveAudio(t.ytId, t.idx, live, undefined, 'prefetch').catch(() => {}))
+  return []
 }
 export const invalidate = (ytId: string) => {
   const r = cache.get(ytId + true)
@@ -293,10 +310,37 @@ export const invalidate = (ytId: string) => {
 
 // --- Busca (YouTube Music, somente aba "Músicas") -------------------------
 export type SearchHit = { id: string; title: string; artist: string; album?: string | null; duration?: number | null }
+export type ArtistSearchHit = { name: string; subtitle?: string; image?: string | null }
 
 const searchResults = new Map<string, { hits: SearchHit[]; until: number }>()
 const searching = new Map<string, Promise<SearchHit[]>>()
+const artistResults = new Map<string, { hits: ArtistSearchHit[]; until: number }>()
+const searchingArtists = new Map<string, Promise<ArtistSearchHit[]>>()
 const searchKey = (q: string) => q.trim().toLowerCase()
+
+export async function searchArtists(q: string, limit = 12): Promise<ArtistSearchHit[]> {
+  const clean = q.trim()
+  if (clean.length < 2) return []
+  const key = `${searchKey(clean)}:${limit}`
+  const entry = artistResults.get(key)
+  if (entry && entry.until > Date.now()) return entry.hits
+  artistResults.delete(key)
+  const pending = searchingArtists.get(key)
+  if (pending) return pending
+  const request = localRequest(`/api/v1/audio/artists?q=${encodeURIComponent(clean)}&limit=${limit}`, {}, 12000)
+    .then(response => response.json())
+    .then(({ results }: { results: ArtistSearchHit[] }) => {
+      const list = Array.isArray(results) ? results : []
+      if (list.length) {
+        artistResults.set(key, { hits: list, until: Date.now() + 600_000 })
+        if (artistResults.size > 50) artistResults.delete(artistResults.keys().next().value!)
+      }
+      return list
+    })
+    .finally(() => searchingArtists.delete(key))
+  searchingArtists.set(key, request)
+  return request
+}
 
 export function cachedSearch(q: string): SearchHit[] | undefined {
   if (getMode() !== 'local') return
@@ -337,4 +381,19 @@ export async function relatedMusic(ytId: string): Promise<SearchHit[]> {
   if (!c.url) throw new AudioFlowError('no_url', 'AudioFlow não configurada')
   const r = await af(c, `/api/v1/audio/related?id=${encodeURIComponent(ytId)}&limit=25`, {}, 30000)
   return (await r.json()).results as SearchHit[]
+}
+
+export type SpotifyPublicPlaylistResponse = {
+  id: string
+  name: string
+  description?: string
+  owner?: string
+  tracks: { title: string; artist: string; album?: string; uri?: string; durationSec?: number }[]
+  truncated?: boolean
+}
+
+/** Fetches track metadata for a public Spotify playlist without requiring OAuth/API keys. */
+export async function fetchSpotifyPublicPlaylist(urlOrId: string): Promise<SpotifyPublicPlaylistResponse> {
+  const response = await localRequest(`/api/v1/spotify/playlist?url=${encodeURIComponent(urlOrId.trim())}`, {}, 20000)
+  return response.json()
 }

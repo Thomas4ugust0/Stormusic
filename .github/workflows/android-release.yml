@@ -1,0 +1,205 @@
+name: Stormusic Android Release
+
+on:
+  push:
+    branches: [phone-dist, beta]
+    paths:
+      - .github/workflows/android-release.yml
+      - android/**
+      - phone/build-android.sh
+      - phone/build-quickjs.sh
+      - public/**
+      - src/**
+      - index.html
+      - package*.json
+      - vite.config.ts
+      - RELEASE_NOTES.md
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Canal de publicação'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - beta
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 20
+
+      - name: Determinar canal
+        id: channel
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            CHANNEL="${{ github.event.inputs.channel }}"
+          elif [ "${{ github.ref_name }}" = "beta" ]; then
+            CHANNEL="beta"
+          else
+            CHANNEL="stable"
+          fi
+          echo "name=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "tag=channel-$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      - name: Preparar Android SDK e NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Instalar dependências JS e compilar web + QuickJS
+        run: |
+          npm ci
+          bash phone/build-quickjs.sh
+          npm run build -- --mode android --outDir android/app/build/generated/stormusic/assets/site
+
+      - name: Compilar APK assinado
+        id: build
+        env:
+          KEYSTORE_B64: ${{ secrets.STORMUSIC_RELEASE_KEYSTORE_BASE64 }}
+          STORMUSIC_RELEASE_STORE_PASSWORD: ${{ secrets.STORMUSIC_RELEASE_STORE_PASSWORD }}
+          STORMUSIC_RELEASE_KEY_ALIAS: ${{ secrets.STORMUSIC_RELEASE_KEY_ALIAS }}
+          STORMUSIC_RELEASE_KEY_PASSWORD: ${{ secrets.STORMUSIC_RELEASE_KEY_PASSWORD }}
+        run: |
+          CHANNEL="${{ steps.channel.outputs.name }}"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            export STORMUSIC_RELEASE_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            VARIANT="Release"
+            APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            mkdir -p .android-tools
+            keytool -genkeypair -keystore .android-tools/debug.keystore -storepass android -keypass android -alias androiddebugkey -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 10000
+            VARIANT="Debug"
+            APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          bash android/gradlew -p android --stacktrace "-PstormusicChannel=$CHANNEL" "assemble$VARIANT"
+          cp "$APK_PATH" "Stormusic-${CHANNEL}.apk"
+          echo "apk=Stormusic-${CHANNEL}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Gerar manifest.json e patch notes
+        id: manifest
+        env:
+          CHANNEL: ${{ steps.channel.outputs.name }}
+          TAG: ${{ steps.channel.outputs.tag }}
+          APK: ${{ steps.build.outputs.apk }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib, re, subprocess
+
+          channel = os.environ["CHANNEL"]
+          tag = os.environ["TAG"]
+          apk_name = os.environ["APK"]
+          repo = os.environ["REPO"]
+          sha = os.environ["SHA"][:7]
+
+          gradle = pathlib.Path("android/app/build.gradle").read_text(encoding="utf-8")
+          code = int(re.search(r"versionCode\s+(\d+)", gradle).group(1))
+          version = re.search(r"versionName\s+'([^']+)'", gradle).group(1)
+          if channel == "beta" and "beta" not in version.lower():
+              version = f"{version}-beta.{sha}"
+
+          title = f"Stormusic {version}"
+          notes = []
+          rn = pathlib.Path("RELEASE_NOTES.md")
+          if rn.exists():
+              lines = rn.read_text(encoding="utf-8").splitlines()
+              in_section = False
+              for line in lines:
+                  if line.startswith("## "):
+                      if in_section:
+                          break
+                      in_section = True
+                      heading = line[3:].strip()
+                      parts = re.split(r"\s+[—-]\s+", heading, maxsplit=1)
+                      if len(parts) == 2 and parts[1].strip():
+                          title = parts[1].strip()
+                      continue
+                  if in_section:
+                      stripped = line.strip()
+                      if stripped.startswith(("- ", "* ", "• ")):
+                          notes.append(stripped[2:].strip())
+          if not notes:
+              log = subprocess.check_output(["git", "log", "-n", "5", "--pretty=format:%s"], text=True)
+              notes = [line.strip() for line in log.splitlines() if line.strip()]
+
+          apk_bytes = pathlib.Path(apk_name).read_bytes()
+          apk_sha = hashlib.sha256(apk_bytes).hexdigest()
+          published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          apk_url = f"https://github.com/{repo}/releases/download/{tag}/{apk_name}"
+          release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+
+          manifest = {
+              "channel": channel,
+              "version": version,
+              "versionCode": code,
+              "commit": sha,
+              "publishedAt": published_at,
+              "title": title,
+              "notes": notes[:12],
+              "apkUrl": apk_url,
+              "apkSize": len(apk_bytes),
+              "apkSha256": apk_sha,
+              "releaseUrl": release_url,
+          }
+          pathlib.Path("manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+          body_lines = [
+              f"### {title} (`v{version}` • canal `{channel}`)",
+              "",
+              *[f"- {item}" for item in notes[:12]],
+              "",
+              f"<!-- versionCode: {code} -->",
+              f"SHA256: `{apk_sha}`",
+          ]
+          pathlib.Path("release-body.md").write_text("\n".join(body_lines) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"title=Stormusic {version} ({'Beta' if channel == 'beta' else 'Estável'})\n")
+          PY
+
+      - name: Publicar release do canal no GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.channel.outputs.tag }}
+          CHANNEL: ${{ steps.channel.outputs.name }}
+          APK: ${{ steps.build.outputs.apk }}
+          TITLE: ${{ steps.manifest.outputs.title }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [ "$CHANNEL" = "beta" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-body.md $PRERELEASE_FLAG
+            gh release upload "$TAG" "$APK" manifest.json --clobber
+          else
+            gh release create "$TAG" "$APK" manifest.json --title "$TITLE" --notes-file release-body.md $PRERELEASE_FLAG || {
+              gh release edit "$TAG" --title "$TITLE" --notes-file release-body.md $PRERELEASE_FLAG
+              gh release upload "$TAG" "$APK" manifest.json --clobber
+            }
+          fi

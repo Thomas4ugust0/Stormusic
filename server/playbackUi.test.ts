@@ -61,6 +61,12 @@ test('slider persists, filters an existing offline mix, and exhaustion stops ins
   t.after(async()=>{await act(async()=>root.unmount());dom.window.close();await rm(dir,{recursive:true,force:true})})
   await act(async()=>{root.render(createElement(App));await settle()})
   const click=async(button: Element)=>act(async()=>{button.dispatchEvent(new w.MouseEvent('click',{bubbles:true}));await settle()})
+  const openBaixadas = async () => {
+    await click([...document.querySelectorAll('button')].find(b => b.textContent === 'Playlists')!)
+    const card = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Músicas baixadas'))!
+    assert.ok(card)
+    await click(card)
+  }
   const library=[...document.querySelectorAll('button')].find(b=>b.textContent==='Biblioteca')!
   assert.ok(library);await click(library)
   const slider=document.querySelector('#repeat-days') as HTMLInputElement
@@ -68,6 +74,7 @@ test('slider persists, filters an existing offline mix, and exhaustion stops ins
   await act(async()=>{Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,'value')!.set!.call(slider,'10');slider.dispatchEvent(new w.Event('input',{bubbles:true}));slider.dispatchEvent(new w.Event('change',{bubbles:true}));await settle()})
   assert.equal(localStorage.getItem('ytm.repeatDays'),'10')
   assert.match(document.querySelector('output')!.textContent!,/10 dias/)
+  await openBaixadas()
   await click(document.querySelector('[aria-label="Tocar Heard before"]')!)
   assert.equal(audios.reduce((n,a)=>n+a.plays,0),0)
   await click(document.querySelector('[aria-label="Tocar Fresh song"]')!)
@@ -110,9 +117,11 @@ test('slider persists, filters an existing offline mix, and exhaustion stops ins
   assert.equal(audios.at(-2)?.volume, 0)
   await click([...document.querySelectorAll('button')].find(b=>b.textContent==='Biblioteca')!)
   assert.equal((document.querySelector('#repeat-days') as HTMLInputElement).value,'10')
+  await openBaixadas()
   await click(document.querySelector('[aria-label="Tocar Fresh song"]')!)
   assert.equal(audios.reduce((n,a)=>n+a.plays,0),1)
   await t.test('repeat interval toggle disables cooldown and allows replaying recent tracks', async () => {
+    await click([...document.querySelectorAll('button')].find(b=>b.textContent==='Biblioteca')!)
     const toggle = document.querySelector('[aria-label="Ativar intervalo entre repetições"]') as HTMLButtonElement
     assert.ok(toggle)
     assert.equal(toggle.getAttribute('aria-checked'), 'true')
@@ -121,10 +130,13 @@ test('slider persists, filters an existing offline mix, and exhaustion stops ins
     assert.equal(localStorage.getItem('ytm.repeatEnabled'), '0')
     assert.equal((document.querySelector('#repeat-days') as HTMLInputElement).disabled, true)
     assert.equal((document.querySelector('#repeat-days') as HTMLInputElement).value, '10')
+    await openBaixadas()
     await click(document.querySelector('[aria-label="Tocar Fresh song"]')!)
     assert.equal(audios.reduce((n,a)=>n+a.plays,0), 2)
-    await click(toggle)
-    assert.equal(toggle.getAttribute('aria-checked'), 'true')
+    await click([...document.querySelectorAll('button')].find(b=>b.textContent==='Biblioteca')!)
+    const toggleAgain = document.querySelector('[aria-label="Ativar intervalo entre repetições"]') as HTMLButtonElement
+    await click(toggleAgain)
+    assert.equal(toggleAgain.getAttribute('aria-checked'), 'true')
     assert.equal(localStorage.getItem('ytm.repeatEnabled'), '1')
   })
   await t.test('download removal is enabled during a batch and actually completes through confirmation', async () => {

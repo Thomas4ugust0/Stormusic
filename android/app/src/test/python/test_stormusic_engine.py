@@ -8,7 +8,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from stormusic_engine import Engine, EngineError, FormatUnavailable, apply_source_loudness
+from stormusic_engine import (
+    ClientBlocked,
+    Engine,
+    EngineError,
+    FormatUnavailable,
+    NetworkError,
+    TrackUnavailable,
+    apply_source_loudness,
+    extract_artist_and_title,
+    is_audience_info,
+    is_likely_live_or_audience,
+    song_dedup_key,
+)
 
 
 FIRST = "offline0001"
@@ -34,6 +46,9 @@ class EngineTest(unittest.TestCase):
         self.path = Path(directory.name)
         self.engine = Engine(self.path, "qjs")
         self.engine.last_run = 1
+        ytm_patch = patch("stormusic_engine.ytm_innertube_search", side_effect=RuntimeError("offline-unit-test"))
+        ytm_patch.start()
+        self.addCleanup(ytm_patch.stop)
 
     def request(self, path, method="GET", body=None):
         return json.loads(self.engine.request_json(path, method, json.dumps(body)))
@@ -75,16 +90,18 @@ class EngineTest(unittest.TestCase):
                 self.assertNotIn(ident, self.engine.resolving)
 
     def test_fast_format_falls_back_and_refresh_uses_full_extraction(self):
-        responses = [FormatUnavailable("missing"), {"url": URL}, {"url": URL + "?v=2"}]
+        responses = [FormatUnavailable("missing"), {"url": URL}, {"url": URL + "?v=2"}, {"url": URL + "?v=3"}]
         with patch.object(self.engine, "extract", side_effect=responses) as extract:
             self.assertEqual(self.engine.resolve(FIRST)["url"], URL)
             self.assertEqual(self.engine.resolve(FIRST)["url"], URL)
             self.assertEqual(self.engine.resolve(FIRST, refresh=True)["url"], URL + "?v=2")
-        self.assertEqual(extract.call_count, 3)
-        fast, fallback, refresh = extract.call_args_list
+            self.assertEqual(self.engine.resolve(FIRST, refresh=True, skip_fast=True)["url"], URL + "?v=3")
+        self.assertEqual(extract.call_count, 4)
+        fast, fallback, refresh_fast, refresh_full = extract.call_args_list
         self.assertIn("visionos", fast.kwargs["extractor_args"]["youtube"]["player_client"])
         self.assertNotIn("extractor_args", fallback.kwargs)
-        self.assertEqual(fallback, refresh)
+        self.assertIn("visionos", refresh_fast.kwargs["extractor_args"]["youtube"]["player_client"])
+        self.assertNotIn("extractor_args", refresh_full.kwargs)
 
     def test_download_ignores_partial_and_resolves_offline_after_restart(self):
         self.engine.put_plan({"tracks": [{"id": FIRST, "title": "Faixa"}]})
@@ -229,3 +246,206 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(result["status"], 200)
         self.assertNotIn("url", result["body"])
         self.assertEqual(self.request("/api/admin/update-app", "POST")["status"], 404)
+
+    def test_multi_client_fallback_recovers_and_quarantines_permanent_failures(self):
+        # visionos client blocked -> default format missing -> android_vr succeeds before tv
+        responses = [ClientBlocked("403"), FormatUnavailable("missing"), {"url": URL, "duration": 180}]
+        with patch.object(self.engine, "extract", side_effect=responses) as extract:
+            resolved = self.engine.resolve(FIRST)
+            self.assertEqual(resolved["url"], URL)
+        self.assertEqual(extract.call_count, 3)
+        self.assertNotIn("extractor_args", extract.call_args_list[1].kwargs)
+        self.assertEqual(extract.call_args_list[2].kwargs["extractor_args"]["youtube"]["player_client"], ["android_vr"])
+
+        # Network errors never quarantine a track
+        with patch.object(self.engine, "extract", side_effect=NetworkError("offline")):
+            with self.assertRaises(NetworkError):
+                self.engine.resolve(SECOND)
+        self.assertFalse(self.engine.is_unplayable(SECOND))
+
+        # Permanent failure quarantines across reloads and filters search/plan/downloads
+        with patch.object(self.engine, "extract", side_effect=TrackUnavailable("private")):
+            with self.assertRaises(TrackUnavailable):
+                self.engine.resolve(SECOND)
+        self.assertTrue(self.engine.is_unplayable(SECOND))
+        reloaded = Engine(self.path, "qjs")
+        self.assertTrue(reloaded.is_unplayable(SECOND))
+        self.assertIn(SECOND, reloaded.snapshot()["unplayableIds"])
+        self.assertEqual(reloaded.put_plan({"tracks": [{"id": FIRST}, {"id": SECOND}]})["accepted"], 1)
+        with patch.object(reloaded, "extract", return_value={"entries": [
+            {"id": SECOND, "title": "Broken", "channel": "Artist - Topic"},
+            {"id": "deadvideo01", "title": "[Deleted video]", "channel": "Artist - Topic"},
+            {"id": FIRST, "title": "Healthy", "channel": "Artist - Topic"},
+        ]}):
+            found = reloaded.search("search", "Artist", 10)
+        self.assertEqual([item["id"] for item in found], [FIRST])
+
+    def test_prefetch_and_download_purge_permanent_failures_silently(self):
+        broken = "broken00001"
+        self.engine.put_plan({"tracks": [{"id": broken, "title": "Broken"}, {"id": FIRST, "title": "Good"}]})
+
+        def fake_extract(url, **kwargs):
+            if broken in url:
+                raise TrackUnavailable("removed")
+            return {"url": URL, "duration": 180}
+
+        with patch.object(self.engine, "extract", side_effect=fake_extract), patch(
+                "stormusic_engine.open_audio", return_value=Response(b"audio", 5)):
+            self.engine.run_queue(retry_failed=False)
+        snap = self.engine.snapshot()
+        self.assertEqual([t["id"] for t in snap["tracks"]], [FIRST])
+        self.assertEqual(snap["summary"]["failed"], 0)
+        self.assertIn(broken, snap["unplayableIds"])
+
+        # Prefetch returns newly quarantined IDs without failing the HTTP call
+        broken2 = "broken00002"
+        with patch.object(self.engine, "extract", side_effect=lambda url, **kw: (_ for _ in ()).throw(TrackUnavailable("gone")) if broken2 in url else {"url": URL}):
+            res = self.request("/api/v1/prefetch", "POST", {"ids": [broken2, FIRST]})
+        self.assertEqual(res["status"], 200)
+        self.assertEqual(res["body"]["unplayableIds"], [broken2])
+        self.assertTrue(self.engine.is_unplayable(broken2))
+
+    def test_audience_and_live_tracks_are_rejected_and_quarantined_immediately(self):
+        # Search filters out live/crowd/DVD/album-live tracks and prefers Topic studio masters
+        with patch.object(self.engine, "extract", return_value={"entries": [
+            {"id": "live0000001", "title": "Evidências (Ao Vivo)", "channel": "Artista - Topic", "duration": 240},
+            {"id": "live0000002", "title": "Cheia de Manias", "album": "DVD Ao Vivo no Morro", "channel": "Raça Negra - Topic", "duration": 220},
+            {"id": "live0000003", "title": "Song Name", "channel": "KEXP", "duration": 210},
+            {"id": "live0000004", "title": "Archived Stream", "was_live": True, "channel": "Band - Topic", "duration": 200},
+            {"id": "vid00000001", "title": "O Show Tem Que Continuar", "channel": "Fundo de Quintal", "duration": 180},
+            {"id": "top00000001", "title": "O Show Tem Que Continuar", "channel": "Fundo de Quintal - Topic", "duration": 180},
+            {"id": "studio00001", "title": "Applause", "album": "ARTPOP", "channel": "Lady Gaga - Topic", "duration": 212},
+            {"id": "studio00002", "title": "Live Forever", "album": "Definitely Maybe", "channel": "Oasis - Topic", "duration": 276},
+        ]}):
+            found = self.engine.search("search", "classics", 10)
+        self.assertEqual([item["id"] for item in found], ["top00000001", "studio00001", "studio00002"])
+
+        # Full-metadata inspection during resolve catches hidden live/DVD/crowd tracks on attempt #1 without fallback retries
+        hidden_cases = [
+            ("hiddenlive1", {"url": URL, "title": "Infiel", "was_live": True}),
+            ("hiddenlive2", {"url": URL, "title": "Infiel", "description": "Provided to YouTube by Som Livre\n\nInfiel · Marília Mendonça\n\nRealidade (Ao Vivo em Manaus)\n\n℗ 2017"}),
+            ("hiddenlive3", {"url": URL, "title": "Atrasadinha", "tags": ["sertanejo", "dvd ao vivo"]}),
+            ("hiddenlive4", {"url": URL, "title": "Louvor", "chapters": [{"title": "Intro"}, {"title": "Ministração e Aplausos"}]}),
+            ("hiddenlive5", {"url": URL, "title": "Clássico", "description": "Vídeo gravado ao vivo na Arena São Paulo em 2024."}),
+        ]
+        for ident, payload in hidden_cases:
+            with patch.object(self.engine, "extract", return_value=payload) as extract:
+                with self.assertRaises(TrackUnavailable):
+                    self.engine.resolve(ident)
+                self.assertEqual(extract.call_count, 1, f"{ident} should fail fast on first client")
+            self.assertTrue(self.engine.is_unplayable(ident))
+
+        # Studio tracks with safe mentions in description pass cleanly
+        self.assertFalse(is_likely_live_or_audience("The Show Must Go On", "Queen", "Innuendo"))
+        self.assertFalse(is_audience_info({"title": "Blinding Lights", "album": "After Hours", "description": "See us live on tour! Tickets at example.com"}))
+
+    def test_resolve_budget_aborts_slow_fallback_cascade_quickly(self):
+        # Simulate first strategy taking longer than the resolve budget: must stop immediately without trying remaining clients
+        clock_values = iter([100.0, 120.0, 120.0])
+        with patch("stormusic_engine.time.monotonic", side_effect=lambda: next(clock_values)), \
+             patch.object(self.engine, "extract", side_effect=FormatUnavailable("slow")) as extract:
+            with self.assertRaises(FormatUnavailable):
+                self.engine.resolve("slowbudget1")
+        self.assertEqual(extract.call_count, 1)
+        self.assertFalse(self.engine.is_unplayable("slowbudget1"))
+
+    def test_download_handles_http_206_and_resumes_after_partial_drop(self):
+        self.engine.put_plan({"tracks": [{"id": FIRST, "title": "Espresso", "artist": "Sabrina Carpenter"}]})
+        offsets = []
+
+        class PartialResponse(BytesIO):
+            url = URL
+            status = 206
+
+            def __init__(self, payload, start, total):
+                super().__init__(payload)
+                self.headers = Message()
+                self.headers["Content-Range"] = f"bytes {start}-{total - 1}/{total}"
+                self.headers["Content-Length"] = str(total - start)
+                self.headers["Content-Type"] = "audio/webm"
+
+        def fake_open(source, offset=0):
+            offsets.append(offset)
+            if offset == 0:
+                return PartialResponse(b"hello", 0, 10)  # drops after 5 of 10 bytes
+            return PartialResponse(b"world", offset, 10)  # resumes remaining 5 bytes
+
+        with patch.object(self.engine, "extract", return_value={"url": URL, "ext": "webm", "duration": 175}), \
+             patch("stormusic_engine.open_audio", side_effect=fake_open):
+            self.engine.download(FIRST)
+        self.assertEqual(offsets, [0, 5])
+        self.assertEqual((self.path / (FIRST + ".webm")).read_bytes(), b"helloworld")
+        self.assertFalse((self.path / (FIRST + ".part")).exists())
+
+    def test_run_queue_downloads_multiple_tracks_concurrently(self):
+        third = "offline0003"
+        self.engine.put_plan({"tracks": [
+            {"id": FIRST, "title": "Song One", "artist": "Artist A"},
+            {"id": SECOND, "title": "Song Two", "artist": "Artist B"},
+            {"id": third, "title": "Song Three", "artist": "Artist C"},
+        ]})
+        with patch.object(self.engine, "extract", return_value={"url": URL, "duration": 180}), \
+             patch("stormusic_engine.open_audio", side_effect=lambda src, off=0: Response(b"audio", 5)):
+            self.engine.run_queue(retry_failed=False)
+        snap = self.engine.snapshot()
+        self.assertEqual(snap["summary"]["done"], 3)
+        self.assertEqual(snap["summary"]["failed"], 0)
+        self.assertFalse(snap["summary"]["running"])
+
+    def test_song_dedup_and_retire_block_artist_prefixed_official_videos(self):
+        artist, title = extract_artist_and_title("Sabrina Carpenter - Espresso (Official Video)", None, "SabrinaCarpenterVEVO")
+        self.assertEqual(artist, "SabrinaCarpenter")
+        self.assertEqual(title, "Espresso (Official Video)")
+        self.assertEqual(
+            song_dedup_key("Espresso", "Sabrina Carpenter"),
+            song_dedup_key("Sabrina Carpenter - Espresso (Official Video)", "SabrinaCarpenterVEVO"),
+        )
+        self.assertNotEqual(
+            song_dedup_key("Sabrina Carpenter - Espresso (Official Video)", "Sabrina Carpenter"),
+            song_dedup_key("Sabrina Carpenter - Taste (Official Video)", "Sabrina Carpenter"),
+        )
+        # Retiring one Espresso ytId prevents another Espresso ytId from entering the download plan
+        (self.path / (FIRST + ".m4a")).write_bytes(b"audio")
+        engine = Engine(self.path, "qjs")
+        now = 2_000_000_000_000
+        with patch("stormusic_engine.milliseconds", return_value=now):
+            engine.put_plan({"tracks": [{"id": FIRST, "title": "Espresso", "artist": "Sabrina Carpenter"}], "repeatDays": 7})
+            engine.retire_download(FIRST, now)
+            res = engine.put_plan({"tracks": [
+                {"id": SECOND, "title": "Sabrina Carpenter - Espresso (Official Video)", "artist": "Sabrina Carpenter"},
+                {"id": "taste000001", "title": "Sabrina Carpenter - Taste (Official Video)", "artist": "Sabrina Carpenter"},
+            ], "repeatDays": 7})
+            self.assertEqual(res["accepted"], 1)
+            self.assertEqual(engine.plan, ["taste000001"])
+
+    def test_foreground_play_resolve_prioritizes_over_background_download(self):
+        import threading
+        import time
+
+        started_fg = threading.Event()
+        release_fg = threading.Event()
+        order = []
+
+        def fake_extract(url, **_opts):
+            if FIRST in url:
+                order.append("fg_start")
+                started_fg.set()
+                release_fg.wait(timeout=2.0)
+                order.append("fg_end")
+                return {"url": URL, "duration": 180}
+            order.append("bg_start")
+            return {"url": URL, "duration": 180}
+
+        with patch.object(self.engine, "extract", side_effect=fake_extract):
+            fg = threading.Thread(target=lambda: self.engine.resolve(FIRST, for_download=False))
+            bg = threading.Thread(target=lambda: self.engine.resolve(SECOND, for_download=True))
+            fg.start()
+            self.assertTrue(started_fg.wait(timeout=1.0))
+            bg.start()
+            time.sleep(0.08)
+            # Background download must wait while foreground playback is resolving.
+            self.assertEqual(order, ["fg_start"])
+            release_fg.set()
+            fg.join(timeout=2.0)
+            bg.join(timeout=2.0)
+        self.assertEqual(order, ["fg_start", "fg_end", "bg_start"])

@@ -7,7 +7,8 @@ import type { Plugin, Connect } from 'vite'
 // Resolution order: local yt-dlp -> public Piped/Invidious (probed).
 import { Readable } from 'node:stream'
 import { ApiError, extract, Lru, mapError, videoId } from './runtime.ts'
-import { music } from './music.ts'
+import { music, searchArtistsApi } from './music.ts'
+import { fetchPublicSpotifyPlaylist } from './spotify.ts'
 import { healthStatus, startUpdate } from './admin.ts'
 import { noteCache, requestMetric } from './metrics.ts'
 
@@ -127,12 +128,24 @@ export const handler: Connect.NextHandleFunction = async (req, res, next) => {
       if (u.search || Number(req.headers['content-length'] || 0) || req.headers['transfer-encoding']) throw new ApiError('invalid_input', 'Este endpoint não aceita parâmetros.', 400)
       if (u.pathname === '/api/admin/update-status' && req.method === 'GET') return send(res, 200, await healthStatus())
       if (req.method !== 'POST' || req.headers['sec-fetch-site'] !== 'same-origin' || req.headers['x-stormusic'] !== '1') throw new ApiError('forbidden', 'Abra o painel Motor local para atualizar.', 403)
-      if (!['/api/admin/update-ytdlp', '/api/admin/update-app'].includes(u.pathname)) throw new ApiError('not_found', 'Endpoint não encontrado.', 404)
+      if (!['/api/admin/update-ytdlp', '/api/admin/update-app', '/api/admin/update-app-beta'].includes(u.pathname)) throw new ApiError('not_found', 'Endpoint não encontrado.', 404)
+      if (u.pathname === '/api/admin/update-app-beta') return send(res, 202, await startUpdate('app', undefined, 'beta'))
       return send(res, 202, await startUpdate(u.pathname.endsWith('update-app') ? 'app' : 'ytdlp'))
     }
     if (/^\/api\/v1\/(plan|prefetch|library)(\/|$)/.test(u.pathname)) return await libraryApi(req, res, u.pathname)
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new ApiError('method_not_allowed', 'Método não permitido.', 405)
     if (u.pathname === '/health') return send(res, 200, { ...await healthStatus(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, localTime: new Date().toString() })
+    if (u.pathname === '/api/v1/spotify/playlist') {
+      const target = (u.searchParams.get('url') ?? u.searchParams.get('id') ?? '').trim()
+      if (!target || target.length > 500) throw new ApiError('invalid_input', 'Informe um link ou ID de playlist do Spotify.', 400)
+      return send(res, 200, await fetchPublicSpotifyPlaylist(target))
+    }
+    if (u.pathname === '/api/v1/audio/artists') {
+      const value = (u.searchParams.get('q') ?? '').trim()
+      const limit = Number(u.searchParams.get('limit') ?? 12)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 30 || !value || value.length > 120) throw new ApiError('invalid_input', 'Busca de artista ou limite inválido.', 400)
+      return send(res, 200, { query: value, results: await searchArtistsApi(value, limit) })
+    }
     if (['/api/v1/audio/search', '/api/v1/audio/related'].includes(u.pathname)) {
       const kind = u.pathname.endsWith('search') ? 'search' : 'related'
       const value = (u.searchParams.get(kind === 'search' ? 'q' : 'id') ?? '').trim()

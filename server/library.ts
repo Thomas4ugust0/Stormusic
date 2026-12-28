@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { cancelDownloadJob } from './downloadJobs.ts'
+import { unplayableIds } from './resolver.ts'
 import { ApiError, videoId } from './runtime.ts'
 
 export const MAX_DOWNLOADS = 40
@@ -82,7 +83,7 @@ export async function snapshot() {
   const averageSize = done.length ? done.reduce((n, t) => n + t.bytes, 0) / done.length : current?.total || 0
   const eta = state.running && transferSample.rate > 0 && averageSize > 0
     ? Math.ceil(remaining.reduce((n, t) => n + Math.max(0, (t.total || averageSize) - t.bytes), 0) / transferSample.rate + Math.max(0, remaining.length - 1) * 30 + Math.max(0, state.pauseUntil - now) / 1000) : null
-  return { tracks, removedIds: state.tracks.filter(t => t.removed).map(t => t.id), summary: { done: done.length, total: tracks.length, failed: tracks.filter(t => t.status === 'failed').length,
+  return { tracks, removedIds: state.tracks.filter(t => t.removed).map(t => t.id), unplayableIds: unplayableIds(), summary: { done: done.length, total: tracks.length, failed: tracks.filter(t => t.status === 'failed').length,
     bytes: done.reduce((n, t) => n + t.bytes, 0), minutes: done.reduce((n, t) => n + t.duration, 0) / 60,
     limit: MAX_DOWNLOADS, etaSec: eta, running: state.running, currentId: state.currentId, nextRunAt: state.nextRunAt, windowEndAt: state.windowEndAt,
     lastRunAt: state.lastRunAt, lastRunStatus: state.lastRunStatus, pauseUntil: state.pauseUntil } }

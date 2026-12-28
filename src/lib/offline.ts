@@ -22,12 +22,37 @@ const path = (ytId: string) => `/offline/${ytId}`
 export type OfflineState = { at: number; ids: string[] }
 export type Progress = { done: number; total: number; failed: number; at: number }
 
+let cachedOfflineRaw: string | null | undefined = undefined
+let cachedOfflineState: OfflineState | null = null
+let cachedOfflineIds = new Set<string>()
+let cachedOfflineTracksRaw: string | null | undefined = undefined
+let cachedOfflineTracksList: Track[] = []
+
 export const offlineState = (): OfflineState | null => {
-  try { return JSON.parse(localStorage.getItem(KEY) || 'null') } catch { return null }
+  try {
+    const raw = localStorage.getItem(KEY)
+    if (raw === cachedOfflineRaw) return cachedOfflineState
+    const parsed: OfflineState | null = raw ? JSON.parse(raw) : null
+    cachedOfflineRaw = raw
+    cachedOfflineState = parsed
+    cachedOfflineIds = new Set(parsed?.ids || [])
+    return parsed
+  } catch { return null }
 }
-export const isOffline = (ytId: string) => !isDownloadRemoved(ytId) && Boolean(offlineState()?.ids.includes(ytId))
+export const isOffline = (ytId: string) => {
+  if (isDownloadRemoved(ytId)) return false
+  offlineState()
+  return cachedOfflineIds.has(ytId)
+}
 export function offlineTracks(): Track[] {
-  try { return JSON.parse(localStorage.getItem('ytm.offlineTracks') || '[]') } catch { return [] }
+  try {
+    const raw = localStorage.getItem('ytm.offlineTracks')
+    if (raw === cachedOfflineTracksRaw) return cachedOfflineTracksList
+    const parsed: Track[] = raw ? JSON.parse(raw) : []
+    cachedOfflineTracksRaw = raw
+    cachedOfflineTracksList = Array.isArray(parsed) ? parsed : []
+    return cachedOfflineTracksList
+  } catch { return [] }
 }
 const supported = () => typeof caches !== 'undefined'
 

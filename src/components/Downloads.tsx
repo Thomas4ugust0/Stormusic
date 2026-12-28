@@ -5,16 +5,16 @@ import WaveformProgress from './WaveformProgress'
 import { CheckCircleIcon, DownloadIcon, TrashIcon } from './Icons'
 import { libraryRequest, type Library, type LibraryTrack } from '../lib/libraryClient'
 import { deleteDownload, pendingDownloadDeletes } from '../lib/downloadActions'
-import { isDownloadRemoved } from '../lib/listeningPolicy'
+import { isDownloadRemoved, isUnplayable } from '../lib/listeningPolicy'
 
-export default function Downloads({ data, error, refresh, play, native = false }: { data: Library | null; error: string; refresh: () => void; play: (track: LibraryTrack) => void; native?: boolean }) {
+export default function Downloads({ data, error, refresh, play, native = false }: { data: Library | null; error: string; refresh: () => void; play: (track: LibraryTrack, list: LibraryTrack[], index: number) => void; native?: boolean }) {
   const [removing, setRemoving] = useState<LibraryTrack | null>(null)
   const [starting, setStarting] = useState(false)
   const [cleaning, setCleaning] = useState(false)
   const [message, setMessage] = useState('')
   const [mirror, setMirror] = useState(() => localStorage.getItem('ytm.mirrorPaused') !== '1')
   const summary = data?.summary
-  const tracks = data?.tracks.filter(t => !isDownloadRemoved(t.id)) || []
+  const tracks = data?.tracks.filter(t => !isDownloadRemoved(t.id) && !isUnplayable(t.id) && t.status !== 'failed') || []
   const done = tracks.filter(t => t.status === 'done')
   const pending = pendingDownloadDeletes().length
   const totalMinutes = Math.floor(done.reduce((n, t) => n + t.duration, 0) / 60)
@@ -89,7 +89,7 @@ export default function Downloads({ data, error, refresh, play, native = false }
 
       <div className="mt-4 flex flex-wrap gap-2">
         <button
-          disabled={starting || summary?.running || !tracks.some(t => t.status !== 'done')}
+          disabled={starting || summary?.running || (!tracks.some(t => t.status !== 'done') && !(summary?.failed || 0))}
           onClick={async () => {
             setStarting(true); setMessage('')
             try { await libraryRequest('/run', 'POST'); setMessage('Fila iniciada. Acompanhe o progresso abaixo.'); refresh() }
@@ -116,11 +116,11 @@ export default function Downloads({ data, error, refresh, play, native = false }
               <div className="flex items-center gap-3">
                 <button
                   disabled={track.status !== 'done'}
-                  onClick={() => play(track)}
+                  onClick={() => play(track, done, Math.max(0, done.findIndex(t => t.id === track.id)))}
                   aria-label={'Tocar ' + track.title}
                   className="pressable shrink-0 disabled:opacity-55"
                 >
-                  <img src={`https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`} alt="" className="h-11 w-11 rounded-lg object-cover bg-white/[0.06]" />
+                  <img src={`https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`} alt="" loading="lazy" decoding="async" className="h-11 w-11 rounded-lg object-cover bg-white/[0.06]" />
                 </button>
                 <div className="min-w-0 flex-1">
                   <p className="line-clamp-2 text-[14px] font-medium leading-snug text-white/95">{track.title}</p>

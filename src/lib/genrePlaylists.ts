@@ -1,6 +1,6 @@
 import { GENRES, TRACKS, type Track } from './data.ts'
 import { isUnplayable } from './listeningPolicy.ts'
-import { isLikelyInstrumental } from './musicFilter.ts'
+import { isUnwantedTrack } from './musicFilter.ts'
 import { searchMusic } from './stream.ts'
 import type { Feedback, Profile } from './supermix.ts'
 import { artistKey, eligibleTracks, hitToGenreTrack, model, sameSong, titleKey } from './taste.ts'
@@ -90,9 +90,9 @@ function mergeAndRank(
     const t: Track = raw.genre === genreId ? raw : { ...raw, genre: genreId }
     if (seenIds.has(t.ytId) || isUnplayable(t.ytId)) continue
     if (t.dur > 720) continue
-    if (isLikelyInstrumental(t.title, t.artist, genreId, t.ytId)) continue
+    if (isUnwantedTrack(t.title, t.artist, genreId, t.sub, t.ytId)) continue
     if (m.vote.get(t.ytId) === 'dislike') continue
-    const tk = titleKey(t.title)
+    const tk = titleKey(t.title, t.artist)
     if (seenTitles.some(prev => sameSong(prev, tk))) continue
 
     seenIds.add(t.ytId)
@@ -198,7 +198,7 @@ export async function syncUserGenrePlaylists(
       const hits = await searchMusic(query)
       fetched++
       const onlineTracks = hits
-        .filter(h => !isLikelyInstrumental(h.title, h.artist, genreId, h.id))
+        .filter(h => !isUnwantedTrack(h.title, h.artist, genreId, h.album || '', h.id))
         .map(h => hitToGenreTrack(h, genreId))
       const merged = mergeAndRank(genreId, [...onlineTracks, ...(existing?.tracks || [])], profile, day)
       store.byGenre[genreId] = { at: Date.now(), source: 'online', query, tracks: merged }
@@ -235,7 +235,7 @@ export async function loadGenrePlaylist(
       const query = dailyGenreQuery(genreId, profile, day)
       const hits = await searchMusic(query)
       const onlineTracks = hits
-        .filter(h => !isLikelyInstrumental(h.title, h.artist, genreId, h.id))
+        .filter(h => !isUnwantedTrack(h.title, h.artist, genreId, h.album || '', h.id))
         .map(h => hitToGenreTrack(h, genreId))
       const freshStore = loadStore(day)
       const merged = mergeAndRank(genreId, [...onlineTracks, ...(freshStore.byGenre[genreId]?.tracks || [])], profile, day)
@@ -250,6 +250,22 @@ export async function loadGenrePlaylist(
   })()
   inflight.set(key, work)
   return work
+}
+
+export function purgeUnplayableFromGenrePlaylists(ids: string[], now = Date.now()) {
+  if (!ids.length) return
+  const bad = new Set(ids)
+  const day = localDayKey(now)
+  const store = loadStore(day)
+  let dirty = false
+  for (const entry of Object.values(store.byGenre)) {
+    const filtered = entry.tracks.filter(t => !bad.has(t.ytId))
+    if (filtered.length !== entry.tracks.length) {
+      entry.tracks = filtered
+      dirty = true
+    }
+  }
+  if (dirty) saveStore(store)
 }
 
 /** Synchronous read of today's rotating playlist for any genre (respecting repeat policy & dislikes). */

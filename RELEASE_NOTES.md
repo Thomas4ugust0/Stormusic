@@ -1,0 +1,65 @@
+# Notas da versão — Stormusic
+
+## [1.4.6] — Correção de travamentos e resposta instantânea na reprodução
+- **Fim do congelamento ao tocar músicas:** eliminado o loop de sincronização por segundo entre o serviço Android e a interface que sobrecarregava a thread principal com recompilação de regex e filtragem repetitiva da fila durante a reprodução.
+- **Comunicação nativa ultra-leve:** snapshots incrementais (delta) e envio direto via `WebMessage` reduzem em até 1000× o tráfego de dados entre o player Android e a interface, com persistência agrupada e sem bloqueio ao pressionar play, pausar, pular ou curtir.
+- **Prioridade total para a música atual:** o motor de áudio Android agora dá prioridade à resolução da faixa que você tocou, pausando extrações de downloads em segundo plano até o áudio iniciar.
+- **Interface mais fluida e responsiva:** barra de progresso isolada sem re-renderizar a tela toda a cada segundo, gesto de deslizar o player em 60/120fps, caches em memória para curtidas/políticas e remoção de efeitos de blur pesados na rolagem do Android WebView.
+
+## [1.4.5] — Downloads muito mais rápidos, anti-repetição corrigido e botões de curtir maiores
+- **Downloads acelerados e estáveis:** envio automático de `Range` HTTP para evitar o limite de ~30 KB/s do YouTube, downloads simultâneos em paralelo (2 faixas por vez), retomada automática de arquivos parciais em quedas de rede e cascata de extração corrigida para eliminar falhas repetidas em retentativas.
+- **Anti-repetição corrigido em todas as camadas:** resolvido o bug que permitia tocar duas versões da mesma música seguidas (como `"Espresso"` e `"Sabrina Carpenter - Espresso (Official Video)"`), sincronização imediata do intervalo de não repetição e do histórico entre a interface e o serviço Android, além de poda automática em tempo real de duplicatas na fila e nas baixadas offline.
+- **Botões de Gostei e Não gostei maiores:** ícones e áreas de toque ampliados no miniplayer flutuante e no player em tela cheia para facilitar o uso com uma mão.
+
+## [1.4.4] — Migração do Spotify, Playlists completas, busca de artistas e anti-repetição reforçado
+- Migração completa do Spotify: importe o pacote oficial ("Baixe seus dados" em .zip ou .json, Dados da conta e Histórico ampliado) para calibrar recomendações do Supermix com o seu gosto e mesclar sua biblioteca direto nas Curtidas, ou traga playlists públicas instantaneamente por link (`open.spotify.com/playlist/...`).
+- Nova aba dedicada **Playlists** no lugar de Amostras: concentra Supermix, Músicas baixadas, Curtidas, playlists criadas e playlists migradas do Spotify, com busca integrada dentro da própria playlist para adicionar músicas com um toque.
+- Busca livre e dedicada de artistas no Onboarding (YouTube Music + Deezer) com equilíbrio anti-monopólio para manter o Supermix variado e fiel ao seu gosto.
+- Metadados completos nas buscas do YouTube Music (eliminando "Desconhecido" e o rótulo repetitivo "• Música"), cabeçalho com nome Stormusic em branco e foco limpo sem borda vermelha nos campos de busca.
+- Reforço no intervalo anti-repetição do Supermix: agora bloqueia também versões alternativas/remasterizadas da mesma música com ID diferente, aposenta faixas puladas dos downloads automáticos e prioriza faixas inéditas ao atualizar o Supermix.
+
+## [1.4.3] — Busca dentro de playlists e refinamento de interface
+- Busca integrada diretamente dentro de cada playlist: pesquise músicas sem sair da playlist e adicione ou remova faixas com um toque.
+- No Onboarding, pressionar Enter ao pesquisar um artista agora recolhe o teclado e exibe os artistas encontrados para seleção, sem adicionar texto digitado automaticamente.
+- Removida a borda vermelha retangular ao focar campos de busca para manter a estética limpa do app.
+- Correção automática do artista em faixas antigas que ainda estavam salvas em cache como "Desconhecido".
+
+## [1.4.2] — Busca dedicada de artistas, metadados completos e ajuste visual
+- Busca dedicada de artistas e bandas no Onboarding (YouTube Music + fallback Deezer): agora encontrar qualquer artista — de grandes bandas como AC/DC e Twenty One Pilots até artistas independentes menores — exibe foto oficial, nome correto e funciona mesmo sem pontuação exata.
+- Busca de músicas migrada para metadados estruturados do YouTube Music, eliminando a exibição de "Desconhecido" e trazendo nome real do artista, álbum e duração correta (com extração inteligente também no rádio e ao resolver faixas).
+- Nome "Stormusic" no cabeçalho ajustado para exibição inteiramente em branco.
+
+## [1.4.1] — Aba Playlists dedicada, busca livre de artistas no onboarding e correções
+- Nova aba **Playlists** no lugar de Amostras: reúne em um só lugar o **Supermix**, **Músicas baixadas**, **Curtidas**, suas playlists criadas e playlists migradas do Spotify — deixando a aba **Biblioteca** limpa e focada em preferências, perfil musical, áudio e atualizações.
+- Busca livre de artistas no Onboarding: pesquise e adicione qualquer artista (ex.: Bon Jovi, Djavan…) além das sugestões por gênero; o algoritmo usa seus artistas escolhidos para guiar a proximidade musical do Supermix com limite anti-monopólio (sem inundar a fila com um único artista).
+- Corrigido o transbordamento do seletor de abas no modal **Importar do Spotify** em telas estreitas.
+- Importação do pacote oficial do Spotify (.zip / .json) e links de playlists públicas, com mesclagem direta nas Curtidas e seletor nativo de arquivos no Android.
+
+## [1.4.0] — Migração do Spotify e Playlists
+- Importação do pacote oficial do Spotify ("Baixe seus dados" em .zip ou .json, incluindo Dados da conta e Histórico ampliado): o Stormusic analisa histórico, artistas seguidos, buscas, inferências e faixas curtidas para calibrar o Supermix com o seu gosto desde o primeiro minuto.
+- Importação instantânea de playlists públicas do Spotify por link (`open.spotify.com/playlist/...`), sem precisar esperar o pacote de dados.
+- Sistema completo de Playlists na Biblioteca e no Início: crie, renomeie, reorganize, exclua (com Desfazer), salve músicas direto do player ou da busca e ouça suas playlists em sequência ou no modo aleatório.
+- Músicas salvas em "Sua Biblioteca" do Spotify são mescladas diretamente nas Curtidas do Stormusic, com sincronização inteligente de faixas em segundo plano e sob demanda ao tocar.
+- Seletor nativo de arquivos habilitado no app Android para importar arquivos .zip e .json diretamente do aparelho.
+
+## [1.3.3] — Filtro anti-plateia e validador de faixas mais rápido
+- Detecção aprimorada de faixas ao vivo e com plateia: o app agora filtra apresentações com público batendo palma, cantando junto, falas por cima, DVDs, podcasts e reações em todas as camadas (busca, Supermix, playlists de gênero, plano diário e validação de metadados completos), priorizando versões de estúdio oficiais.
+- Validador de faixas muito mais ágil: timeouts mais curtos, clientes rápidos priorizados antes do fallback lento, reutilização do extrator, pré-validação paralela das próximas faixas e troca imediata para a próxima música válida sem repetições desnecessárias.
+
+## [1.3.2] — Atualizações automáticas no Android e Windows
+- Detecção automática de novas versões ao abrir o Stormusic (e em segundo plano), exibindo o aviso de atualização e as notas da versão sem precisar verificar manualmente.
+- Suporte completo a atualizações diretas no app Desktop (Windows) com verificação SHA-256, troca automática do executável portátil e toggle Estável/Beta nas duas direções.
+- Restauração completa de todas as músicas curtidas e quarentena segura apenas para falhas permanentes.
+- Rework completo do player: reprodução contínua com retry silencioso, cascata multi-cliente e pré-aquecimento em segundo plano.
+
+## [1.3.1] — Restauração completa de Curtidas & quarentena mais segura
+- Restaurada a exibição de todas as músicas curtidas (curtidas nunca mais são ocultadas por exclusão de downloads offline ou quarentena temporária).
+- Quarentena no Android agora só marca faixas como indisponíveis em falhas permanentes confirmadas, evitando falsos positivos por oscilação de rede.
+- Votos explícitos de curtida/descurtida são preservados permanentemente mesmo quando o histórico de reprodução ultrapassa 3.000 eventos.
+
+## [1.3.0] — Rework do Player & Atualizações no App
+- Reprodução contínua sem interrupções: faixas com erro transitório são re-resolvidas silenciosamente e faixas permanentemente indisponíveis são removidas da fila e colocadas em quarentena automaticamente.
+- Extração multi-cliente mais resiliente (cascata automática entre clientes compatíveis) e pré-aquecimento em segundo plano para resposta mais rápida ao tocar nas músicas.
+- Filtragem completa em todas as listas (Supermix, Busca, Curtidas, Gêneros e Baixadas) para não exibir músicas quebradas ao usuário.
+- Atualizações diretas dentro do app com notas da versão (patch notes) e opção para escolher entre o canal Estável (padrão) e o canal Beta nas configurações da Biblioteca.
+- Correção de travamentos em buffering infinito, retomada ao fim da fila e continuação automática ao tocar faixas baixadas.

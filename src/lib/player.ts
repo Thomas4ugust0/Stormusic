@@ -1,8 +1,21 @@
 import { initialPlayer, reduce, type PlayerEvent, type PlayerState } from './playerMachine.ts'
 import { AudioEffects, type AudioSettings } from './audioEffects.ts'
+import { isPermanentTrackFailure } from './listeningPolicy.ts'
 
 type Source = { url: string; duration?: number; source: string }
-export type PlayerHooks = { state: (state: PlayerState) => void; time: (time: number, duration: number) => void; ended: (crossfade?: boolean) => void; warning: (message: string) => void; source: (value: Source) => void }
+export type ResolveTrackFn = (forceRefresh?: boolean) => Promise<Source>
+export type PlayerHooks = {
+  state: (state: PlayerState) => void
+  time: (time: number, duration: number) => void
+  ended: (crossfade?: boolean) => void
+  warning: (message: string) => void
+  source: (value: Source) => void
+  trackFailed?: (id: string, message: string, permanent: boolean) => void
+  prepareFailed?: (id: string, message: string) => void
+}
+const STALL_TIMEOUT_MS = 5000
+const isTimeoutMessage = (message: string) => /demorou demais|timeout|timed out|tempo esgotado|abort/i.test(message)
+
 /** Owns both audio elements. React never resolves or starts a stale element. */
 export class Player {
   state = initialPlayer
@@ -20,6 +33,8 @@ export class Player {
   crossfadePending = false
   fadeTimer: ReturnType<typeof setInterval> | undefined
   fadingFrom: HTMLAudioElement | null = null
+  currentResolver: ResolveTrackFn | null = null
+  retriedTrack = ''
   hooks: PlayerHooks
   visibilityChanged = () => {
     if (document.hidden) { this.crossfadePending = false; this.stopFade() }
@@ -42,8 +57,7 @@ export class Player {
       element.onpause = () => { const pending = this.internalPauses.get(element) || 0; if (pending) { this.internalPauses.set(element, pending - 1); return } if (element === this.audio && !element.ended && element.dataset.ready === '1' && element.paused) this.dispatch({ type: 'AUDIO_PAUSED' }) }
       element.onwaiting = () => {
         if (element !== this.audio || !this.state.wantPlay) return
-        this.dispatch({ type: 'AUDIO_WAITING' }); this.clearWaiting()
-        this.waiting = setTimeout(() => { if (!this.state.wantPlay) return; this.hooks.warning('Faixa sem resposta; avançando.'); this.advance() }, 8000)
+        this.dispatch({ type: 'AUDIO_WAITING' }); this.armWaiting()
       }
       element.ontimeupdate = () => {
         if (element !== this.audio) return
@@ -59,8 +73,46 @@ export class Player {
         }
       }
       element.onended = () => { if (element !== this.audio) return; this.endedAt = performance.now(); this.dispatch({ type: 'AUDIO_ENDED' }); this.advance() }
-      element.onerror = () => { if (element === this.audio && element.dataset.ready === '1') { this.clearWaiting(); this.dispatch({ type: 'AUDIO_ERROR' }); this.hooks.warning('Falha na reprodução. Tente novamente.') } }
+      element.onerror = () => {
+        if (element === this.audio && element.dataset.ready === '1') {
+          void this.handleMediaError(element)
+        }
+      }
     }
+  }
+  async handleMediaError(element: HTMLAudioElement) {
+    this.clearWaiting()
+    const id = this.state.trackId
+    const requestId = this.state.requestId
+    if (id && this.currentResolver && this.retriedTrack !== id) {
+      this.retriedTrack = id
+      element.dataset.ready = '0'
+      try {
+        const refreshed = await this.currentResolver(true)
+        if (requestId !== this.state.requestId || element !== this.audio) return
+        element.src = refreshed.url
+        this.effects.ensure(refreshed.url)
+        this.effects.resetLevel(this.active)
+        this.effects.setFade(this.active, 1)
+        element.dataset.ready = '1'
+        this.hooks.source(refreshed)
+        this.dispatch({ type: 'RESOLVED', requestId })
+        if (this.state.wantPlay) await this.play()
+        return
+      } catch (error) {
+        if (requestId !== this.state.requestId) return
+        const message = error instanceof Error ? error.message : 'Falha na reprodução'
+        if (this.hooks.trackFailed) {
+          this.hooks.trackFailed(id, message, isPermanentTrackFailure(message))
+          return
+        }
+      }
+    }
+    if (id && this.hooks.trackFailed) {
+      this.hooks.trackFailed(id, 'Falha na reprodução', false)
+      return
+    }
+    this.dispatch({ type: 'AUDIO_ERROR' })
   }
   pause(element: HTMLAudioElement) { if (!element.paused) this.internalPauses.set(element, (this.internalPauses.get(element) || 0) + 1); element.pause() }
   advance(crossfade = false) { if (this.advancing) return; this.advancing = true; this.crossfadePending = crossfade; this.hooks.ended(crossfade) }
@@ -79,12 +131,29 @@ export class Player {
   async play() {
     const element = this.audio, requestId = this.state.requestId
     try { this.effects.resume(); await element.play(); if (!this.state.wantPlay || element !== this.audio) this.pause(element) }
-    catch { if (element !== this.audio || requestId !== this.state.requestId) return; this.dispatch({ type: 'USER_PAUSE' }); this.hooks.warning('Toque em reproduzir para iniciar o áudio.') }
+    catch (error) {
+      if (element !== this.audio || requestId !== this.state.requestId) return
+      const name = error instanceof Error ? error.name : ''
+      const message = error instanceof Error ? error.message : ''
+      if (name === 'AbortError') return
+      if (name === 'NotAllowedError' || message.includes('NotAllowedError')) {
+        this.dispatch({ type: 'USER_PAUSE' })
+        this.hooks.warning('Toque em reproduzir para iniciar o áudio.')
+        return
+      }
+      if (this.state.trackId && this.hooks.trackFailed) {
+        this.hooks.trackFailed(this.state.trackId, message || 'Falha na reprodução', false)
+        return
+      }
+      this.dispatch({ type: 'USER_PAUSE' })
+    }
   }
-  async load(id: string, resolve: () => Promise<Source>) {
+  async load(id: string, resolve: ResolveTrackFn) {
     const old = this.audio
     const crossfade = this.crossfadePending && this.prepared?.id === id && this.state.wantPlay && !old.paused
     this.crossfadePending = false; this.advancing = false; this.clearWaiting(); this.stopFade(); this.dispatch({ type: 'TRACK_CHANGE', trackId: id })
+    this.currentResolver = resolve
+    this.retriedTrack = ''
     const requestId = this.state.requestId
     old.dataset.ready = '0'
     if (this.prepared?.id === id) {
@@ -108,27 +177,55 @@ export class Player {
     this.generation++; this.prepared = null; this.preparing = ''
     this.pause(old); old.removeAttribute('src'); old.load()
     try {
-      const source = await resolve()
+      let source: Source
+      try {
+        source = await resolve(false)
+      } catch (firstError) {
+        if (requestId !== this.state.requestId) return
+        const firstMsg = firstError instanceof Error ? firstError.message : ''
+        if (isPermanentTrackFailure(firstMsg) || isTimeoutMessage(firstMsg)) throw firstError
+        this.retriedTrack = id
+        source = await resolve(true)
+      }
       if (requestId !== this.state.requestId) return
       this.audio.src = source.url; this.effects.ensure(source.url); this.effects.resetLevel(this.active); this.effects.setFade(this.active, 1)
       this.audio.dataset.ready = '1'; this.hooks.source(source)
       this.dispatch({ type: 'RESOLVED', requestId })
-      if (this.state.wantPlay) await this.play()
+      if (this.state.wantPlay) {
+        this.armWaiting()
+        await this.play()
+      }
     } catch (error) {
       if (requestId !== this.state.requestId) return
-      this.dispatch({ type: 'RESOLVE_FAILED', requestId }); this.hooks.warning(error instanceof Error ? error.message : 'Não foi possível tocar a faixa.')
+      const message = error instanceof Error ? error.message : 'Não foi possível tocar a faixa.'
+      if (this.hooks.trackFailed) {
+        this.hooks.trackFailed(id, message, isPermanentTrackFailure(message))
+        return
+      }
+      this.dispatch({ type: 'RESOLVE_FAILED', requestId })
     }
   }
-  async prepare(id: string, resolve: () => Promise<Source>) {
+  async prepare(id: string, resolve: ResolveTrackFn) {
     // The inactive element still carries the outgoing song until the overlap ends.
     if (this.fadingFrom || this.crossfadePending) return
     if (this.prepared?.id === id || this.preparing === id) return
     this.preparing = id; this.prepared = null
     const generation = ++this.generation, element = this.elements[1 - this.active]
     element.dataset.ready = '0'; this.pause(element); element.removeAttribute('src'); element.load()
-    try { const source = await resolve(); if (generation !== this.generation || element === this.audio) return; element.src = source.url; element.load(); this.prepared = { id, source } }
-    catch { /* The ordinary load path reports errors if this track becomes current. */ }
+    try { const source = await resolve(false); if (generation !== this.generation || element === this.audio) return; element.src = source.url; element.load(); this.prepared = { id, source } }
+    catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      if (isPermanentTrackFailure(message)) this.hooks.prepareFailed?.(id, message)
+    }
     finally { if (generation === this.generation) this.preparing = '' }
+  }
+  armWaiting() {
+    this.clearWaiting()
+    const expectedId = this.state.requestId
+    this.waiting = setTimeout(() => {
+      if (!this.state.wantPlay || this.state.requestId !== expectedId || this.state.status === 'playing') return
+      this.advance()
+    }, STALL_TIMEOUT_MS)
   }
   clearWaiting() { clearTimeout(this.waiting); this.waiting = undefined }
   setAudioSettings(settings: AudioSettings) {
