@@ -7,6 +7,9 @@ function normalizeText(value: string): string {
 const UNWANTED_INSTRUMENTAL_ALWAYS_RE = /(?:^|[^a-z])(karaoke|backing track|playback|no vocals?|without vocals?|sem (?:voz|vocal)|minus one|beat only)(?:$|[^a-z])/
 const UNWANTED_INSTRUMENTAL_VOCAL_GENRE_RE = /(?:^|[^a-z])(instrumental version|versao instrumental|instrumental cover|karaoke version)(?:$|[^a-z])/
 
+const DERIVATIVE_EDIT_EXPLICIT_RE = /(?:^|[^a-z0-9])(slowed\s*(?:\+|&|and|e|\/|\s)\s*(?:reverb|pitched)|reverb\s*(?:\+|&|and|e|\/)\s*slowed|sped\s*up|speed\s*up\s*(?:version|edit|remix)?|nightcore|8d\s*(?:audio|music|version|mix)?|bass\s*boosted|bassboosted|pitched\s*(?:down|up)|tiktok\s*(?:version|edit|remix)|1\s*hour\s*(?:loop|version)|10\s*hours?|pot[- ]?pourri|pout[- ]?pourri)(?:$|[^a-z0-9])/
+const QUALIFIER_DERIVATIVE_EDIT_RE = /(?:^|[^a-z0-9])(slowed|reverb|sped\s*up|nightcore|8d|pitched\s*(?:down|up)|chipmunk|mashup|megamix|medley|pot[- ]?pourri|looped|bass\s*boosted|tiktok)(?:$|[^a-z0-9])/
+
 // Unmistakable live / audience / crowd / commentary markers anywhere in title or album.
 const AUDIENCE_EXPLICIT_RE = /(?:^|[^a-z0-9])(ao vivo|gravad[oa] ao vivo|gravacao ao vivo|gravacao do dvd|do dvd|no dvd|dvd oficial|dvd completo|clipe do dvd|video oficial do dvd|faixa do dvd|parte do dvd|com plateia|com publico|plateia cantando|publico cantando|galera cantando|multidao cantando|torcida cantando|palmas da plateia|no show|em show|show ao vivo|show completo|pocket show|acustico mtv|mtv ao vivo|luau mtv|mtv unplugged|unplugged|ministracao|espontaneo|pregacao|sermao|testemunho|culto ao vivo|conferencia ao vivo|oracao ao vivo|palavra ao vivo|louvor ao vivo|live at|live from|live in|live on|live @|live performance|live version|live concert|live recording|live session|live acoustic|live set|live show|live tour|live video|live audio|official live|live medley|live jam|live rip|live broadcast|live studio audience|in concert|concert version|concert film|concert recording|full concert|full show|full set|tiny desk|live lounge|vevo live|audiotree live|live on kexp|jools holland|later with jools|saturday night live|snl performance|jimmy fallon|jimmy kimmel|stephen colbert|graham norton|james corden|halftime show|crowd singing|audience singing|with crowd|with audience|crowd noise|crowd reaction|sing[- ]?along|fancam|fan cam|bootleg|soundboard|en vivo|en directo|grabado en vivo|sesion en vivo|desde el estadio|desde el auditorio|podcast|entrevista|interview|reagindo|reaction to|reacting to|reacao a|comentando|falando sobre|bastidores|behind the scenes|making of|soundcheck|passagem de som|rehearsal|ensaio|radio rip|dj talk|intro talk|audiobook)(?:$|[^a-z0-9])/
 
@@ -77,6 +80,21 @@ export function isLikelyLiveOrAudience(title: string, artist = '', album = ''): 
 }
 
 const unwantedCache = new Map<string, boolean>()
+
+/**
+ * Detects fan/social derivative edits (slowed + reverb, sped up, nightcore, 8D,
+ * bass boosted, medleys/pot-pourri) for auto-recommendations without blocking
+ * legitimate studio songs whose titles happen to contain "Slow", "Speed", or "Reverb".
+ */
+export function isLikelyDerivativeEdit(title: string): boolean {
+  const normTitle = normalizeText(title || '')
+  if (!normTitle) return false
+  if (DERIVATIVE_EDIT_EXPLICIT_RE.test(normTitle)) return true
+  for (const qualifier of extractQualifiers(normTitle)) {
+    if (QUALIFIER_DERIVATIVE_EDIT_RE.test(qualifier)) return true
+  }
+  return false
+}
 
 /** Unified quality gate: studio/pure music only (no karaoke/backing tracks, no crowd/live/talking). */
 export function isUnwantedTrack(title: string, artist = '', genre = '', album = '', id = ''): boolean {

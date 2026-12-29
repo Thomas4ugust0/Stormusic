@@ -309,7 +309,19 @@ export const invalidate = (ytId: string) => {
 }
 
 // --- Busca (YouTube Music, somente aba "Músicas") -------------------------
-export type SearchHit = { id: string; title: string; artist: string; album?: string | null; duration?: number | null }
+export type SearchHit = { id: string; title: string; artist: string; album?: string | null; duration?: number | null; year?: number | null }
+export type RadioMetadata = {
+  seedArtist?: string
+  seedYear?: number | null
+  subgenre?: string | null
+  tags?: string[]
+  similarArtists?: string[]
+  upNext?: SearchHit[]
+  related?: SearchHit[]
+  subgenreTracks?: SearchHit[]
+  sameArtistTracks?: SearchHit[]
+}
+export type RichRelatedResponse = { results: SearchHit[]; radio?: RadioMetadata }
 export type ArtistSearchHit = { name: string; subtitle?: string; image?: string | null }
 
 const searchResults = new Map<string, { hits: SearchHit[]; until: number }>()
@@ -375,12 +387,45 @@ export async function searchMusic(q: string): Promise<SearchHit[]> {
 }
 
 /** YouTube Music radio for a track: what the YouTube algorithm would play next. */
-export async function relatedMusic(ytId: string): Promise<SearchHit[]> {
-  if (getMode() === 'local') return (await (await localRequest(`/api/v1/audio/related?id=${encodeURIComponent(ytId)}&limit=25`)).json()).results
+export async function relatedMusic(ytId: string, limit = 40): Promise<SearchHit[]> {
+  if (getMode() === 'local') return (await (await localRequest(`/api/v1/audio/related?id=${encodeURIComponent(ytId)}&limit=${limit}`)).json()).results
   const c = getAudioFlow()
   if (!c.url) throw new AudioFlowError('no_url', 'AudioFlow não configurada')
-  const r = await af(c, `/api/v1/audio/related?id=${encodeURIComponent(ytId)}&limit=25`, {}, 30000)
+  const r = await af(c, `/api/v1/audio/related?id=${encodeURIComponent(ytId)}&limit=${limit}`, {}, 30000)
   return (await r.json()).results as SearchHit[]
+}
+
+const richRelatedCache = new Map<string, { data: RichRelatedResponse; until: number }>()
+const richRelatedInflight = new Map<string, Promise<RichRelatedResponse>>()
+
+/** Rich YouTube Music radio context (upNext + curated related + similar artists + subgenre chip). */
+export async function relatedMusicRich(ytId: string, limit = 40): Promise<RichRelatedResponse> {
+  if (getMode() !== 'local') {
+    const results = await relatedMusic(ytId, limit)
+    return { results }
+  }
+  const key = `${ytId}:${limit}`
+  const cached = richRelatedCache.get(key)
+  if (cached && cached.until > Date.now()) return cached.data
+  richRelatedCache.delete(key)
+  const pending = richRelatedInflight.get(key)
+  if (pending) return pending
+  const work = localRequest(`/api/v1/audio/related?id=${encodeURIComponent(ytId)}&limit=${limit}&rich=1`, {}, 30000)
+    .then(r => r.json() as Promise<RichRelatedResponse>)
+    .then(data => {
+      const normalized: RichRelatedResponse = {
+        results: Array.isArray(data?.results) ? data.results : [],
+        radio: data?.radio,
+      }
+      if (normalized.results.length) {
+        richRelatedCache.set(key, { data: normalized, until: Date.now() + 6 * 3600_000 })
+        if (richRelatedCache.size > 48) richRelatedCache.delete(richRelatedCache.keys().next().value!)
+      }
+      return normalized
+    })
+    .finally(() => richRelatedInflight.delete(key))
+  richRelatedInflight.set(key, work)
+  return work
 }
 
 export type SpotifyPublicPlaylistResponse = {

@@ -1,6 +1,6 @@
 import { GENRES, TRACKS, type Track } from './data.ts'
 import { isUnplayable } from './listeningPolicy.ts'
-import { isUnwantedTrack } from './musicFilter.ts'
+import { isLikelyDerivativeEdit, isUnwantedTrack } from './musicFilter.ts'
 import { searchMusic } from './stream.ts'
 import type { Feedback, Profile } from './supermix.ts'
 import { artistKey, eligibleTracks, hitToGenreTrack, model, sameSong, titleKey } from './taste.ts'
@@ -90,7 +90,7 @@ function mergeAndRank(
     const t: Track = raw.genre === genreId ? raw : { ...raw, genre: genreId }
     if (seenIds.has(t.ytId) || isUnplayable(t.ytId)) continue
     if (t.dur > 720) continue
-    if (isUnwantedTrack(t.title, t.artist, genreId, t.sub, t.ytId)) continue
+    if (isUnwantedTrack(t.title, t.artist, genreId, t.sub, t.ytId) || isLikelyDerivativeEdit(t.title)) continue
     if (m.vote.get(t.ytId) === 'dislike') continue
     const tk = titleKey(t.title, t.artist)
     if (seenTitles.some(prev => sameSong(prev, tk))) continue

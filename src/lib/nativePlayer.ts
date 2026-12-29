@@ -96,10 +96,12 @@ export class NativePlayer {
   duration = 0
   ended = false
   pendingTrack = ''
+  deferredQueue: { selected: string; tracks: Track[] } | null = null
   disposed = false
   appliedSignature = ''
   repeatDays = getRepeatDays()
   ignoreRepeatNext = false
+  allowSelectedRepeatNext = false
   feedbackRevision = 0
   feedbackSignature = ''
   policySignature = ''
@@ -212,6 +214,25 @@ export class NativePlayer {
         || prevState.wantPlay !== snapshot.wantPlay
         || changed
       this.state = { status: snapshot.status, wantPlay: snapshot.wantPlay, trackId: snapshot.trackId || null, requestId: sequence }
+      // If the UI updated the queue (e.g. cached radio results) while initial load(selected) was still in-flight,
+      // flush the newer queue now instead of reverting the UI back to the 1-track placeholder snapshot.
+      if (this.deferredQueue && this.deferredQueue.selected === snapshot.trackId) {
+        const pendingSync = this.deferredQueue
+        this.deferredQueue = null
+        if (this.signature(pendingSync.tracks) !== this.appliedSignature) {
+          snapshot.tracks = pendingSync.tracks
+          snapshot.tracksChanged = false
+          this.tracks = pendingSync.tracks
+          void this.command({
+            type: 'queue',
+            tracks: pendingSync.tracks,
+            selected: pendingSync.selected,
+            expected: pendingSync.selected,
+            preserve: true,
+            repeatDays: getRepeatDays(),
+          })
+        }
+      }
       const finished = snapshot.ended && !this.ended
       this.position = snapshot.position; this.duration = snapshot.duration; this.ended = snapshot.ended
       if (stateChanged) {
@@ -246,7 +267,12 @@ export class NativePlayer {
   setQueue(tracks: Track[], selected: string | undefined) {
     this.tracks = tracks
     const days = getRepeatDays()
+    if (selected && this.pendingTrack === selected && this.state.trackId !== selected) {
+      this.deferredQueue = { selected, tracks }
+      return
+    }
     if (selected && this.state.trackId === selected && (this.signature(tracks) !== this.appliedSignature || days !== this.repeatDays)) {
+      this.deferredQueue = null
       this.repeatDays = days
       void this.command({ type: 'queue', tracks, selected, expected: selected, preserve: true, repeatDays: getRepeatDays() })
     }
@@ -287,7 +313,9 @@ export class NativePlayer {
     if (this.state.trackId === id && this.state.status !== 'error' && !this.ended) return
     this.pendingTrack = id
     const ignoreRepeat = this.ignoreRepeatNext
+    const allowSelectedRepeat = this.allowSelectedRepeatNext
     this.ignoreRepeatNext = false
+    this.allowSelectedRepeatNext = false
     await this.command({
       type: 'queue',
       tracks: this.tracks,
@@ -295,6 +323,7 @@ export class NativePlayer {
       play: this.state.wantPlay,
       repeatDays: getRepeatDays(),
       ...(ignoreRepeat ? { ignoreRepeat: true } : {}),
+      ...(allowSelectedRepeat ? { allowSelectedRepeat: true } : {}),
     })
     if (this.pendingTrack === id) this.pendingTrack = ''
   }

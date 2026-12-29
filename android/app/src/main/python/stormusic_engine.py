@@ -42,6 +42,17 @@ UNWANTED_INSTRUMENTAL_RE = re.compile(
     r"sem (?:voz|vocal)|minus one|beat only|instrumental version|versao instrumental|"
     r"instrumental cover|karaoke version)(?:$|[^a-z])"
 )
+DERIVATIVE_EDIT_EXPLICIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(slowed\s*(?:\+|&|and|e|/|\s)\s*(?:reverb|pitched)|"
+    r"reverb\s*(?:\+|&|and|e|/)\s*slowed|sped\s*up|speed\s*up\s*(?:version|edit|remix)?|"
+    r"nightcore|8d\s*(?:audio|music|version|mix)?|bass\s*boosted|bassboosted|"
+    r"pitched\s*(?:down|up)|tiktok\s*(?:version|edit|remix)|"
+    r"1\s*hour\s*(?:loop|version)|10\s*hours?|pot[- ]?pourri|pout[- ]?pourri)(?:$|[^a-z0-9])"
+)
+QUALIFIER_DERIVATIVE_EDIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(slowed|reverb|sped\s*up|nightcore|8d|pitched\s*(?:down|up)|"
+    r"chipmunk|mashup|megamix|medley|pot[- ]?pourri|looped|bass\s*boosted|tiktok)(?:$|[^a-z0-9])"
+)
 AUDIENCE_EXPLICIT_RE = re.compile(
     r"(?:^|[^a-z0-9])(ao vivo|gravad[oa] ao vivo|gravacao ao vivo|gravacao do dvd|do dvd|no dvd|"
     r"dvd oficial|dvd completo|clipe do dvd|video oficial do dvd|faixa do dvd|parte do dvd|"
@@ -166,6 +177,23 @@ def normalize_text(value):
 
 def is_unwanted_instrumental(title, artist=""):
     return bool(UNWANTED_INSTRUMENTAL_RE.search(normalize_text(f"{title} {artist}")))
+
+
+def is_likely_derivative_edit(title=""):
+    norm_title = normalize_text(title)
+    if not norm_title:
+        return False
+    if DERIVATIVE_EDIT_EXPLICIT_RE.search(norm_title):
+        return True
+    for match in BRACKETED_QUALIFIER_RE.finditer(norm_title):
+        qualifier = match.group(1) or match.group(2) or match.group(3) or ""
+        if qualifier and QUALIFIER_DERIVATIVE_EDIT_RE.search(qualifier):
+            return True
+    without_brackets = BRACKETED_QUALIFIER_RE.sub(" ", norm_title)
+    trailing = TRAILING_QUALIFIER_RE.search(without_brackets)
+    if trailing and QUALIFIER_DERIVATIVE_EDIT_RE.search(trailing.group(1)):
+        return True
+    return False
 
 
 def is_likely_live_or_audience(title="", artist="", album=""):
@@ -349,13 +377,26 @@ class AudioRedirect(HTTPRedirectHandler):
 SPOTIFY_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{16,32}$")
 SPOTIFY_URL_PLAYLIST_RE = re.compile(r"/(?:intl-[a-z-]+/)?(?:embed/)?playlist/([A-Za-z0-9]{16,32})", re.I)
 SPOTIFY_NEXT_DATA_RE = re.compile(r'<script\s+id="__NEXT_DATA__"\s+type="application/json">(.*?)</script>', re.I | re.S)
-YTM_INNERTUBE_URL = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+YTM_INNERTUBE_BASE = "https://music.youtube.com/youtubei/v1/"
+YTM_INNERTUBE_URL = YTM_INNERTUBE_BASE + "search?prettyPrint=false"
 YTM_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
 YTM_ARTISTS_PARAMS = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
 DURATION_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})$")
+YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 ARTIST_SEPARATOR_RE = re.compile(r"^(.{2,60}?)\s+(?:-|–|—)\s+(.{2,})$")
 CHANNEL_SUFFIX_RE = re.compile(r"\s*(?:-?\s*Topic|VEVO|Official(?:\s+Channel)?|Oficial)\s*$", re.I)
 CHANNEL_PREFIX_RE = re.compile(r"^Official\s+", re.I)
+GENERIC_RADIO_CHIPS = {
+    "tudo", "all", "em alta", "popular", "descobrir", "discover",
+    "musicas pouco conhecidas", "deep cuts", "familiar", "conhecidas",
+    "para voce", "for you",
+}
+MOOD_RADIO_CHIPS = {
+    "agitada", "relaxante", "foco", "festa", "romance", "para treinar", "treino",
+    "melancolia", "triste", "feliz", "energia", "energize", "workout", "chill",
+    "focus", "party", "sad", "happy", "feel good", "commute", "sleep", "instrumental",
+}
+DECADE_CHIP_RE = re.compile(r"^(?:anos\s+\d{4}|(?:19|20)\d0s?)$")
 
 
 def parse_duration_text(raw):
@@ -427,8 +468,8 @@ def _ssl_context():
     return _CACHED_SSL_CONTEXT
 
 
-def ytm_innertube_search(query, params):
-    body = json.dumps({
+def ytm_innertube_post(endpoint, payload, timeout=8):
+    body_obj = {
         "context": {
             "client": {
                 "clientName": "WEB_REMIX",
@@ -436,13 +477,13 @@ def ytm_innertube_search(query, params):
                 "hl": "pt",
                 "gl": "BR",
             }
-        },
-        "query": query,
-        "params": params,
-    }).encode("utf-8")
+        }
+    }
+    body_obj.update(payload)
+    body = json.dumps(body_obj).encode("utf-8")
     context = _ssl_context()
     req = Request(
-        YTM_INNERTUBE_URL,
+        f"{YTM_INNERTUBE_BASE}{endpoint}?prettyPrint=false",
         data=body,
         headers={
             "Content-Type": "application/json",
@@ -451,8 +492,73 @@ def ytm_innertube_search(query, params):
             "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
         },
     )
-    with build_opener(HTTPSHandler(context=context)).open(req, timeout=8) as response:
-        return json.loads(response.read(3 * 1024 * 1024).decode("utf-8", errors="replace"))
+    with build_opener(HTTPSHandler(context=context)).open(req, timeout=timeout) as response:
+        return json.loads(response.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+
+
+def ytm_innertube_search(query, params):
+    return ytm_innertube_post("search", {"query": query, "params": params})
+
+
+def _join_runs(runs):
+    if not isinstance(runs, list):
+        return ""
+    return "".join(r.get("text", "") for r in runs if isinstance(r, dict)).strip()
+
+
+def _parse_ytm_responsive_row(row):
+    if not isinstance(row, dict):
+        return None
+    vid = (row.get("playlistItemData") or {}).get("videoId")
+    if not valid_id(vid):
+        return None
+    cols = row.get("flexColumns") or []
+    title = ""
+    if cols:
+        title = _join_runs(((cols[0].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs"))
+    artists = []
+    album = None
+    duration = None
+    year = None
+    fallback_parts = []
+    if len(cols) > 1:
+        runs = ((cols[1].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs") or []
+        for r in runs:
+            if not isinstance(r, dict):
+                continue
+            txt = (r.get("text") or "").strip()
+            if not txt or txt in ("•", "&", ",", "·", "Música", "Song", "Vídeo", "Video"):
+                continue
+            page_type = (
+                (((r.get("navigationEndpoint") or {}).get("browseEndpoint") or {})
+                 .get("browseEndpointContextSupportedConfigs") or {})
+                .get("browseEndpointContextMusicConfig") or {}
+            ).get("pageType")
+            if page_type == "MUSIC_PAGE_TYPE_ARTIST":
+                artists.append(txt)
+            elif page_type == "MUSIC_PAGE_TYPE_ALBUM" and not album:
+                album = txt
+            elif YEAR_RE.match(txt) and year is None:
+                year = int(txt)
+            else:
+                parsed_dur = parse_duration_text(txt)
+                if parsed_dur is not None:
+                    duration = parsed_dur
+                else:
+                    fallback_parts.append(txt)
+    if not artists and fallback_parts:
+        # First non-metric metadata token on YTM song rows is the artist name when unlinkable.
+        cand = fallback_parts[0]
+        if not re.search(r"tocou|plays|views|visualiza", cand, re.I):
+            artists.append(cand)
+    return dict(
+        id=vid,
+        title=title,
+        artists=artists,
+        album=album,
+        duration=duration,
+        year=year,
+    )
 
 
 def _iter_ytm_shelf_rows(data):
@@ -472,25 +578,59 @@ def _iter_ytm_shelf_rows(data):
 def parse_ytm_song_rows(data):
     entries = []
     for row in _iter_ytm_shelf_rows(data):
-        vid = (row.get("playlistItemData") or {}).get("videoId")
-        if not valid_id(vid):
+        parsed = _parse_ytm_responsive_row(row)
+        if parsed:
+            entries.append(parsed)
+    return entries
+
+
+def parse_ytm_next_radio(data, seed_id):
+    tabs = (
+        (((data.get("contents") or {}).get("singleColumnMusicWatchNextResultsRenderer") or {})
+         .get("tabbedRenderer") or {})
+        .get("watchNextTabbedResultsRenderer") or {}
+    ).get("tabs") or []
+    entries = []
+    seed_artist = ""
+    seed_year = None
+    related_browse_id = None
+    tags = []
+    genre_chips = []
+
+    for tab in tabs:
+        tr = tab.get("tabRenderer") if isinstance(tab, dict) else None
+        if not isinstance(tr, dict):
             continue
-        cols = row.get("flexColumns") or []
-        title = ""
-        if cols:
-            runs = ((cols[0].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs") or []
-            title = "".join(r.get("text", "") for r in runs if isinstance(r, dict)).strip()
-        artists = []
-        album = None
-        duration = None
-        fallback_parts = []
-        if len(cols) > 1:
-            runs = ((cols[1].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}).get("runs") or []
-            for r in runs:
+        bid = ((tr.get("endpoint") or {}).get("browseEndpoint") or {}).get("browseId") or ""
+        if isinstance(bid, str) and bid.startswith("MPTRt_") and not related_browse_id:
+            related_browse_id = bid
+
+        mqr = (tr.get("content") or {}).get("musicQueueRenderer")
+        if not isinstance(mqr, dict):
+            continue
+
+        contents = ((mqr.get("content") or {}).get("playlistPanelRenderer") or {}).get("contents") or []
+        for item in contents:
+            if not isinstance(item, dict):
+                continue
+            pvr = item.get("playlistPanelVideoRenderer")
+            if not isinstance(pvr, dict):
+                pvr = ((item.get("playlistPanelVideoWrapperRenderer") or {}).get("primaryRenderer") or {}).get("playlistPanelVideoRenderer")
+            if not isinstance(pvr, dict):
+                continue
+            vid = pvr.get("videoId")
+            if not valid_id(vid):
+                continue
+            title = _join_runs((pvr.get("title") or {}).get("runs"))
+            duration = parse_duration_text(_join_runs((pvr.get("lengthText") or {}).get("runs")))
+            artists = []
+            album = None
+            year = None
+            for r in (pvr.get("longBylineText") or {}).get("runs") or []:
                 if not isinstance(r, dict):
                     continue
                 txt = (r.get("text") or "").strip()
-                if not txt or txt in ("•", "&", ",", "·", "Música", "Song", "Vídeo", "Video"):
+                if not txt or txt in ("•", "&", ",", "·", "e", "and"):
                     continue
                 page_type = (
                     (((r.get("navigationEndpoint") or {}).get("browseEndpoint") or {})
@@ -501,25 +641,83 @@ def parse_ytm_song_rows(data):
                     artists.append(txt)
                 elif page_type == "MUSIC_PAGE_TYPE_ALBUM" and not album:
                     album = txt
-                else:
-                    parsed_dur = parse_duration_text(txt)
-                    if parsed_dur is not None:
-                        duration = parsed_dur
-                    else:
-                        fallback_parts.append(txt)
-        if not artists and fallback_parts:
-            # First non-metric metadata token on YTM song rows is the artist name when unlinkable.
-            cand = fallback_parts[0]
-            if not re.search(r"tocou|plays|views|visualiza", cand, re.I):
-                artists.append(cand)
-        entries.append(dict(
-            id=vid,
-            title=title,
-            artists=artists,
-            album=album,
-            duration=duration,
-        ))
-    return entries
+                elif YEAR_RE.match(txt) and year is None:
+                    year = int(txt)
+            if not artists:
+                short_text = _join_runs((pvr.get("shortBylineText") or {}).get("runs"))
+                primary = short_text.split("•")[0].strip()
+                if primary and not re.search(r"tocou|plays|views|visualiza", primary, re.I):
+                    artists.append(primary)
+            if vid == seed_id:
+                if not seed_artist and artists:
+                    seed_artist = ", ".join(artists)
+                if seed_year is None and year is not None:
+                    seed_year = year
+            entries.append(dict(id=vid, title=title, artists=artists, album=album, duration=duration, year=year))
+
+        chips = ((mqr.get("subHeaderChipCloud") or {}).get("chipCloudRenderer") or {}).get("chips") or []
+        for ch in chips:
+            cr = ch.get("chipCloudChipRenderer") if isinstance(ch, dict) else None
+            if not isinstance(cr, dict):
+                continue
+            label = _join_runs((cr.get("text") or {}).get("runs"))
+            if not label:
+                continue
+            norm = normalize_text(label)
+            if norm in GENERIC_RADIO_CHIPS:
+                continue
+            tags.append(label)
+            if DECADE_CHIP_RE.match(norm) or norm in MOOD_RADIO_CHIPS:
+                continue
+            params = (
+                ((((cr.get("navigationEndpoint") or {}).get("queueUpdateCommand") or {})
+                  .get("fetchContentsCommand") or {})
+                 .get("watchEndpoint") or {})
+                .get("params") or ""
+            ).strip()
+            if params:
+                genre_chips.append((label, params))
+
+    return dict(
+        entries=entries,
+        seed_artist=seed_artist,
+        seed_year=seed_year,
+        related_browse_id=related_browse_id,
+        subgenre_chip=genre_chips[-1] if genre_chips else None,
+        tags=tags,
+    )
+
+
+def parse_ytm_related_browse(data):
+    related_entries = []
+    similar_artists = []
+    seen_artists = set()
+    sections = ((data.get("contents") or {}).get("sectionListRenderer") or {}).get("contents") or []
+    for sec in sections:
+        carousel = sec.get("musicCarouselShelfRenderer") if isinstance(sec, dict) else None
+        if not isinstance(carousel, dict):
+            continue
+        hdr = normalize_text(
+            _join_runs(((carousel.get("header") or {}).get("musicCarouselShelfBasicHeaderRenderer") or {}).get("title", {}).get("runs"))
+        )
+        is_similar_songs = any(tok in hdr for tok in ("goste", "you might also like", "similar song", "musicas parecid"))
+        is_similar_artists = any(tok in hdr for tok in ("artistas parecid", "similar artist"))
+        if not is_similar_songs and not is_similar_artists:
+            continue
+        for item in carousel.get("contents") or []:
+            if not isinstance(item, dict):
+                continue
+            if is_similar_songs and isinstance(item.get("musicResponsiveListItemRenderer"), dict):
+                parsed = _parse_ytm_responsive_row(item["musicResponsiveListItemRenderer"])
+                if parsed:
+                    related_entries.append(parsed)
+            elif is_similar_artists and isinstance(item.get("musicTwoRowItemRenderer"), dict):
+                name = _join_runs((item["musicTwoRowItemRenderer"].get("title") or {}).get("runs"))
+                key = re.sub(r"[^a-z0-9]+", " ", normalize_text(name)).strip()
+                if name and key and key not in seen_artists:
+                    seen_artists.add(key)
+                    similar_artists.append(name)
+    return related_entries, similar_artists
 
 
 def _artist_rank_score(name, subtitle, query):
@@ -723,6 +921,8 @@ class Engine:
         self.active_downloads = set()
         self.running = False
         self.cache = {}
+        self.related_cache = {}
+        self.radio_cache = {}
         if self.state_path.exists():
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.tracks = state["tracks"]
@@ -1030,7 +1230,7 @@ class Engine:
                 pass
         return results[:limit]
 
-    def _filter_music_entries(self, entries, limit, official_only, seen):
+    def _filter_music_entries(self, entries, limit, official_only, seen, filter_derivative_edits=False):
         results = []
         by_song = {}
         for entry in entries:
@@ -1049,7 +1249,8 @@ class Engine:
                     or availability in ("private", "premium_only", "subscriber_only", "needs_auth", "unlisted")
                     or (duration and (duration < 45 or duration > 720))
                     or is_unwanted_instrumental(raw_title, channel)
-                    or is_likely_live_or_audience(raw_title, channel, album or "")):
+                    or is_likely_live_or_audience(raw_title, channel, album or "")
+                    or (filter_derivative_edits and is_likely_derivative_edit(raw_title))):
                 continue
             is_topic = channel.endswith(" - Topic")
             if official_only and not (is_topic or "vevo" in channel.lower()):
@@ -1057,6 +1258,9 @@ class Engine:
             raw_artists = entry.get("artists") or entry.get("artist") or entry.get("creator")
             clean_artist, title = extract_artist_and_title(raw_title, raw_artists, channel)
             item = dict(id=ident, title=title, artist=clean_artist, album=album, duration=duration or None)
+            year = entry.get("year")
+            if isinstance(year, int) and 1900 <= year <= 2100:
+                item["year"] = year
             seen.add(ident)
             key = song_dedup_key(title, clean_artist)
             existing = by_song.get(key) if key else None
@@ -1069,6 +1273,136 @@ class Engine:
                     by_song[key] = len(results)
                 results.append((item, is_topic))
         return [item for item, _ in results]
+
+    @staticmethod
+    def _same_primary_artist(a, b):
+        ca = compact_artist_key(a)
+        cb = compact_artist_key(b)
+        if not ca or not cb:
+            return False
+        if ca == cb:
+            return True
+        return min(len(ca), len(cb)) >= 4 and (ca in cb or cb in ca)
+
+    def radio_music(self, seed_id, limit=40):
+        cache_key = (seed_id, limit)
+        now = time.time()
+        with self.lock:
+            cached = self.radio_cache.get(cache_key)
+            if cached and cached[0] > now:
+                return cached[1]
+
+        try:
+            next_data = ytm_innertube_post("next", {
+                "videoId": seed_id,
+                "playlistId": f"RDAMVM{seed_id}",
+                "isAudioOnly": True,
+                "enablePersistentPlaylistPanel": True,
+            })
+            parsed = parse_ytm_next_radio(next_data, seed_id)
+            up_next = self._filter_music_entries(parsed["entries"], max(limit, 40), False, {seed_id}, filter_derivative_edits=True)
+            if up_next:
+                related = []
+                similar_artists = []
+                subgenre_tracks = []
+                related_bid = parsed["related_browse_id"]
+                subgenre_chip = parsed["subgenre_chip"]
+
+                def fetch_browse():
+                    if not related_bid:
+                        return [], []
+                    bdata = ytm_innertube_post("browse", {"browseId": related_bid}, timeout=7)
+                    rel_entries, sim_artists = parse_ytm_related_browse(bdata)
+                    return (
+                        self._filter_music_entries(rel_entries, 25, False, {seed_id}, filter_derivative_edits=True),
+                        sim_artists[:12],
+                    )
+
+                def fetch_subgenre():
+                    if not subgenre_chip:
+                        return []
+                    sdata = ytm_innertube_post("next", {
+                        "videoId": seed_id,
+                        "playlistId": f"RDAMVM{seed_id}",
+                        "params": subgenre_chip[1],
+                        "isAudioOnly": True,
+                        "enablePersistentPlaylistPanel": True,
+                    }, timeout=7)
+                    sparsed = parse_ytm_next_radio(sdata, seed_id)
+                    return self._filter_music_entries(sparsed["entries"], max(limit, 40), False, {seed_id}, filter_derivative_edits=True)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_browse = pool.submit(fetch_browse)
+                    fut_sub = pool.submit(fetch_subgenre)
+                    try:
+                        related, similar_artists = fut_browse.result()
+                    except Exception:
+                        pass
+                    try:
+                        subgenre_tracks = fut_sub.result()
+                    except Exception:
+                        pass
+
+                same_artist_tracks = []
+                seed_artist = parsed["seed_artist"]
+                if seed_artist:
+                    same_ids = {
+                        item["id"]
+                        for group in (up_next, related, subgenre_tracks)
+                        for item in group
+                        if self._same_primary_artist(item.get("artist", ""), seed_artist)
+                    }
+                    if len(same_ids) < 3:
+                        try:
+                            sdata = ytm_innertube_search(seed_artist, YTM_SONGS_PARAMS)
+                            studio_hits = self._filter_music_entries(parse_ytm_song_rows(sdata), 12, False, {seed_id}, filter_derivative_edits=True)
+                            same_artist_tracks = [h for h in studio_hits if self._same_primary_artist(h.get("artist", ""), seed_artist)][:6]
+                        except Exception:
+                            pass
+
+                merged = []
+                seen_merged = set()
+                for group in (up_next, related, subgenre_tracks, same_artist_tracks):
+                    for item in group:
+                        if item["id"] in seen_merged:
+                            continue
+                        seen_merged.add(item["id"])
+                        merged.append(item)
+                        if len(merged) >= limit:
+                            break
+                    if len(merged) >= limit:
+                        break
+
+                bundle = dict(
+                    results=merged,
+                    radio=dict(
+                        seedArtist=seed_artist,
+                        seedYear=parsed["seed_year"],
+                        subgenre=subgenre_chip[0] if subgenre_chip else None,
+                        tags=parsed["tags"][:12],
+                        similarArtists=similar_artists,
+                        upNext=up_next,
+                        related=related,
+                        subgenreTracks=subgenre_tracks,
+                        sameArtistTracks=same_artist_tracks,
+                    ),
+                )
+                with self.lock:
+                    if len(self.radio_cache) >= 64:
+                        self.radio_cache.pop(next(iter(self.radio_cache)))
+                    self.radio_cache[cache_key] = (time.time() + 21600, bundle)
+                return bundle
+        except Exception:
+            pass
+
+        fallback = self.search("related", seed_id, limit)
+        bundle = dict(results=fallback)
+        if fallback:
+            with self.lock:
+                if len(self.radio_cache) >= 64:
+                    self.radio_cache.pop(next(iter(self.radio_cache)))
+                self.radio_cache[cache_key] = (time.time() + 21600, bundle)
+        return bundle
 
     def search(self, kind, value, limit):
         fetch_window = min(max(limit * 3, 25), 60)
@@ -1084,6 +1418,30 @@ class Engine:
                 pass
             urls = ["https://music.youtube.com/search?q=" + quote(value) + "#songs", f"ytsearch{fetch_window}:{value}"]
         else:
+            cache_key = (value, limit)
+            now = time.time()
+            with self.lock:
+                cached = self.related_cache.get(cache_key)
+                if cached and cached[0] > now:
+                    return cached[1]
+            # Primary fast path: YouTube Music Innertube /next (RDAMVM) returns 50 studio tracks with full metadata (~4x faster than yt-dlp).
+            try:
+                next_data = ytm_innertube_post("next", {
+                    "videoId": value,
+                    "playlistId": f"RDAMVM{value}",
+                    "isAudioOnly": True,
+                    "enablePersistentPlaylistPanel": True,
+                })
+                parsed = parse_ytm_next_radio(next_data, value)
+                ytm_hits = self._filter_music_entries(parsed["entries"], limit, False, set(seen), filter_derivative_edits=True)
+                if ytm_hits:
+                    with self.lock:
+                        if len(self.related_cache) >= 96:
+                            self.related_cache.pop(next(iter(self.related_cache)))
+                        self.related_cache[cache_key] = (time.time() + 21600, ytm_hits)
+                    return ytm_hits
+            except Exception:
+                pass
             urls = [f"https://music.youtube.com/watch?v={value}&list=RDAMVM{value}",
                     f"https://www.youtube.com/watch?v={value}&list=RD{value}"]
         last_error = None
@@ -1103,8 +1461,13 @@ class Engine:
             except EngineError as failure:
                 last_error = failure
                 continue
-            filtered = self._filter_music_entries(entries, limit, bool(index), seen)
+            filtered = self._filter_music_entries(entries, limit, bool(index), seen, filter_derivative_edits=(kind == "related"))
             if filtered:
+                if kind == "related":
+                    with self.lock:
+                        if len(self.related_cache) >= 96:
+                            self.related_cache.pop(next(iter(self.related_cache)))
+                        self.related_cache[(value, limit)] = (time.time() + 21600, filtered)
                 return filtered
         if last_error:
             raise last_error
@@ -1551,6 +1914,8 @@ class Engine:
             if (not re.fullmatch(r"[0-9]{1,2}", limit) or not 1 <= int(limit) <= 50 or
                     not (0 < len(value) <= 200 if kind == "search" else valid_id(value))):
                 raise EngineError("Busca, ID ou limite inválido.", 400)
+            if kind == "related" and query.get("rich", [""])[0] == "1":
+                return 200, self.radio_music(value, int(limit))
             return 200, dict(results=self.search(kind, value, int(limit)))
         raise EngineError("Operação indisponível no aplicativo Android.", 404)
 

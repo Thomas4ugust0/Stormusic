@@ -7,7 +7,7 @@ import type { Plugin, Connect } from 'vite'
 // Resolution order: local yt-dlp -> public Piped/Invidious (probed).
 import { Readable } from 'node:stream'
 import { ApiError, extract, Lru, mapError, videoId } from './runtime.ts'
-import { music, searchArtistsApi } from './music.ts'
+import { music, radioMusic, searchArtistsApi } from './music.ts'
 import { fetchPublicSpotifyPlaylist } from './spotify.ts'
 import { healthStatus, startUpdate } from './admin.ts'
 import { noteCache, requestMetric } from './metrics.ts'
@@ -151,6 +151,10 @@ export const handler: Connect.NextHandleFunction = async (req, res, next) => {
       const value = (u.searchParams.get(kind === 'search' ? 'q' : 'id') ?? '').trim()
       const limit = Number(u.searchParams.get('limit') ?? 25)
       if (!Number.isInteger(limit) || limit < 1 || limit > 50 || (kind === 'search' ? !value || value.length > 200 : !videoId.test(value))) throw new ApiError('invalid_input', 'Busca, ID ou limite inválido.', 400)
+      if (kind === 'related' && u.searchParams.get('rich') === '1') {
+        const bundle = await radioMusic(value, limit)
+        return send(res, 200, { id: value, ...bundle })
+      }
       return send(res, 200, { [kind === 'search' ? 'query' : 'id']: value, results: await music(kind, value, limit) })
     }
     if (u.pathname.startsWith('/api/resolve/')) {

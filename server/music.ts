@@ -8,6 +8,9 @@ function normalizeText(value: string): string {
 
 const UNWANTED_INSTRUMENTAL_RE = /(?:^|[^a-z])(karaoke|backing track|playback|no vocals?|without vocals?|sem (?:voz|vocal)|minus one|beat only|instrumental version|versao instrumental|instrumental cover|karaoke version)(?:$|[^a-z])/
 
+const DERIVATIVE_EDIT_EXPLICIT_RE = /(?:^|[^a-z0-9])(slowed\s*(?:\+|&|and|e|\/|\s)\s*(?:reverb|pitched)|reverb\s*(?:\+|&|and|e|\/)\s*slowed|sped\s*up|speed\s*up\s*(?:version|edit|remix)?|nightcore|8d\s*(?:audio|music|version|mix)?|bass\s*boosted|bassboosted|pitched\s*(?:down|up)|tiktok\s*(?:version|edit|remix)|1\s*hour\s*(?:loop|version)|10\s*hours?|pot[- ]?pourri|pout[- ]?pourri)(?:$|[^a-z0-9])/
+const QUALIFIER_DERIVATIVE_EDIT_RE = /(?:^|[^a-z0-9])(slowed|reverb|sped\s*up|nightcore|8d|pitched\s*(?:down|up)|chipmunk|mashup|megamix|medley|pot[- ]?pourri|looped|bass\s*boosted|tiktok)(?:$|[^a-z0-9])/
+
 const AUDIENCE_EXPLICIT_RE = /(?:^|[^a-z0-9])(ao vivo|gravad[oa] ao vivo|gravacao ao vivo|gravacao do dvd|do dvd|no dvd|dvd oficial|dvd completo|clipe do dvd|video oficial do dvd|faixa do dvd|parte do dvd|com plateia|com publico|plateia cantando|publico cantando|galera cantando|multidao cantando|torcida cantando|palmas da plateia|no show|em show|show ao vivo|show completo|pocket show|acustico mtv|mtv ao vivo|luau mtv|mtv unplugged|unplugged|ministracao|espontaneo|pregacao|sermao|testemunho|culto ao vivo|conferencia ao vivo|oracao ao vivo|palavra ao vivo|louvor ao vivo|live at|live from|live in|live on|live @|live performance|live version|live concert|live recording|live session|live acoustic|live set|live show|live tour|live video|live audio|official live|live medley|live jam|live rip|live broadcast|live studio audience|in concert|concert version|concert film|concert recording|full concert|full show|full set|tiny desk|live lounge|vevo live|audiotree live|live on kexp|jools holland|later with jools|saturday night live|snl performance|jimmy fallon|jimmy kimmel|stephen colbert|graham norton|james corden|halftime show|crowd singing|audience singing|with crowd|with audience|crowd noise|crowd reaction|sing[- ]?along|fancam|fan cam|bootleg|soundboard|en vivo|en directo|grabado en vivo|sesion en vivo|desde el estadio|desde el auditorio|podcast|entrevista|interview|reagindo|reaction to|reacting to|reacao a|comentando|falando sobre|bastidores|behind the scenes|making of|soundcheck|passagem de som|rehearsal|ensaio|radio rip|dj talk|intro talk|audiobook)(?:$|[^a-z0-9])/
 
 const QUALIFIER_AUDIENCE_RE = /(?:^|[^a-z0-9])(live|dvd|show|concert|concierto|plateia|publico|aplausos|applause|palmas|clapping|cheering|crowd|audience|encore|fancam|bootleg|acustico (?:em|no|na|do|da|barzinho|buteco|boteco)|barzinho|buteco|boteco|churrasquinho|tardezinha|rock in rio|lollapalooza|glastonbury|coachella|woodstock|wembley|madison square garden|royal albert hall|red rocks|budokan|maracana|allianz parque|villa mix|festeja|garota vip|barretos|credicard hall|citibank hall|tom brasil|vivo rio|espaco das americas|espaco unimed|canecao|movistar arena|auditorio nacional|luna park|vina del mar|reading festival|bonnaroo|tomorrowland|ultra music festival|festival|estadio|stadium|arena|tour|turne|snl|kexp|bbc radio 1|npr music|react|reaction|reacao|speech|discurso|palestra|cortes|snippet|trecho|teaser|trailer|recorded at|filmed at|gravado em|gravado no|gravado na|phone recording|fan video)(?:$|[^a-z0-9])/
@@ -48,6 +51,16 @@ function extractQualifiers(normalizedTitle: string): string[] {
 function isUnwantedInstrumental(title: string, artist = ''): boolean {
   const normalized = normalizeText(`${title} ${artist}`)
   return UNWANTED_INSTRUMENTAL_RE.test(normalized)
+}
+
+export function isLikelyDerivativeEdit(title: string): boolean {
+  const normTitle = normalizeText(title || '')
+  if (!normTitle) return false
+  if (DERIVATIVE_EDIT_EXPLICIT_RE.test(normTitle)) return true
+  for (const qualifier of extractQualifiers(normTitle)) {
+    if (QUALIFIER_DERIVATIVE_EDIT_RE.test(qualifier)) return true
+  }
+  return false
 }
 
 export function isLikelyLiveOrAudience(title: string, artist = '', album = ''): boolean {
@@ -104,18 +117,46 @@ export function isAudienceTrackInfo(info: Record<string, any> | null | undefined
 }
 
 const DEAD_TITLE = /^\[(deleted|private) video\]$/i
-const YTM_INNERTUBE_URL = 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false'
+const YTM_INNERTUBE_BASE = 'https://music.youtube.com/youtubei/v1/'
 const YTM_SONGS_PARAMS = 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D'
 const YTM_ARTISTS_PARAMS = 'EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D'
 const DURATION_RE = /^(?:(\d+):)?(\d{1,2}):(\d{2})$/
+const YEAR_RE = /^(?:19|20)\d{2}$/
 const ARTIST_SEP_RE = /^(.{2,60}?)\s+(?:-|–|—)\s+(.{2,})$/
 const CHANNEL_SUFFIX_RE = /\s*(?:-?\s*Topic|VEVO|Official(?:\s+Channel)?|Oficial)\s*$/i
 const CHANNEL_PREFIX_RE = /^Official\s+/i
+const GENERIC_RADIO_CHIPS = new Set([
+  'tudo', 'all', 'em alta', 'popular', 'descobrir', 'discover',
+  'musicas pouco conhecidas', 'deep cuts', 'familiar', 'conhecidas',
+  'para voce', 'for you',
+])
+const MOOD_RADIO_CHIPS = new Set([
+  'agitada', 'relaxante', 'foco', 'festa', 'romance', 'para treinar', 'treino',
+  'melancolia', 'triste', 'feliz', 'energia', 'energize', 'workout', 'chill',
+  'focus', 'party', 'sad', 'happy', 'feel good', 'commute', 'sleep', 'instrumental',
+])
+const DECADE_CHIP_RE = /^(?:anos\s+\d{4}|(?:19|20)\d0s?)$/
 
-export type Hit = { id: string; title: string; artist: string; album: string | null; duration: number | null }
+export type Hit = { id: string; title: string; artist: string; album: string | null; duration: number | null; year?: number | null }
 export type ArtistHit = { name: string; subtitle: string; image: string | null }
+export type RadioBundle = {
+  results: Hit[]
+  radio?: {
+    seedArtist: string
+    seedYear: number | null
+    subgenre: string | null
+    tags: string[]
+    similarArtists: string[]
+    upNext: Hit[]
+    related: Hit[]
+    subgenreTracks: Hit[]
+    sameArtistTracks: Hit[]
+  }
+}
 const cache = new Lru<Hit[]>()
 const pending = new Map<string, Promise<Hit[]>>()
+const radioCache = new Lru<RadioBundle>()
+const radioPending = new Map<string, Promise<RadioBundle>>()
 const artistCache = new Lru<ArtistHit[]>()
 const artistPending = new Map<string, Promise<ArtistHit[]>>()
 
@@ -150,11 +191,11 @@ export function extractArtistAndTitle(rawTitle: string, rawArtists: unknown, raw
   return { artist, title }
 }
 
-async function ytmInnertubeSearch(query: string, params: string): Promise<any> {
+async function ytmInnertubePost(endpoint: 'search' | 'next' | 'browse', payload: Record<string, unknown>, timeoutMs = 8000): Promise<any> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 8000)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch(YTM_INNERTUBE_URL, {
+    const response = await fetch(`${YTM_INNERTUBE_BASE}${endpoint}?prettyPrint=false`, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -165,8 +206,7 @@ async function ytmInnertubeSearch(query: string, params: string): Promise<any> {
       },
       body: JSON.stringify({
         context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20241201.01.00', hl: 'pt', gl: 'BR' } },
-        query,
-        params,
+        ...payload,
       }),
     })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -174,6 +214,45 @@ async function ytmInnertubeSearch(query: string, params: string): Promise<any> {
   } finally {
     clearTimeout(timer)
   }
+}
+
+async function ytmInnertubeSearch(query: string, params: string): Promise<any> {
+  return ytmInnertubePost('search', { query, params })
+}
+
+function joinRuns(runs: unknown): string {
+  if (!Array.isArray(runs)) return ''
+  return runs.map((r: any) => String(r?.text || '')).join('').trim()
+}
+
+function parseYtmResponsiveRow(row: any): any | null {
+  const id = row?.playlistItemData?.videoId
+  if (!videoId.test(id || '')) return null
+  const cols = Array.isArray(row.flexColumns) ? row.flexColumns : []
+  const title = joinRuns(cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs)
+  const artists: string[] = []
+  let album: string | null = null
+  let duration: number | null = null
+  let year: number | null = null
+  const fallbackParts: string[] = []
+  const runs1 = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []
+  for (const r of runs1) {
+    const txt = String(r?.text || '').trim()
+    if (!txt || ['•', '&', ',', '·', 'Música', 'Song', 'Vídeo', 'Video'].includes(txt)) continue
+    const pageType = r?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
+    if (pageType === 'MUSIC_PAGE_TYPE_ARTIST') artists.push(txt)
+    else if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' && !album) album = txt
+    else if (YEAR_RE.test(txt) && year === null) year = Number(txt)
+    else {
+      const dur = parseDurationText(txt)
+      if (dur !== null) duration = dur
+      else fallbackParts.push(txt)
+    }
+  }
+  if (!artists.length && fallbackParts.length && !/tocou|plays|views|visualiza/i.test(fallbackParts[0])) {
+    artists.push(fallbackParts[0])
+  }
+  return { id, title, artists, album, duration, year }
 }
 
 function iterYtmRows(data: any): any[] {
@@ -195,34 +274,127 @@ function iterYtmRows(data: any): any[] {
 function parseYtmSongRows(data: any): any[] {
   const out: any[] = []
   for (const row of iterYtmRows(data)) {
-    const id = row?.playlistItemData?.videoId
-    if (!videoId.test(id || '')) continue
-    const cols = Array.isArray(row.flexColumns) ? row.flexColumns : []
-    const runs0 = cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []
-    const title = runs0.map((r: any) => String(r?.text || '')).join('').trim()
-    const artists: string[] = []
-    let album: string | null = null
-    let duration: number | null = null
-    const fallbackParts: string[] = []
-    const runs1 = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || []
-    for (const r of runs1) {
-      const txt = String(r?.text || '').trim()
-      if (!txt || ['•', '&', ',', '·', 'Música', 'Song', 'Vídeo', 'Video'].includes(txt)) continue
-      const pageType = r?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
-      if (pageType === 'MUSIC_PAGE_TYPE_ARTIST') artists.push(txt)
-      else if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' && !album) album = txt
-      else {
-        const dur = parseDurationText(txt)
-        if (dur !== null) duration = dur
-        else fallbackParts.push(txt)
-      }
-    }
-    if (!artists.length && fallbackParts.length && !/tocou|plays|views|visualiza/i.test(fallbackParts[0])) {
-      artists.push(fallbackParts[0])
-    }
-    out.push({ id, title, artists, album, duration })
+    const parsed = parseYtmResponsiveRow(row)
+    if (parsed) out.push(parsed)
   }
   return out
+}
+
+type ParsedNextRadio = {
+  entries: any[]
+  seedArtist: string
+  seedYear: number | null
+  relatedBrowseId: string | null
+  subgenreChip: { label: string; params: string } | null
+  tags: string[]
+}
+
+export function parseYtmNextRadio(data: any, seedId: string): ParsedNextRadio {
+  const tabs = data?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer?.watchNextTabbedResultsRenderer?.tabs || []
+  const entries: any[] = []
+  let seedArtist = ''
+  let seedYear: number | null = null
+  let relatedBrowseId: string | null = null
+  const tags: string[] = []
+  const genreChips: { label: string; params: string }[] = []
+
+  for (const tab of tabs) {
+    const tr = tab?.tabRenderer
+    if (!tr) continue
+    const bid = String(tr?.endpoint?.browseEndpoint?.browseId || '')
+    if (bid.startsWith('MPTRt_') && !relatedBrowseId) relatedBrowseId = bid
+
+    const mqr = tr?.content?.musicQueueRenderer
+    if (!mqr) continue
+
+    const contents = mqr?.content?.playlistPanelRenderer?.contents || []
+    for (const item of contents) {
+      const pvr = item?.playlistPanelVideoRenderer
+        || item?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer
+      if (!pvr) continue
+      const id = String(pvr.videoId || '')
+      if (!videoId.test(id)) continue
+      const title = joinRuns(pvr.title?.runs)
+      const duration = parseDurationText(joinRuns(pvr.lengthText?.runs))
+      const artists: string[] = []
+      let album: string | null = null
+      let year: number | null = null
+      const longRuns = pvr.longBylineText?.runs || []
+      for (const r of longRuns) {
+        const txt = String(r?.text || '').trim()
+        if (!txt || ['•', '&', ',', '·', 'e', 'and'].includes(txt)) continue
+        const pageType = r?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
+        if (pageType === 'MUSIC_PAGE_TYPE_ARTIST') artists.push(txt)
+        else if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' && !album) album = txt
+        else if (YEAR_RE.test(txt) && year === null) year = Number(txt)
+      }
+      if (!artists.length) {
+        const shortText = joinRuns(pvr.shortBylineText?.runs)
+        const primary = shortText.split('•')[0].trim()
+        if (primary && !/tocou|plays|views|visualiza/i.test(primary)) artists.push(primary)
+      }
+      if (id === seedId) {
+        if (!seedArtist && artists.length) seedArtist = artists.join(', ')
+        if (seedYear === null && year !== null) seedYear = year
+      }
+      entries.push({ id, title, artists, album, duration, year })
+    }
+
+    const chips = mqr?.subHeaderChipCloud?.chipCloudRenderer?.chips || []
+    for (const ch of chips) {
+      const cr = ch?.chipCloudChipRenderer
+      if (!cr) continue
+      const label = joinRuns(cr.text?.runs)
+      if (!label) continue
+      const norm = normalizeText(label)
+      if (GENERIC_RADIO_CHIPS.has(norm)) continue
+      tags.push(label)
+      if (DECADE_CHIP_RE.test(norm) || MOOD_RADIO_CHIPS.has(norm)) continue
+      const params = String(
+        cr?.navigationEndpoint?.queueUpdateCommand?.fetchContentsCommand?.watchEndpoint?.params || '',
+      ).trim()
+      if (params) genreChips.push({ label, params })
+    }
+  }
+
+  return {
+    entries,
+    seedArtist,
+    seedYear,
+    relatedBrowseId,
+    subgenreChip: genreChips.length ? genreChips[genreChips.length - 1] : null,
+    tags,
+  }
+}
+
+export function parseYtmRelatedBrowse(data: any): { relatedEntries: any[]; similarArtists: string[] } {
+  const relatedEntries: any[] = []
+  const similarArtists: string[] = []
+  const seenArtists = new Set<string>()
+  const sections = data?.contents?.sectionListRenderer?.contents || []
+  for (const sec of sections) {
+    const carousel = sec?.musicCarouselShelfRenderer
+    if (!carousel || !Array.isArray(carousel.contents)) continue
+    const hdr = normalizeText(joinRuns(carousel.header?.musicCarouselShelfBasicHeaderRenderer?.title?.runs))
+    const isSimilarSongs = hdr.includes('goste') || hdr.includes('you might also like') || hdr.includes('similar song') || hdr.includes('musicas parecid')
+    const isSimilarArtists = hdr.includes('artistas parecid') || hdr.includes('similar artist')
+    if (!isSimilarSongs && !isSimilarArtists) continue
+
+    for (const item of carousel.contents) {
+      if (isSimilarSongs && item?.musicResponsiveListItemRenderer) {
+        const parsed = parseYtmResponsiveRow(item.musicResponsiveListItemRenderer)
+        if (parsed) relatedEntries.push(parsed)
+      } else if (isSimilarArtists && item?.musicTwoRowItemRenderer) {
+        const name = joinRuns(item.musicTwoRowItemRenderer.title?.runs)
+        const key = normalizeText(name).replace(/[^a-z0-9]+/g, ' ').trim()
+        if (name && key && !seenArtists.has(key)) {
+          seenArtists.add(key)
+          similarArtists.push(name)
+        }
+      }
+    }
+  }
+  return { relatedEntries, similarArtists }
 }
 
 function artistRankScore(name: string, subtitle: string, query: string): number {
@@ -336,7 +508,7 @@ function songDedupKey(title: string, artist: string): string {
   return baseTitle && baseArtist ? `${baseArtist}::${baseTitle}` : ''
 }
 
-export function musicEntries(entries: any[], limit: number, officialOnly: boolean, seed?: string): Hit[] {
+export function musicEntries(entries: any[], limit: number, officialOnly: boolean, seed?: string, filterDerivativeEdits = false): Hit[] {
   const out: { hit: Hit; topic: boolean; key: string }[] = []
   const seen = new Set<string>()
   const bySong = new Map<string, number>()
@@ -350,11 +522,15 @@ export function musicEntries(entries: any[], limit: number, officialOnly: boolea
     const channel = String(en.channel || en.uploader || '')
     const album = typeof en.album === 'string' ? en.album : null
     if (isUnwantedInstrumental(title, channel) || isLikelyLiveOrAudience(title, channel, album || '')) continue
+    if (filterDerivativeEdits && isLikelyDerivativeEdit(title)) continue
     const isTopic = channel.endsWith(' - Topic')
     if (officialOnly && !isTopic && !/vevo/i.test(channel)) continue
     seen.add(en.id)
     const extracted = extractArtistAndTitle(title, en.artists ?? en.artist ?? en.creator, channel)
-    const hit: Hit = { id: en.id, title: extracted.title, artist: extracted.artist, album, duration }
+    const year = typeof en.year === 'number' && Number.isInteger(en.year) && en.year >= 1900 && en.year <= 2100 ? en.year : undefined
+    const hit: Hit = year !== undefined
+      ? { id: en.id, title: extracted.title, artist: extracted.artist, album, duration, year }
+      : { id: en.id, title: extracted.title, artist: extracted.artist, album, duration }
     const key = songDedupKey(extracted.title, extracted.artist)
     const existingIndex = key ? bySong.get(key) : undefined
     if (existingIndex !== undefined) {
@@ -372,28 +548,158 @@ export function musicEntries(entries: any[], limit: number, officialOnly: boolea
   return out.map(item => item.hit)
 }
 
+function compactArtistNorm(artist: string): string {
+  return normalizeText(cleanChannelArtist(artist)).split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, '')
+}
+
+function samePrimaryArtist(a: string, b: string): boolean {
+  const ca = compactArtistNorm(a)
+  const cb = compactArtistNorm(b)
+  if (!ca || !cb) return false
+  if (ca === cb) return true
+  return Math.min(ca.length, cb.length) >= 4 && (ca.includes(cb) || cb.includes(ca))
+}
+
+export async function radioMusic(seedId: string, limit = 40): Promise<RadioBundle> {
+  const key = JSON.stringify(['radio', seedId, limit])
+  const cached = radioCache.get(key)
+  if (cached) return cached
+  if (radioPending.has(key)) return radioPending.get(key)!
+  const work = (async (): Promise<RadioBundle> => {
+    if (!process.env.FIXTURE_STATE) {
+      try {
+        const nextData = await ytmInnertubePost('next', {
+          videoId: seedId,
+          playlistId: `RDAMVM${seedId}`,
+          isAudioOnly: true,
+          enablePersistentPlaylistPanel: true,
+        })
+        const parsed = parseYtmNextRadio(nextData, seedId)
+        const upNext = musicEntries(parsed.entries, Math.max(limit, 40), false, seedId, true)
+        if (upNext.length) {
+          const [browseRes, subgenreRes] = await Promise.allSettled([
+            parsed.relatedBrowseId ? ytmInnertubePost('browse', { browseId: parsed.relatedBrowseId }, 7000) : Promise.resolve(null),
+            parsed.subgenreChip?.params
+              ? ytmInnertubePost('next', {
+                videoId: seedId,
+                playlistId: `RDAMVM${seedId}`,
+                params: parsed.subgenreChip.params,
+                isAudioOnly: true,
+                enablePersistentPlaylistPanel: true,
+              }, 7000)
+              : Promise.resolve(null),
+          ])
+          let related: Hit[] = []
+          let similarArtists: string[] = []
+          if (browseRes.status === 'fulfilled' && browseRes.value) {
+            const rel = parseYtmRelatedBrowse(browseRes.value)
+            related = musicEntries(rel.relatedEntries, 25, false, seedId, true)
+            similarArtists = rel.similarArtists.slice(0, 12)
+          }
+          let subgenreTracks: Hit[] = []
+          if (subgenreRes.status === 'fulfilled' && subgenreRes.value) {
+            const subParsed = parseYtmNextRadio(subgenreRes.value, seedId)
+            subgenreTracks = musicEntries(subParsed.entries, Math.max(limit, 40), false, seedId, true)
+          }
+
+          // Ensure enough clean studio tracks by the same artist (only fetch if radio had < 3 after live/edit filtering).
+          let sameArtistTracks: Hit[] = []
+          if (parsed.seedArtist) {
+            const seenSame = new Set<string>()
+            for (const list of [upNext, related, subgenreTracks]) {
+              for (const h of list) {
+                if (samePrimaryArtist(h.artist, parsed.seedArtist)) seenSame.add(h.id)
+              }
+            }
+            if (seenSame.size < 3) {
+              try {
+                const artistSearch = await ytmInnertubeSearch(parsed.seedArtist, YTM_SONGS_PARAMS)
+                sameArtistTracks = musicEntries(parseYtmSongRows(artistSearch), 12, false, seedId, true)
+                  .filter(h => samePrimaryArtist(h.artist, parsed.seedArtist))
+                  .slice(0, 6)
+              } catch { /* optional supplement */ }
+            }
+          }
+
+          const merged: Hit[] = []
+          const seenMerged = new Set<string>()
+          for (const list of [upNext, related, subgenreTracks, sameArtistTracks]) {
+            for (const h of list) {
+              if (seenMerged.has(h.id)) continue
+              seenMerged.add(h.id)
+              merged.push(h)
+              if (merged.length >= limit) break
+            }
+            if (merged.length >= limit) break
+          }
+
+          const bundle: RadioBundle = {
+            results: merged,
+            radio: {
+              seedArtist: parsed.seedArtist,
+              seedYear: parsed.seedYear,
+              subgenre: parsed.subgenreChip?.label ?? null,
+              tags: parsed.tags.slice(0, 12),
+              similarArtists,
+              upNext,
+              related,
+              subgenreTracks,
+              sameArtistTracks,
+            },
+          }
+          radioCache.set(key, bundle, Date.now() + 21600000)
+          return bundle
+        }
+      } catch { /* fall back to standard related */ }
+    }
+    const fallback = await music('related', seedId, limit)
+    const bundle: RadioBundle = { results: fallback }
+    if (fallback.length) radioCache.set(key, bundle, Date.now() + 21600000)
+    return bundle
+  })()
+  radioPending.set(key, work)
+  try { return await work } finally { radioPending.delete(key) }
+}
+
 export async function music(kind: 'search' | 'related', value: string, limit: number): Promise<Hit[]> {
   const key = JSON.stringify([kind, value, limit]); const hit = cache.get(key)
   if (hit) return hit
   if (pending.has(key)) return pending.get(key)!
   const work = (async () => {
     const fetchWindow = Math.min(Math.max(limit * 3, 25), 60)
-    if (kind === 'search' && !process.env.FIXTURE_STATE) {
-      try {
-        const ytmData = await ytmInnertubeSearch(value, YTM_SONGS_PARAMS)
-        const ytmResults = musicEntries(parseYtmSongRows(ytmData), limit, false)
-        if (ytmResults.length) {
-          cache.set(key, ytmResults, Date.now() + 600000)
-          return ytmResults
-        }
-      } catch { /* fall back to yt-dlp */ }
+    if (!process.env.FIXTURE_STATE) {
+      if (kind === 'search') {
+        try {
+          const ytmData = await ytmInnertubeSearch(value, YTM_SONGS_PARAMS)
+          const ytmResults = musicEntries(parseYtmSongRows(ytmData), limit, false)
+          if (ytmResults.length) {
+            cache.set(key, ytmResults, Date.now() + 600000)
+            return ytmResults
+          }
+        } catch { /* fall back to yt-dlp */ }
+      } else {
+        try {
+          const nextData = await ytmInnertubePost('next', {
+            videoId: value,
+            playlistId: `RDAMVM${value}`,
+            isAudioOnly: true,
+            enablePersistentPlaylistPanel: true,
+          })
+          const parsed = parseYtmNextRadio(nextData, value)
+          const ytmResults = musicEntries(parsed.entries, limit, false, value, true)
+          if (ytmResults.length) {
+            cache.set(key, ytmResults, Date.now() + 21600000)
+            return ytmResults
+          }
+        } catch { /* fall back to yt-dlp */ }
+      }
     }
     const urls = kind === 'search' ? [`https://music.youtube.com/search?q=${encodeURIComponent(value)}#songs`, `ytsearch${fetchWindow}:${value}`] : [`https://music.youtube.com/watch?v=${value}&list=RDAMVM${value}`, `https://www.youtube.com/watch?v=${value}&list=RD${value}`]
     let lastError: unknown
     for (const [i, url] of urls.entries()) {
       try {
         const data = await extract(['--flat-playlist', '-J', '--playlist-end', String(fetchWindow), '--', url], kind === 'search')
-        const results = musicEntries(data.entries || [], limit, i === 1, kind === 'related' ? value : undefined)
+        const results = musicEntries(data.entries || [], limit, i === 1, kind === 'related' ? value : undefined, kind === 'related')
         if (results.length) { cache.set(key, results, Date.now() + (kind === 'search' ? 600000 : 21600000)); return results }
       } catch (e) { lastError = e }
     }

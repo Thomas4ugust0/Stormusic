@@ -1,5 +1,11 @@
 # Notas da versão — Stormusic
 
+## [1.4.8] — Rádio dinâmica por música buscada e motor YouTube Music nativo
+- **Rádio dinâmica fiel à música escolhida:** ao pesquisar e tocar uma música (no YouTube Music ou na busca da biblioteca), toda a fila "A seguir" passa a usar essa faixa como seed dinâmico — sem misturar gêneros ou faixas do Supermix — combinando músicas parecidas no mesmo subgênero e vibe, faixas similares do mesmo artista espaçadas com equilíbrio e artistas da mesma cena musical.
+- **Evolução dinâmica da fila:** ao avançar na rádio, curtir uma faixa ou rejeitar um artista, a extensão infinita da fila se adapta mantendo o subgênero e a atmosfera da música escolhida, exibindo o cabeçalho da rádio dinâmica (com subgênero detectado) direto na aba "A seguir".
+- **Motor de recomendações 4× mais rápido em todo o app:** busca de músicas relacionadas migrada para a API nativa do YouTube Music (com metadados estruturados de artista, álbum, ano, faixas relacionadas, artistas parecidos e filtro de subgênero), beneficiando tanto a rádio da busca quanto o Supermix — além de filtrar edições *slowed + reverb*, *sped up*, *nightcore* e *pot-pourri* das recomendações automáticas.
+- **Reprodução imediata de músicas buscadas:** tocar uma música pesquisada inicia instantaneamente mesmo que já tenha sido ouvida recentemente, mantendo o intervalo anti-repetição ativo nas músicas recomendadas da fila.
+
 ## [1.4.7] — Supermix fiel aos artistas do onboarding
 - **Artistas do onboarding no centro do Supermix:** ao concluir ou refazer o onboarding, o plano anterior é limpo e um novo Supermix é gerado imediatamente com prioridade para todos os artistas escolhidos (até 6 artistas resolvidos e rotacionados diariamente, sem serem ofuscados pelo catálogo genérico fixo).
 - **Faixas diretas + proximidade musical sem monopólio:** o gerador agora combina faixas de estúdio dos seus artistas escolhidos (preservando os resultados da busca de cada artista) com descobertas próximas do rádio do YouTube Music, mantendo o limite anti-monopólio por artista e o filtro anti-plateia.
