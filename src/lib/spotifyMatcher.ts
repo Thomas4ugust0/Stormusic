@@ -291,12 +291,14 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+const RATE_LIMIT_RE = /403|429|limitou|bloqueou|recusou esta conex|troque.*rede|offline|sem conex/i
+
 async function searchWithRetry(
   query: string,
   searchFn: (query: string) => Promise<SearchHit[]>,
   maxRetries: number,
   signal?: AbortSignal,
-): Promise<{ ok: true; hits: SearchHit[] } | { ok: false; error: string }> {
+): Promise<{ ok: true; hits: SearchHit[] } | { ok: false; error: string; rateLimited?: boolean }> {
   let lastErr = 'Falha na busca'
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) return { ok: false, error: 'aborted' }
@@ -305,6 +307,10 @@ async function searchWithRetry(
       return { ok: true, hits: Array.isArray(hits) ? hits : [] }
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err)
+      if (RATE_LIMIT_RE.test(lastErr)) {
+        // Never retry aggressively when YouTube is rate-limiting or network is offline.
+        return { ok: false, error: lastErr, rateLimited: true }
+      }
       if (attempt < maxRetries && !signal?.aborted) {
         const backoff = 400 * Math.pow(3, attempt)
         await sleepAbortable(backoff, signal)
@@ -312,6 +318,27 @@ async function searchWithRetry(
     }
   }
   return { ok: false, error: lastErr }
+}
+
+export function rememberSpotifyMatch(
+  ref: Pick<SpotifyTrackRef, 'title' | 'artist' | 'uri' | 'album'>,
+  track: Track,
+) {
+  const cache = loadCache()
+  const entry: CachedResolution = {
+    ytId: track.ytId,
+    title: track.title,
+    artist: track.artist,
+    album: track.sub,
+    dur: track.dur,
+    at: Date.now(),
+  }
+  cache[spotifyLookupKey(ref)] = entry
+  const ak = artistKey(ref.artist) || normFallback(ref.artist)
+  const tk = titleKey(ref.title, ref.artist) || normFallback(ref.title)
+  const fallbackKey = `${ak}::${tk}`
+  if (fallbackKey !== '::') cache[fallbackKey] = entry
+  saveCache()
 }
 
 export async function resolveSpotifyTrackDetailed(
@@ -433,7 +460,7 @@ export async function resolveSpotifyBatchDetailed<T extends SpotifyTrackRef>(
             : { item, status: 'not_found', track: null }
 
       if (res.status === 'transient_error') {
-        consecutiveErrors++
+        consecutiveErrors += RATE_LIMIT_RE.test(res.error || '') ? 2 : 1
         if (consecutiveErrors >= maxConsecutiveErrors) {
           pausedByErrors = true
         }

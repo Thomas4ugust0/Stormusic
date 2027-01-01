@@ -1,4 +1,4 @@
-import { extract, Lru, videoId } from './runtime.ts'
+import { ApiError, extract, Lru, videoId } from './runtime.ts'
 import { isUnplayable } from './resolver.ts'
 
 /** Self-contained filters so packaged desktop resources/server/ never depends on ../src. */
@@ -209,7 +209,11 @@ async function ytmInnertubePost(endpoint: 'search' | 'next' | 'browse', payload:
         ...payload,
       }),
     })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    if (!response.ok) {
+      const err = new Error(`HTTP ${response.status}`) as Error & { status?: number }
+      err.status = response.status
+      throw err
+    }
     return await response.json()
   } finally {
     clearTimeout(timer)
@@ -676,7 +680,12 @@ export async function music(kind: 'search' | 'related', value: string, limit: nu
             cache.set(key, ytmResults, Date.now() + 600000)
             return ytmResults
           }
-        } catch { /* fall back to yt-dlp */ }
+        } catch (err) {
+          const status = (err as { status?: number })?.status
+          if (status === 403 || status === 429) {
+            throw new ApiError('source_blocked', 'O YouTube limitou temporariamente esta rede. Troque de rede ou aguarde alguns minutos.', 502, true)
+          }
+        }
       } else {
         try {
           const nextData = await ytmInnertubePost('next', {
@@ -691,7 +700,12 @@ export async function music(kind: 'search' | 'related', value: string, limit: nu
             cache.set(key, ytmResults, Date.now() + 21600000)
             return ytmResults
           }
-        } catch { /* fall back to yt-dlp */ }
+        } catch (err) {
+          const status = (err as { status?: number })?.status
+          if (status === 403 || status === 429) {
+            throw new ApiError('source_blocked', 'O YouTube limitou temporariamente esta rede. Troque de rede ou aguarde alguns minutos.', 502, true)
+          }
+        }
       }
     }
     const urls = kind === 'search' ? [`https://music.youtube.com/search?q=${encodeURIComponent(value)}#songs`, `ytsearch${fetchWindow}:${value}`] : [`https://music.youtube.com/watch?v=${value}&list=RDAMVM${value}`, `https://www.youtube.com/watch?v=${value}&list=RD${value}`]

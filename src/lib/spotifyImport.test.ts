@@ -26,6 +26,7 @@ import {
 } from './spotifySync.ts'
 import {
   addTrackToPlaylist,
+  applyResolvedPlaylistItems,
   createPlaylist,
   deletePlaylist,
   getPlaylist,
@@ -39,7 +40,7 @@ import {
   updatePlaylist,
   upsertSpotifyPlaylist,
 } from './playlists.ts'
-import { eligibleTracks, isLiked, likedTracks, reloadTaste, scoreTaste, seedSpotifyTasteTracks } from './taste.ts'
+import { eligibleTracks, hitToTrack, isLiked, likedTracks, reloadTaste, scoreTaste, seedSpotifyTasteTracks } from './taste.ts'
 
 function createMemoryStorage(): Storage {
   const map = new Map<string, string>()
@@ -578,4 +579,58 @@ test('spotifySync preserves uncapped likes (>500), syncs playlists + likes, and 
   assert.equal(getSpotifySyncStatus(storage).likes.pending, 1)
   resumeSpotifySync(storage)
   __resetSpotifySyncForTests()
+})
+
+test('resolveSpotifyTrackDetailed fails fast on HTTP 403/429 rate-limit errors and applyResolvedPlaylistItems commits atomically', async () => {
+  const storage = createMemoryStorage()
+  Object.assign(globalThis, { localStorage: storage })
+  reloadTaste()
+  resetSpotifyResolveCache()
+
+  let attempts = 0
+  const rateRes = await resolveSpotifyTrackDetailed(
+    { title: 'Blocked Song', artist: 'Blocked Artist' },
+    async () => {
+      attempts++
+      throw new Error('O YouTube recusou esta conexão (HTTP 403).')
+    },
+    { maxRetries: 2 },
+  )
+  assert.equal(rateRes.status, 'transient_error')
+  assert.equal(attempts, 1)
+
+  const { playlist } = upsertSpotifyPlaylist({
+    name: 'Native Drain PL',
+    spotifyId: 'export:native-drain:1',
+    source: 'spotify-export',
+    tracks: [
+      { title: 'Song Alpha', artist: 'Artist One', uri: 'spotify:track:alpha1' },
+      { title: 'Song Beta', artist: 'Artist Two', uri: 'spotify:track:beta2' },
+    ],
+  }, storage)
+
+  const changed = applyResolvedPlaylistItems([
+    {
+      playlistId: playlist.id,
+      itemId: playlist.items[0].id,
+      status: 'resolved',
+      track: hitToTrack({
+        id: 'alpha000001',
+        title: 'Song Alpha',
+        artist: 'Artist One',
+        album: 'Spotify',
+        duration: 200,
+      }),
+    },
+    {
+      playlistId: playlist.id,
+      itemId: playlist.items[1].id,
+      status: 'unmatched',
+    },
+  ], storage)
+  assert.equal(changed, 2)
+  const updated = getPlaylist(playlist.id, storage)!
+  assert.equal(playlistStats(updated).resolved, 1)
+  assert.equal(playlistStats(updated).unmatched, 1)
+  assert.equal(playlistStats(updated).pending, 0)
 })

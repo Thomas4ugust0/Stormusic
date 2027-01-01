@@ -354,6 +354,37 @@ export function resetPlaylistUnmatchedToPending(
   return count
 }
 
+export function applyResolvedPlaylistItems(
+  updates: { playlistId: string; itemId: string; status: 'resolved' | 'unmatched'; track?: Track }[],
+  storage: Storage = localStorage,
+): number {
+  if (!updates.length) return 0
+  const all = loadRaw(storage)
+  const byId = new Map<string, UserPlaylist>()
+  for (const pl of all) byId.set(pl.id, pl)
+  const now = Date.now()
+  let changed = 0
+  for (const upd of updates) {
+    const pl = byId.get(upd.playlistId)
+    if (!pl) continue
+    const item = pl.items.find(x => x.id === upd.itemId)
+    if (!item) continue
+    if (upd.status === 'resolved' && upd.track) {
+      if (item.track?.ytId === upd.track.ytId && item.status === 'resolved') continue
+      item.track = upd.track
+      item.status = 'resolved'
+      pl.updatedAt = now
+      changed++
+    } else if (upd.status === 'unmatched' && !item.track && item.status !== 'unmatched') {
+      item.status = 'unmatched'
+      pl.updatedAt = now
+      changed++
+    }
+  }
+  if (changed > 0) saveRaw(all, storage)
+  return changed
+}
+
 export async function resolvePlaylistItemNow(
   playlistId: string,
   itemId: string,

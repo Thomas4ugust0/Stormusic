@@ -456,3 +456,90 @@ class EngineTest(unittest.TestCase):
             fg.join(timeout=2.0)
             bg.join(timeout=2.0)
         self.assertEqual(order, ["fg_start", "fg_end", "bg_start"])
+
+    def test_rate_limit_fails_fast_and_never_quarantines_valid_tracks(self):
+        from urllib.error import HTTPError
+
+        # FormatUnavailable across all clients must NOT quarantine the track for 7 days
+        with patch.object(self.engine, "extract", side_effect=FormatUnavailable("missing")):
+            with self.assertRaises(FormatUnavailable):
+                self.engine.resolve(FIRST)
+        self.assertFalse(self.engine.is_unplayable(FIRST))
+
+        # Repeated ClientBlocked stops early after 2 clients and never quarantines
+        with patch.object(self.engine, "extract", side_effect=ClientBlocked("403")) as extract:
+            with self.assertRaises(ClientBlocked):
+                self.engine.resolve(SECOND)
+        self.assertEqual(extract.call_count, 2)
+        self.assertFalse(self.engine.is_unplayable(SECOND))
+
+        # Search fails fast on HTTP 403 without falling back to slow yt-dlp searches
+        err_403 = HTTPError("https://music.youtube.com/youtubei/v1/search", 403, "Forbidden", {}, BytesIO(b""))
+        with patch("stormusic_engine.ytm_innertube_search", side_effect=err_403), \
+             patch.object(self.engine, "extract") as extract:
+            with self.assertRaises(ClientBlocked):
+                self.engine.search("search", "Sabrina Carpenter", 10)
+        err_403.close()
+        self.assertEqual(extract.call_count, 0)
+
+        # Download batch pauses gracefully on ClientBlocked keeping tracks queued (not failed)
+        self.engine.put_plan({"tracks": [
+            {"id": FIRST, "title": "Song One", "artist": "Artist A"},
+            {"id": SECOND, "title": "Song Two", "artist": "Artist B"},
+        ]})
+        with patch.object(self.engine, "extract", side_effect=ClientBlocked("403")):
+            self.engine.run_queue(retry_failed=False)
+        snap = self.engine.snapshot()
+        self.assertEqual(snap["summary"]["failed"], 0)
+        self.assertEqual(sum(1 for t in snap["tracks"] if t["status"] == "queued"), 2)
+        self.assertIn("limitou temporariamente", snap["summary"]["lastRunStatus"] or "")
+
+    def test_native_spotify_sync_runs_persists_and_reports_background_status(self):
+        import time
+
+        def fake_ytm_search(query, _params):
+            if "Espresso" in query:
+                return {"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {"contents": [{"musicResponsiveListItemRenderer": {
+                    "playlistItemData": {"videoId": FIRST},
+                    "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Espresso"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Sabrina Carpenter"}, {"text": " • "}, {"text": "3:00"}]}}},
+                    ],
+                }}]}}]}}}}]}}}
+            return {}
+
+        with patch("stormusic_engine.ytm_innertube_search", side_effect=fake_ytm_search):
+            res = self.request("/api/v1/spotify/sync/enqueue", "POST", {
+                "items": [
+                    {"key": "pl:p1:i1", "kind": "playlist", "playlistId": "p1", "playlistName": "Pop", "itemId": "i1", "title": "Espresso", "artist": "Sabrina Carpenter", "durationSec": 180},
+                    {"key": "lk:missing", "kind": "likes", "title": "Unknown Ghost Track", "artist": "Nobody"},
+                ],
+                "priorityPlaylistId": "p1",
+                "resume": True,
+            })
+            self.assertEqual(res["status"], 200)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                st = self.request("/api/v1/spotify/sync/status")["body"]
+                if not st["running"] and st["pending"] == 0 and st["resolvedReady"] == 2:
+                    break
+                time.sleep(0.05)
+
+        # Persisted across Engine restart before frontend drains
+        reloaded = Engine(self.path, "qjs")
+        drained = json.loads(reloaded.request_json("/api/v1/spotify/sync/drain", "POST", "{}"))
+        self.assertEqual(drained["status"], 200)
+        by_key = {item["key"]: item for item in drained["body"]["results"]}
+        self.assertEqual(by_key["pl:p1:i1"]["status"], "resolved")
+        self.assertEqual(by_key["pl:p1:i1"]["track"]["id"], FIRST)
+        self.assertEqual(by_key["lk:missing"]["status"], "not_found")
+        bg = json.loads(reloaded.background_status_json())
+        self.assertFalse(bg["active"])
+
+        # Pause with clear=True drops queued items cleanly
+        reloaded.spotify_sync_pause(clear=False)
+        reloaded.spotify_sync_enqueue({"items": [{"key": "lk:x", "kind": "likes", "title": "A", "artist": "B"}], "resume": False})
+        self.assertEqual(reloaded.spotify_sync_status()["pending"], 1)
+        cleared = json.loads(reloaded.request_json("/api/v1/spotify/sync/pause", "POST", json.dumps({"clear": True})))
+        self.assertEqual(cleared["status"], 200)
+        self.assertEqual(cleared["body"]["pending"], 0)

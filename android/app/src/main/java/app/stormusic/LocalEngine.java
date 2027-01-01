@@ -75,7 +75,27 @@ final class LocalEngine {
             health.put("app_version_code", BuildConfig.VERSION_CODE);
             health.put("app_channel", BuildConfig.APP_CHANNEL);
         }
+        int status = response.optInt("status", 0);
+        if (status >= 200 && status < 300) {
+            boolean startsBackground =
+                ("/api/v1/library/run".equals(path) && "POST".equals(method))
+                || ("/api/v1/plan".equals(path) && "PUT".equals(method) && body != null && body.contains("\"immediate\":true"))
+                || ("/api/v1/spotify/sync/enqueue".equals(path) && "POST".equals(method))
+                || ("/api/v1/spotify/sync/resume".equals(path) && "POST".equals(method))
+                || ("/api/v1/spotify/sync/prioritize".equals(path) && "POST".equals(method));
+            if (startsBackground) {
+                BackgroundSyncService.ensureRunning(context);
+            }
+        }
         return response;
+    }
+
+    static JSONObject backgroundStatus(Context context) {
+        try {
+            return new JSONObject(instance(context).callAttr("background_status_json").toString());
+        } catch (Exception failure) {
+            return null;
+        }
     }
 
     static JSONObject resolve(Context context, String id, boolean refresh, boolean localOnly) throws IOException {

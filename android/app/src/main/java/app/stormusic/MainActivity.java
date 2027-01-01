@@ -88,7 +88,7 @@ public final class MainActivity extends Activity {
         WebViewCompat.addWebMessageListener(web, "StormusicEngine", Collections.singleton(ORIGIN),
             (view, message, origin, mainFrame, reply) -> {
                 String data = message.getData();
-                if (!mainFrame || !ORIGIN.equals(origin.toString()) || data == null || data.length() > 65536) return;
+                if (!mainFrame || !ORIGIN.equals(origin.toString()) || data == null || data.length() > 524288) return;
                 try {
                     JSONObject request = new JSONObject(data);
                     long id = request.getLong("requestId");

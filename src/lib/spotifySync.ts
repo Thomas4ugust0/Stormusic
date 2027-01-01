@@ -7,8 +7,10 @@
 // - Clean pause/resume/retry controls that persist across navigation and app restarts
 
 import type { Track } from './data.ts'
+import { hasNativeEngine } from './nativeEngine.ts'
 import {
   allPlaylistsSyncSummary,
+  applyResolvedPlaylistItems,
   getPlaylist,
   listPlaylists,
   playlistStats,
@@ -23,10 +25,11 @@ import {
 } from './spotifyImport.ts'
 import {
   lookupLocalSpotifyMatch,
+  rememberSpotifyMatch,
   resolveSpotifyBatchDetailed,
 } from './spotifyMatcher.ts'
-import type { SearchHit } from './stream.ts'
-import { artistKey, likedTracks, seedSpotifyTasteTracks, titleKey } from './taste.ts'
+import { localRequest, type SearchHit } from './stream.ts'
+import { artistKey, hitToTrack, likedTracks, seedSpotifyTasteTracks, titleKey } from './taste.ts'
 
 export type SpotifySyncStatus = {
   running: boolean
@@ -61,6 +64,44 @@ const LIKES_BATCH_SIZE = 10
 const PLAYLIST_CHUNK_SIZE = 16
 const BACKOFF_MS = 25_000
 const INTER_BATCH_MS = 700
+const NATIVE_ENQUEUE_CHUNK = 120
+const NATIVE_POLL_MS = 1_800
+
+type NativeSyncItem = {
+  key: string
+  kind: 'playlist' | 'likes'
+  playlistId?: string
+  playlistName?: string
+  itemId?: string
+  title: string
+  artist: string
+  album?: string
+  durationSec?: number
+  uri?: string
+}
+
+type NativeSyncStatus = {
+  running: boolean
+  paused: boolean
+  backingOff: boolean
+  pending: number
+  resolvedReady: number
+  done: number
+  total: number
+  activeKind: 'playlist' | 'likes' | null
+  activePlaylistId: string | null
+  activePlaylistName: string | null
+  lastError: string | null
+}
+
+type NativeSyncResult = {
+  key: string
+  kind: 'playlist' | 'likes'
+  playlistId?: string | null
+  itemId?: string | null
+  status: 'resolved' | 'not_found'
+  track?: { id: string; title: string; artist: string; album?: string | null; duration?: number | null } | null
+}
 
 let running = false
 let backingOff = false
@@ -71,6 +112,10 @@ let priorityPlaylistId: string | null = null
 let lastError: string | null = null
 let activeController: AbortController | null = null
 let backoffTimer: ReturnType<typeof setTimeout> | null = null
+let nativePollTimer: ReturnType<typeof setInterval> | null = null
+let nativeDrainInFlight: Promise<NativeSyncStatus | null> | null = null
+let nativeKickInFlight: Promise<void> | null = null
+let nativeVisibilityBound = false
 let isOnline = true
 
 const statusListeners = new Set<SyncListener>()
@@ -264,6 +309,261 @@ export function retryUnmatchedSpotifyPlaylist(playlistId: string, storage: Stora
   return count
 }
 
+function stopNativePoller() {
+  if (nativePollTimer) {
+    clearInterval(nativePollTimer)
+    nativePollTimer = null
+  }
+}
+
+function applyNativeStatus(status: NativeSyncStatus | null, storage: Storage) {
+  if (!status) {
+    emitStatus(storage)
+    return
+  }
+  running = !!status.running
+  backingOff = !!status.backingOff
+  activeKind = status.activeKind === 'playlist' || status.activeKind === 'likes' ? status.activeKind : null
+  activePlaylistId = status.activePlaylistId ?? null
+  activePlaylistName = status.activePlaylistName ?? null
+  lastError = status.lastError ?? null
+  emitStatus(storage)
+}
+
+function collectPendingNativeItems(storage: Storage): NativeSyncItem[] {
+  const out: NativeSyncItem[] = []
+  const playlists = listPlaylists(storage).filter(p => p.source !== 'local')
+  if (priorityPlaylistId) {
+    playlists.sort((a, b) => (a.id === priorityPlaylistId ? -1 : b.id === priorityPlaylistId ? 1 : 0))
+  }
+  for (const pl of playlists) {
+    for (const item of pl.items) {
+      if (item.track || !item.spotify || item.status !== 'pending') continue
+      out.push({
+        key: `pl:${pl.id}:${item.id}`,
+        kind: 'playlist',
+        playlistId: pl.id,
+        playlistName: pl.name,
+        itemId: item.id,
+        title: item.spotify.title,
+        artist: item.spotify.artist,
+        album: item.spotify.album,
+        durationSec: item.spotify.durationSec,
+        uri: item.spotify.uri,
+      })
+    }
+  }
+  const likes = loadSpotifyLikesSync(storage)
+  if (likes && !likes.paused && likes.pending.length) {
+    for (const ref of likes.pending) {
+      const idKey = trackRefIdentity(ref)
+      if (!idKey) continue
+      out.push({
+        key: `lk:${idKey}`,
+        kind: 'likes',
+        title: ref.title,
+        artist: ref.artist,
+        album: ref.album,
+        durationSec: ref.durationSec,
+        uri: ref.uri,
+      })
+    }
+  }
+  return out
+}
+
+function ensureNativeVisibilityHook(storage: Storage) {
+  if (nativeVisibilityBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+  nativeVisibilityBound = true
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && hasNativeEngine()) {
+      void drainNativeSpotifySync(storage)
+    }
+  })
+}
+
+function ensureNativePoller(storage: Storage) {
+  ensureNativeVisibilityHook(storage)
+  if (nativePollTimer) return
+  nativePollTimer = setInterval(() => {
+    if (!hasNativeEngine()) {
+      stopNativePoller()
+      return
+    }
+    if (typeof document !== 'undefined' && document.hidden) return
+    void drainNativeSpotifySync(storage)
+  }, NATIVE_POLL_MS)
+}
+
+async function drainNativeSpotifySync(storage: Storage = localStorage): Promise<NativeSyncStatus | null> {
+  if (!hasNativeEngine()) return null
+  if (nativeDrainInFlight) return nativeDrainInFlight
+  nativeDrainInFlight = (async () => {
+    try {
+      const resp = await localRequest('/api/v1/spotify/sync/drain', { method: 'POST', body: '{}' }, 20_000)
+      const data = (await resp.json()) as { results?: NativeSyncResult[]; status?: NativeSyncStatus }
+      const results = Array.isArray(data?.results) ? data.results : []
+
+      if (results.length > 0) {
+        const playlistUpdates: { playlistId: string; itemId: string; status: 'resolved' | 'unmatched'; track?: Track }[] = []
+        const likeResults = new Map<string, NativeSyncResult>()
+
+        for (const res of results) {
+          if (res.kind === 'playlist' && res.playlistId && res.itemId) {
+            if (res.status === 'resolved' && res.track?.id) {
+              const track = hitToTrack({
+                id: res.track.id,
+                title: res.track.title,
+                artist: res.track.artist,
+                album: res.track.album || 'Spotify',
+                duration: res.track.duration || 0,
+              })
+              rememberSpotifyMatch({ title: track.title, artist: track.artist, album: track.sub }, track)
+              playlistUpdates.push({ playlistId: res.playlistId, itemId: res.itemId, status: 'resolved', track })
+            } else {
+              playlistUpdates.push({ playlistId: res.playlistId, itemId: res.itemId, status: 'unmatched' })
+            }
+          } else if (res.kind === 'likes' && res.key) {
+            likeResults.set(res.key, res)
+          }
+        }
+
+        if (playlistUpdates.length > 0) {
+          applyResolvedPlaylistItems(playlistUpdates, storage)
+        }
+
+        if (likeResults.size > 0) {
+          const fresh = loadSpotifyLikesSync(storage)
+          if (fresh && fresh.pending.length > 0) {
+            const resolvedTracks: Track[] = []
+            const newlyUnmatched: SpotifyTrackRef[] = []
+            const nextPending: SpotifyTrackRef[] = []
+
+            for (const ref of fresh.pending) {
+              const key = `lk:${trackRefIdentity(ref)}`
+              const hit = likeResults.get(key)
+              if (!hit) {
+                nextPending.push(ref)
+                continue
+              }
+              if (hit.status === 'resolved' && hit.track?.id) {
+                const track = hitToTrack({
+                  id: hit.track.id,
+                  title: hit.track.title || ref.title,
+                  artist: hit.track.artist || ref.artist,
+                  album: hit.track.album || ref.album || 'Spotify',
+                  duration: hit.track.duration || ref.durationSec || 0,
+                })
+                rememberSpotifyMatch(ref, track)
+                resolvedTracks.push(track)
+              } else {
+                newlyUnmatched.push(ref)
+              }
+            }
+
+            if (resolvedTracks.length > 0) {
+              const { addedLikes } = seedSpotifyTasteTracks(
+                resolvedTracks.map(track => ({ track, liked: true, score: 4 })),
+              )
+              emitLikesAdded(addedLikes)
+            }
+
+            const nextUnmatched = [...fresh.unmatched, ...newlyUnmatched]
+            const nextResolved = fresh.resolvedCount + resolvedTracks.length
+            const nextTotal = Math.max(fresh.total, nextResolved + nextPending.length + nextUnmatched.length)
+            if (!nextPending.length && !nextUnmatched.length) {
+              saveSpotifyLikesSync(null, storage)
+            } else {
+              saveSpotifyLikesSync({
+                version: 2,
+                total: nextTotal,
+                resolvedCount: nextResolved,
+                pending: nextPending,
+                unmatched: nextUnmatched,
+                paused: fresh.paused,
+                updatedAt: Date.now(),
+              }, storage)
+            }
+          }
+        }
+      }
+
+      const status = data?.status ?? null
+      applyNativeStatus(status, storage)
+      if (status && (status.running || status.backingOff || status.resolvedReady > 0) && !readPaused(storage)) {
+        ensureNativePoller(storage)
+      } else {
+        stopNativePoller()
+      }
+      return status
+    } catch {
+      return null
+    } finally {
+      nativeDrainInFlight = null
+    }
+  })()
+  return nativeDrainInFlight
+}
+
+async function kickNativeSpotifySync(storage: Storage): Promise<void> {
+  if (nativeKickInFlight) return nativeKickInFlight
+  nativeKickInFlight = (async () => {
+    try {
+      ensureNativeVisibilityHook(storage)
+      const status = await drainNativeSpotifySync(storage)
+      if (!isOnline || readPaused(storage)) {
+        emitStatus(storage)
+        return
+      }
+      const items = collectPendingNativeItems(storage)
+      if (!items.length) {
+        if (status && status.pending > 0) {
+          const resp = await localRequest(
+            '/api/v1/spotify/sync/pause',
+            { method: 'POST', body: JSON.stringify({ clear: true }) },
+            10_000,
+          ).catch(() => null)
+          if (resp) {
+            const cleared = (await resp.json().catch(() => null)) as NativeSyncStatus | null
+            applyNativeStatus(cleared, storage)
+          }
+        }
+        stopNativePoller()
+        return
+      }
+
+      let lastStatus: NativeSyncStatus | null = status
+      for (let i = 0; i < items.length; i += NATIVE_ENQUEUE_CHUNK) {
+        if (readPaused(storage) || !isOnline) break
+        const chunk = items.slice(i, i + NATIVE_ENQUEUE_CHUNK)
+        const resp = await localRequest(
+          '/api/v1/spotify/sync/enqueue',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              items: chunk,
+              priorityPlaylistId,
+              resume: true,
+            }),
+          },
+          20_000,
+        )
+        lastStatus = (await resp.json().catch(() => null)) as NativeSyncStatus | null
+      }
+      applyNativeStatus(lastStatus, storage)
+      if (lastStatus && (lastStatus.running || lastStatus.backingOff || lastStatus.pending > 0)) {
+        ensureNativePoller(storage)
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Falha ao iniciar sincronização em segundo plano.'
+      emitStatus(storage)
+    } finally {
+      nativeKickInFlight = null
+    }
+  })()
+  return nativeKickInFlight
+}
+
 export function prioritizePlaylistSync(playlistId: string, storage: Storage = localStorage) {
   priorityPlaylistId = playlistId
   writePaused(false, storage)
@@ -272,6 +572,19 @@ export function prioritizePlaylistSync(playlistId: string, storage: Storage = lo
     clearTimeout(backoffTimer)
     backoffTimer = null
     backingOff = false
+  }
+  if (hasNativeEngine()) {
+    emitStatus(storage)
+    if (isOnline) {
+      void localRequest(
+        '/api/v1/spotify/sync/prioritize',
+        { method: 'POST', body: JSON.stringify({ playlistId }) },
+        10_000,
+      )
+        .catch(() => null)
+        .finally(() => { void kickSpotifySync(storage) })
+    }
+    return
   }
   // If currently syncing likes or a different playlist, abort current micro-step so the prioritized playlist starts immediately.
   if (running && (activeKind !== 'playlist' || activePlaylistId !== playlistId)) {
@@ -289,7 +602,16 @@ export function pauseSpotifySync(storage: Storage = localStorage) {
     backoffTimer = null
     backingOff = false
   }
+  stopNativePoller()
   activeController?.abort()
+  if (hasNativeEngine()) {
+    running = false
+    backingOff = false
+    activeKind = null
+    activePlaylistId = null
+    activePlaylistName = null
+    void localRequest('/api/v1/spotify/sync/pause', { method: 'POST', body: '{}' }, 10_000).catch(() => {})
+  }
   emitStatus(storage)
 }
 
@@ -302,6 +624,14 @@ export function resumeSpotifySync(storage: Storage = localStorage) {
     backingOff = false
   }
   emitStatus(storage)
+  if (hasNativeEngine()) {
+    if (isOnline) {
+      void localRequest('/api/v1/spotify/sync/resume', { method: 'POST', body: '{}' }, 10_000)
+        .catch(() => null)
+        .finally(() => { void kickSpotifySync(storage) })
+    }
+    return
+  }
   if (isOnline) void kickSpotifySync(storage)
 }
 
@@ -313,6 +643,7 @@ export function setSpotifySyncOnline(online: boolean, storage: Storage = localSt
       backoffTimer = null
       backingOff = false
     }
+    stopNativePoller()
     activeController?.abort()
     emitStatus(storage)
     return
@@ -428,6 +759,10 @@ export async function kickSpotifySync(
   storage: Storage = localStorage,
   options: { searchFn?: (query: string) => Promise<SearchHit[]> } = {},
 ): Promise<void> {
+  if (hasNativeEngine() && !options.searchFn) {
+    await kickNativeSpotifySync(storage)
+    return
+  }
   if (running || !isOnline || readPaused(storage)) {
     emitStatus(storage)
     return
@@ -548,6 +883,9 @@ function scheduleBackoff(
 export function __resetSpotifySyncForTests() {
   if (backoffTimer) clearTimeout(backoffTimer)
   backoffTimer = null
+  stopNativePoller()
+  nativeDrainInFlight = null
+  nativeKickInFlight = null
   activeController?.abort()
   activeController = null
   running = false

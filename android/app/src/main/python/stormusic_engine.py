@@ -8,7 +8,7 @@ import random
 import re
 import ssl
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Condition, RLock, Thread, local as thread_local
+from threading import Condition, RLock, Thread, Timer, local as thread_local
 import time
 import unicodedata
 from urllib.error import HTTPError, URLError
@@ -180,13 +180,17 @@ class TrackUnavailable(EngineError):
 
 
 class ClientBlocked(EngineError):
-    def __init__(self, message="O YouTube recusou esta conexão. Tente outra rede."):
+    def __init__(self, message="O YouTube limitou temporariamente esta rede. Troque entre Wi-Fi e dados móveis ou aguarde alguns minutos."):
         super().__init__(message, status=502)
 
 
 class NetworkError(EngineError):
     def __init__(self, message="Não foi possível conectar ao YouTube. Verifique a conexão."):
         super().__init__(message, status=503)
+
+
+def _is_rate_limit_http(error):
+    return isinstance(error, HTTPError) and error.code in (403, 429)
 
 
 def normalize_text(value):
@@ -912,6 +916,155 @@ def fetch_spotify_public_playlist(value):
     return result
 
 
+SPOTIFY_EDITION_RE = re.compile(
+    r"\s*(?:[-–—]\s*(?:(?:19|20)\d{2}\s+)?remaster(?:ed)?(?:\s+(?:19|20)\d{2})?|"
+    r"\((?:(?:19|20)\d{2}\s+)?remaster(?:ed)?(?:\s+(?:19|20)\d{2})?\)|"
+    r"\[(?:(?:19|20)\d{2}\s+)?remaster(?:ed)?\]|"
+    r"\((?:deluxe|bonus track|explicit|clean|single version|album version|radio edit|mono|stereo)\)|"
+    r"[-–—]\s*(?:single version|album version|radio edit|mono|stereo|bonus track))",
+    re.I,
+)
+SPOTIFY_FEAT_RE = re.compile(
+    r"\s*(?:\((?:feat\.?|ft\.?|featuring|with)\s+[^)]+\)|\[(?:feat\.?|ft\.?|featuring|with)\s+[^\]]+\]|(?:feat\.?|ft\.?|featuring)\s+.+)$",
+    re.I,
+)
+SPOTIFY_KARAOKE_RE = re.compile(
+    r"\b(karaoke|backing track|playback|minus one|no vocals?|without vocals?|sem (?:voz|vocal)|beat only)\b",
+    re.I,
+)
+
+
+def _norm_loose(value):
+    if not isinstance(value, str) or not value:
+        return ""
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value).lower()).strip()
+
+
+def _token_overlap(a, b):
+    sa = {w for w in a.split() if len(w) >= 2}
+    sb = {w for w in b.split() if len(w) >= 2}
+    if sa and sb:
+        common = len(sa & sb)
+        if common:
+            return common / max(len(sa), len(sb))
+    ca = re.sub(r"\s+", "", a)
+    cb = re.sub(r"\s+", "", b)
+    if not ca or not cb:
+        return 0.0
+    if ca == cb:
+        return 1.0
+    if min(len(ca), len(cb)) >= 2 and (ca in cb or cb in ca):
+        return min(len(ca), len(cb)) / max(len(ca), len(cb))
+    if len(ca) < 2 or len(cb) < 2:
+        return 0.0
+    ba = {ca[i:i + 2] for i in range(len(ca) - 1)}
+    bb = {cb[i:i + 2] for i in range(len(cb) - 1)}
+    return len(ba & bb) / max(len(ba), len(bb))
+
+
+def build_spotify_search_queries(ref):
+    artist = re.sub(r"\s+", " ", text(ref.get("artist"))).strip()
+    title = re.sub(r"\s+", " ", text(ref.get("title"))).strip()
+    primary_artist = re.split(r",|&|\bfeat\.?\b|\bft\.?\b", artist, flags=re.I)[0].strip() or artist
+    clean_title = re.sub(r"\s+", " ", SPOTIFY_FEAT_RE.sub(" ", SPOTIFY_EDITION_RE.sub(" ", title))).strip()
+    core_title = re.sub(r"\s+", " ", re.sub(r"\s+[-–—|:]\s+.*$", " ", BRACKETED_QUALIFIER_RE.sub(" ", clean_title))).strip()
+    out = []
+
+    def push(q):
+        q = re.sub(r"\s+", " ", q).strip()[:160]
+        if len(q) >= 2 and not any(existing.lower() == q.lower() for existing in out):
+            out.append(q)
+
+    if clean_title:
+        push(f"{primary_artist} {clean_title}")
+    push(f"{artist} {title}")
+    if len(title) <= 4 and ref.get("album"):
+        push(f"{primary_artist} {title} {text(ref.get('album'))}")
+    elif core_title and len(core_title) >= 2 and core_title.lower() != clean_title.lower():
+        push(f"{primary_artist} {core_title}")
+    return out[:2]
+
+
+def score_spotify_hit(ref, hit):
+    if not hit or not valid_id(hit.get("id")):
+        return -math.inf
+    ref_title = text(ref.get("title"))
+    ref_artist = text(ref.get("artist"))
+    ref_album = text(ref.get("album"))
+    hit_title = text(hit.get("title"))
+    hit_artist = text(hit.get("artist"))
+    hit_album = text(hit.get("album"))
+    ref_tn = _norm_loose(ref_title)
+    hit_tn = _norm_loose(hit_title)
+    if SPOTIFY_KARAOKE_RE.search(hit_tn) and not SPOTIFY_KARAOKE_RE.search(ref_tn):
+        return -math.inf
+    if not is_likely_live_or_audience(ref_title, ref_artist, ref_album) and is_likely_live_or_audience(hit_title, hit_artist, hit_album):
+        return -math.inf
+    if not is_unwanted_instrumental(ref_title, ref_artist) and is_unwanted_instrumental(hit_title, hit_artist):
+        return -math.inf
+    if not is_likely_derivative_edit(ref_title) and is_likely_derivative_edit(hit_title):
+        return -math.inf
+
+    target_key = song_dedup_key(ref_title, ref_artist)
+    hit_key = song_dedup_key(hit_title, hit_artist)
+    target_t = target_key.split("::", 1)[1] if "::" in target_key else ref_tn
+    hit_t = hit_key.split("::", 1)[1] if "::" in hit_key else hit_tn
+    if not target_t or not hit_t:
+        return -math.inf
+
+    score = 0.0
+    if hit_t == target_t or hit_tn == ref_tn:
+        score += 6.0
+    elif min(len(hit_t), len(target_t)) >= 2 and (hit_t in target_t or target_t in hit_t):
+        score += 4.3
+    else:
+        overlap = max(_token_overlap(target_t, hit_t), _token_overlap(ref_tn, hit_tn))
+        if overlap < 0.42:
+            return -math.inf
+        score += overlap * 3.8
+
+    target_a = compact_artist_key(ref_artist)
+    hit_a = compact_artist_key(hit_artist)
+    ref_an = _norm_loose(ref_artist)
+    hit_an = _norm_loose(hit_artist)
+    if (target_a and hit_a and (target_a == hit_a or (min(len(target_a), len(hit_a)) >= 4 and (target_a in hit_a or hit_a in target_a)))) or (ref_an and ref_an == hit_an):
+        score += 5.0
+    elif ref_an and hit_an and (ref_an in hit_an or hit_an in ref_an):
+        score += 3.6
+    else:
+        ao = _token_overlap(ref_an, hit_an)
+        if ao >= 0.45:
+            score += ao * 3.2
+        elif len(ref_an) >= 2 and ref_an in hit_tn:
+            score += 2.2
+        else:
+            score -= 3.0
+
+    ref_remix = bool(re.search(r"\bremix\b", ref_tn))
+    hit_remix = bool(re.search(r"\bremix\b", hit_tn))
+    if ref_remix and hit_remix:
+        score += 1.4
+    elif ref_remix != hit_remix:
+        score -= 1.2
+
+    if ref_album and hit_album:
+        ra, ha = _norm_loose(ref_album), _norm_loose(hit_album)
+        if ra and ha and (ra == ha or _token_overlap(ra, ha) >= 0.6):
+            score += 1.1
+
+    ref_dur = ref.get("durationSec") or 0
+    hit_dur = hit.get("duration") or 0
+    if ref_dur > 30 and hit_dur > 30:
+        diff = abs(hit_dur - ref_dur)
+        if diff <= 5:
+            score += 2.0
+        elif diff <= 15:
+            score += 1.0
+        elif diff > 45:
+            score -= 2.5
+    return score
+
+
 def open_audio(source, offset=0):
     headers = dict(source.get("headers") or {})
     # YouTube's googlevideo CDN throttles non-ranged GETs to ~30 KB/s; sending a byte Range unlocks full speed and resume.
@@ -946,6 +1099,31 @@ class Engine:
         self.cache = {}
         self.related_cache = {}
         self.radio_cache = {}
+        self.spotify_sync_path = self.directory / "spotify_sync.json"
+        self.spotify_queue = []
+        self.spotify_results = []
+        self.spotify_running = False
+        self.spotify_paused = False
+        self.spotify_backoff_until = 0.0
+        self.spotify_backoff_timer = None
+        self.spotify_last_error = None
+        self.spotify_done_count = 0
+        self.spotify_total_count = 0
+        self.spotify_active_kind = None
+        self.spotify_active_playlist_id = None
+        self.spotify_active_playlist_name = None
+        self.spotify_query_cache = {}
+        if self.spotify_sync_path.exists():
+            try:
+                sp = json.loads(self.spotify_sync_path.read_text(encoding="utf-8"))
+                if isinstance(sp, dict):
+                    self.spotify_queue = [x for x in (sp.get("queue") or []) if isinstance(x, dict) and x.get("key")]
+                    self.spotify_results = [x for x in (sp.get("results") or []) if isinstance(x, dict) and x.get("key")]
+                    self.spotify_paused = bool(sp.get("paused", False))
+                    self.spotify_done_count = int(sp.get("done") or 0)
+                    self.spotify_total_count = int(sp.get("total") or (self.spotify_done_count + len(self.spotify_queue)))
+            except Exception:
+                pass
         if self.state_path.exists():
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.tracks = state["tracks"]
@@ -1155,7 +1333,7 @@ class Engine:
             deadline = time.monotonic() + budget
             result = None
             last_error = None
-            format_failures = 0
+            blocked_failures = 0
             tried = 0
             for fast, client in strategies:
                 if tried > 0 and time.monotonic() >= deadline:
@@ -1169,15 +1347,19 @@ class Engine:
                     raise
                 except NetworkError:
                     raise
+                except ClientBlocked as failure:
+                    blocked_failures += 1
+                    last_error = failure
+                    # If two distinct clients are blocked with 403/429, stop hammering YouTube.
+                    if blocked_failures >= 2:
+                        break
                 except FormatUnavailable as failure:
-                    format_failures += 1
                     last_error = failure
                 except EngineError as failure:
                     last_error = failure
             if result is None:
-                if not fast_only and tried == len(strategies) and format_failures == len(strategies):
-                    self.mark_unplayable(ident)
-                    raise TrackUnavailable("Faixa indisponível.") from last_error
+                # Never quarantine tracks on transient FormatUnavailable/ClientBlocked errors
+                # (e.g. temporary YouTube IP throttling returns "Requested format is not available").
                 raise last_error or EngineError("Não foi possível resolver esta faixa.")
             with self.lock:
                 if ident in self.removed:
@@ -1448,8 +1630,9 @@ class Engine:
                 ytm_hits = self._filter_music_entries(parse_ytm_song_rows(ytm_data), limit, False, set(seen))
                 if ytm_hits:
                     return ytm_hits
-            except Exception:
-                pass
+            except Exception as err:
+                if _is_rate_limit_http(err):
+                    raise ClientBlocked() from err
             urls = ["https://music.youtube.com/search?q=" + quote(value) + "#songs", f"ytsearch{fetch_window}:{value}"]
         else:
             cache_key = (value, limit)
@@ -1474,8 +1657,9 @@ class Engine:
                             self.related_cache.pop(next(iter(self.related_cache)))
                         self.related_cache[cache_key] = (time.time() + 21600, ytm_hits)
                     return ytm_hits
-            except Exception:
-                pass
+            except Exception as err:
+                if _is_rate_limit_http(err):
+                    raise ClientBlocked() from err
             urls = [f"https://music.youtube.com/watch?v={value}&list=RDAMVM{value}",
                     f"https://www.youtube.com/watch?v={value}&list=RD{value}"]
         last_error = None
@@ -1486,12 +1670,16 @@ class Engine:
                     params = dict(extractor="YoutubeMusicSearchURL", extract_flat=True, playlistend=fetch_window)
                     try:
                         data = self.extract(url, extractor_args={"youtubetab": {"skip": ["webpage"]}}, **params)
+                    except (ClientBlocked, NetworkError):
+                        raise
                     except EngineError:
                         data = self.extract(url, **params)
                 else:
                     data = self.extract(url, extract_flat=True, playlistend=fetch_window)
                 entries = data.get("entries") or []
                 last_error = None
+            except (ClientBlocked, NetworkError):
+                raise
             except EngineError as failure:
                 last_error = failure
                 continue
@@ -1629,10 +1817,13 @@ class Engine:
 
     def run_queue(self, retry_failed):
         failed = 0
+        blocked_by_source = False
         attempted = set()
 
         def claim_next():
             with self.lock:
+                if blocked_by_source:
+                    return None, None
                 for ident in list(self.plan):
                     track = self.tracks.get(ident)
                     if track is None or ident in attempted or ident in self.active_downloads:
@@ -1648,7 +1839,7 @@ class Engine:
                 return None, None
 
         def worker():
-            nonlocal failed
+            nonlocal failed, blocked_by_source
             while True:
                 ident, track = claim_next()
                 if ident is None:
@@ -1658,6 +1849,12 @@ class Engine:
                 except TrackUnavailable:
                     # Permanently unavailable tracks are quarantined and purged silently so the user never sees failed items.
                     self.mark_unplayable(ident)
+                except ClientBlocked as failure:
+                    with self.lock:
+                        blocked_by_source = True
+                        if self.tracks.get(ident) is track:
+                            # Keep track queued (not permanently failed) and pause batch immediately so we don't hammer a rate-limited IP.
+                            track.update(status="queued", error=str(failure), bytes=0, updatedAt=milliseconds())
                 except Exception as failure:
                     with self.lock:
                         if self.tracks.get(ident) is track:
@@ -1686,14 +1883,17 @@ class Engine:
                         fut.result()
         finally:
             with self.lock:
-                self.finish_run(failed)
+                self.finish_run(failed, blocked_by_source)
 
-    def finish_run(self, failed):
+    def finish_run(self, failed, blocked_by_source=False):
         self.running = False
         self.current = None
         self.active_downloads.clear()
         self.last_run = milliseconds()
-        self.run_status = f"{failed} download(s) com falha." if failed else "Downloads atualizados."
+        if blocked_by_source:
+            self.run_status = "Pausado: o YouTube limitou temporariamente esta rede. Troque de rede ou tente depois."
+        else:
+            self.run_status = f"{failed} download(s) com falha." if failed else "Downloads atualizados."
         self.save()
 
     def download(self, ident, track=None):
@@ -1894,6 +2094,305 @@ class Engine:
             return "[]"
         return json.dumps(self.prefetch([item for item in ids if isinstance(item, str)]))
 
+    def _save_spotify_sync(self):
+        draft = self.spotify_sync_path.with_suffix(".tmp")
+        draft.write_text(json.dumps(dict(
+            queue=self.spotify_queue,
+            results=self.spotify_results,
+            paused=self.spotify_paused,
+            done=self.spotify_done_count,
+            total=self.spotify_total_count,
+        )), encoding="utf-8")
+        os.replace(draft, self.spotify_sync_path)
+
+    def spotify_sync_status(self):
+        with self.lock:
+            now = time.time()
+            backing_off = self.spotify_backoff_until > now and not self.spotify_paused and len(self.spotify_queue) > 0
+            return dict(
+                running=self.spotify_running,
+                paused=self.spotify_paused,
+                backingOff=backing_off,
+                pending=len(self.spotify_queue),
+                resolvedReady=len(self.spotify_results),
+                done=self.spotify_done_count,
+                total=max(self.spotify_total_count, self.spotify_done_count + len(self.spotify_queue)),
+                activeKind=self.spotify_active_kind,
+                activePlaylistId=self.spotify_active_playlist_id,
+                activePlaylistName=self.spotify_active_playlist_name,
+                lastError=self.spotify_last_error,
+            )
+
+    def spotify_sync_enqueue(self, payload):
+        raw_items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(raw_items, list):
+            raise EngineError("Lista de sincronização inválida.", 400)
+        priority_pl = text(payload.get("priorityPlaylistId"), 120) or None
+        resume = bool(payload.get("resume", True))
+        with self.lock:
+            existing_keys = {item["key"] for item in self.spotify_queue}
+            existing_keys.update(res["key"] for res in self.spotify_results)
+            added = 0
+            for raw in raw_items[:5000]:
+                if not isinstance(raw, dict):
+                    continue
+                key = text(raw.get("key"), 300).strip()
+                title = text(raw.get("title"), 220).strip()
+                artist = text(raw.get("artist"), 220).strip()
+                if not key or not title or not artist or key in existing_keys:
+                    continue
+                kind = "playlist" if raw.get("kind") == "playlist" else "likes"
+                entry = dict(
+                    key=key,
+                    kind=kind,
+                    playlistId=text(raw.get("playlistId"), 120) or None,
+                    playlistName=text(raw.get("playlistName"), 120) or None,
+                    itemId=text(raw.get("itemId"), 120) or None,
+                    title=title,
+                    artist=artist,
+                    album=text(raw.get("album"), 200) or None,
+                    durationSec=int(raw["durationSec"]) if isinstance(raw.get("durationSec"), (int, float)) and raw["durationSec"] > 0 else None,
+                    uri=text(raw.get("uri"), 120) or None,
+                )
+                existing_keys.add(key)
+                self.spotify_queue.append(entry)
+                added += 1
+            if priority_pl:
+                self._reorder_spotify_priority_locked(priority_pl)
+            if added > 0:
+                if self.spotify_total_count < self.spotify_done_count + len(self.spotify_queue):
+                    self.spotify_total_count = self.spotify_done_count + len(self.spotify_queue)
+            if resume:
+                self.spotify_paused = False
+                self.spotify_last_error = None
+                self.spotify_backoff_until = 0.0
+                if self.spotify_backoff_timer is not None:
+                    self.spotify_backoff_timer.cancel()
+                    self.spotify_backoff_timer = None
+            self._save_spotify_sync()
+            if not self.spotify_paused and self.spotify_queue and not self.spotify_running:
+                self.spotify_running = True
+                Thread(target=self._run_spotify_sync, daemon=True).start()
+        return self.spotify_sync_status()
+
+    def _reorder_spotify_priority_locked(self, playlist_id):
+        if not playlist_id:
+            return
+        front = [x for x in self.spotify_queue if x.get("kind") == "playlist" and x.get("playlistId") == playlist_id]
+        rest = [x for x in self.spotify_queue if not (x.get("kind") == "playlist" and x.get("playlistId") == playlist_id)]
+        self.spotify_queue = front + rest
+
+    def spotify_sync_prioritize(self, playlist_id):
+        pid = text(playlist_id, 120).strip()
+        with self.lock:
+            self._reorder_spotify_priority_locked(pid)
+            self.spotify_paused = False
+            self.spotify_last_error = None
+            self.spotify_backoff_until = 0.0
+            if self.spotify_backoff_timer is not None:
+                self.spotify_backoff_timer.cancel()
+                self.spotify_backoff_timer = None
+            self._save_spotify_sync()
+            if self.spotify_queue and not self.spotify_running:
+                self.spotify_running = True
+                Thread(target=self._run_spotify_sync, daemon=True).start()
+        return self.spotify_sync_status()
+
+    def spotify_sync_pause(self, clear=False):
+        with self.lock:
+            self.spotify_paused = True
+            self.spotify_backoff_until = 0.0
+            if self.spotify_backoff_timer is not None:
+                self.spotify_backoff_timer.cancel()
+                self.spotify_backoff_timer = None
+            if clear:
+                self.spotify_queue.clear()
+                self.spotify_results.clear()
+                self.spotify_done_count = 0
+                self.spotify_total_count = 0
+                self.spotify_last_error = None
+            self._save_spotify_sync()
+        return self.spotify_sync_status()
+
+    def spotify_sync_resume(self):
+        with self.lock:
+            self.spotify_paused = False
+            self.spotify_last_error = None
+            self.spotify_backoff_until = 0.0
+            if self.spotify_backoff_timer is not None:
+                self.spotify_backoff_timer.cancel()
+                self.spotify_backoff_timer = None
+            self._save_spotify_sync()
+            if self.spotify_queue and not self.spotify_running:
+                self.spotify_running = True
+                Thread(target=self._run_spotify_sync, daemon=True).start()
+        return self.spotify_sync_status()
+
+    def spotify_sync_drain(self):
+        with self.lock:
+            drained = list(self.spotify_results)
+            if drained:
+                self.spotify_results.clear()
+                if not self.spotify_queue and not self.spotify_running:
+                    self.spotify_done_count = 0
+                    self.spotify_total_count = 0
+                self._save_spotify_sync()
+        return dict(results=drained, status=self.spotify_sync_status())
+
+    def _resolve_spotify_item(self, ref):
+        queries = build_spotify_search_queries(ref)
+        if not queries:
+            return ("not_found", None)
+        allow_live = is_likely_live_or_audience(ref.get("title", ""), ref.get("artist", ""), ref.get("album") or "")
+        for q in queries:
+            qkey = q.lower()
+            with self.lock:
+                cached = self.spotify_query_cache.get(qkey)
+            if cached is not None:
+                hits = cached
+            else:
+                try:
+                    data = ytm_innertube_search(q, YTM_SONGS_PARAMS)
+                    raw_rows = parse_ytm_song_rows(data)
+                    hits = []
+                    seen = set()
+                    for row in raw_rows:
+                        vid = row.get("id")
+                        if not valid_id(vid) or vid in seen or self.is_unplayable(vid):
+                            continue
+                        seen.add(vid)
+                        art, ttl = extract_artist_and_title(row.get("title", ""), row.get("artists"), "")
+                        if not allow_live and is_likely_live_or_audience(ttl, art, row.get("album") or ""):
+                            continue
+                        hits.append(dict(id=vid, title=ttl, artist=art, album=row.get("album"), duration=row.get("duration")))
+                    with self.lock:
+                        if len(self.spotify_query_cache) > 400:
+                            self.spotify_query_cache.clear()
+                        self.spotify_query_cache[qkey] = hits
+                except Exception as err:
+                    if _is_rate_limit_http(err):
+                        raise ClientBlocked() from err
+                    if isinstance(err, (URLError, TimeoutError, http.client.HTTPException, OSError)):
+                        raise NetworkError() from err
+                    raise EngineError("Falha temporária na busca.") from err
+            best = None
+            best_score = 3.5
+            for hit in hits:
+                s = score_spotify_hit(ref, hit)
+                if s > best_score:
+                    best_score = s
+                    best = hit
+            if best:
+                return ("resolved", best)
+        return ("not_found", None)
+
+    def _schedule_spotify_backoff_locked(self, delay_sec, message):
+        self.spotify_last_error = message
+        self.spotify_backoff_until = time.time() + delay_sec
+        if self.spotify_backoff_timer is not None:
+            self.spotify_backoff_timer.cancel()
+
+        def wake():
+            with self.lock:
+                self.spotify_backoff_timer = None
+                self.spotify_backoff_until = 0.0
+                if not self.spotify_paused and self.spotify_queue and not self.spotify_running:
+                    self.spotify_running = True
+                    Thread(target=self._run_spotify_sync, daemon=True).start()
+
+        timer = Timer(delay_sec, wake)
+        timer.daemon = True
+        self.spotify_backoff_timer = timer
+        timer.start()
+
+    def _run_spotify_sync(self):
+        consecutive_errors = 0
+        rate_limited = False
+        try:
+            while True:
+                self._wait_for_foreground_priority(max_wait=3.0)
+                with self.lock:
+                    if self.spotify_paused or not self.spotify_queue:
+                        return
+                    batch = self.spotify_queue[:2]
+                    self.spotify_queue = self.spotify_queue[2:]
+                    lead = batch[0]
+                    self.spotify_active_kind = lead.get("kind")
+                    self.spotify_active_playlist_id = lead.get("playlistId")
+                    self.spotify_active_playlist_name = lead.get("playlistName")
+
+                requeue = []
+                batch_results = []
+                batch_error = None
+                for item in batch:
+                    with self.lock:
+                        if self.spotify_paused:
+                            requeue.append(item)
+                            continue
+                    if batch_error is not None:
+                        requeue.append(item)
+                        continue
+                    try:
+                        status, best = self._resolve_spotify_item(item)
+                        consecutive_errors = 0
+                        res = dict(
+                            key=item["key"],
+                            kind=item["kind"],
+                            playlistId=item.get("playlistId"),
+                            itemId=item.get("itemId"),
+                            status=status,
+                            track=best,
+                        )
+                        batch_results.append(res)
+                        time.sleep(0.16)
+                    except ClientBlocked as err:
+                        rate_limited = True
+                        batch_error = str(err)
+                        requeue.append(item)
+                    except (NetworkError, EngineError) as err:
+                        consecutive_errors += 1
+                        requeue.append(item)
+                        if consecutive_errors >= 3:
+                            batch_error = str(err)
+
+                with self.lock:
+                    if batch_results:
+                        self.spotify_results.extend(batch_results)
+                        self.spotify_done_count += len(batch_results)
+                    if requeue:
+                        self.spotify_queue = requeue + self.spotify_queue
+                    self._save_spotify_sync()
+                    if batch_error is not None and not self.spotify_paused and self.spotify_queue:
+                        self._schedule_spotify_backoff_locked(45.0 if rate_limited else 20.0, batch_error)
+                        return
+        finally:
+            with self.lock:
+                self.spotify_running = False
+                self.spotify_active_kind = None
+                self.spotify_active_playlist_id = None
+                self.spotify_active_playlist_name = None
+
+    def background_status_json(self):
+        with self.lock:
+            done_dl = sum(1 for t in self.tracks.values() if t.get("status") == "done")
+            total_dl = len(self.plan) if self.plan else len(self.tracks)
+            sp_pending = len(self.spotify_queue)
+            sp_backing_off = self.spotify_backoff_until > time.time() and not self.spotify_paused and sp_pending > 0
+            sp_active = self.spotify_running or sp_backing_off
+            active = self.running or sp_active
+            return json.dumps(dict(
+                active=active,
+                downloadsRunning=self.running,
+                downloadsDone=done_dl,
+                downloadsTotal=total_dl,
+                spotifyRunning=self.spotify_running,
+                spotifyBackingOff=sp_backing_off,
+                spotifyPending=sp_pending,
+                spotifyDone=self.spotify_done_count,
+                spotifyTotal=max(self.spotify_total_count, self.spotify_done_count + sp_pending),
+                spotifyPlaylistName=self.spotify_active_playlist_name or "",
+            ))
+
     def request(self, path, method, body):
         if path == "/health" and method == "GET":
             from yt_dlp.version import __version__
@@ -1937,6 +2436,22 @@ class Engine:
             if not re.fullmatch(r"[0-9]{1,2}", limit) or not 1 <= int(limit) <= 30 or not 0 < len(value) <= 120:
                 raise EngineError("Busca de artista ou limite inválido.", 400)
             return 200, dict(query=value, results=self.search_artists(value, int(limit)))
+        if path == "/api/v1/spotify/sync/enqueue" and method == "POST":
+            value = json.loads(body) if body else {}
+            return 200, self.spotify_sync_enqueue(value)
+        if path == "/api/v1/spotify/sync/status" and method == "GET":
+            return 200, self.spotify_sync_status()
+        if path == "/api/v1/spotify/sync/drain" and method == "POST":
+            return 200, self.spotify_sync_drain()
+        if path == "/api/v1/spotify/sync/pause" and method == "POST":
+            value = json.loads(body) if body else {}
+            clear = bool(value.get("clear")) if isinstance(value, dict) else False
+            return 200, self.spotify_sync_pause(clear=clear)
+        if path == "/api/v1/spotify/sync/resume" and method == "POST":
+            return 200, self.spotify_sync_resume()
+        if path == "/api/v1/spotify/sync/prioritize" and method == "POST":
+            value = json.loads(body) if body else {}
+            return 200, self.spotify_sync_prioritize(value.get("playlistId", ""))
         if method == "GET" and url.path == "/api/v1/spotify/playlist":
             query = parse_qs(url.query)
             target = (query.get("url", [""])[0] or query.get("id", [""])[0]).strip()

@@ -1,6 +1,8 @@
 # Notas da versão — Stormusic
 
-## [1.5.0] — Som mais nítido, volume equilibrado e atualizador instantâneo
+## [1.5.0] — Som mais nítido, segundo plano confiável e proteção de rede
+- **Downloads e sincronização do Spotify em segundo plano no Android:** novo serviço dedicado de segundo plano com notificação silenciosa de progresso que mantém downloads offline e a sincronização de playlists e curtidas do Spotify rodando mesmo com o app minimizado ou a tela bloqueada, gravando tudo de forma persistente e atualizando a interface automaticamente ao reabrir o app.
+- **Proteção contra bloqueio temporário de rede (HTTP 403/429):** buscas no Explorar, rádio e fila agora falham rápido com aviso claro quando o YouTube limita temporariamente o IP, sem travar carregando por dezenas de segundos, sem colocar músicas válidas em quarentena por 7 dias e pausando lotes de download de forma limpa preservando a fila.
 - **Qualidade máxima de áudio automática:** prioridade para o melhor stream de áudio disponível no Android e no Windows, sem compressão artificial de dinâmica e com processamento interno 64-bit / saída 32-bit Float no Android.
 - **Modo Alto limpo e sem estalos:** limitador com rampa cossenoidal suave, soft-knee progressivo e auto-preamp que considera bandas vizinhas do equalizador — eliminando estalos sutis em trechos fortes no modo **Alto** e em perfis com graves reforçados.
 - **Volume no padrão Spotify e guia interativo:** seletor deslizante em ordem intuitiva (**Original**, **Suave**, **Normal** e **Alto**), seletor estilizado de **Estilo de som**, opção **Som aberto nos fones** sem coloração tonal e modal **ⓘ** com 3 telas roláveis no celular.
