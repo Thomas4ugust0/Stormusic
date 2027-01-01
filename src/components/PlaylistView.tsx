@@ -9,12 +9,19 @@ import {
   removePlaylistItem,
   resolvedPlaylistTracks,
   resolvePlaylistItemNow,
-  resolvePlaylistPending,
   toggleTrackInPlaylist,
   updatePlaylist,
   type PlaylistItem,
   type UserPlaylist,
 } from '../lib/playlists'
+import {
+  getSpotifySyncStatus,
+  pauseSpotifySync,
+  prioritizePlaylistSync,
+  retryUnmatchedSpotifyPlaylist,
+  subscribeSpotifySync,
+  type SpotifySyncStatus,
+} from '../lib/spotifySync'
 import { cachedSearch, searchMusic } from '../lib/stream'
 import { hitToTrack, knownDuration } from '../lib/taste'
 import Confirm from './Confirm'
@@ -64,15 +71,15 @@ export default function PlaylistView({
   const [nameInput, setNameInput] = useState(playlist.name)
   const [descInput, setDescInput] = useState(playlist.description || '')
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [syncing, setSyncing] = useState(false)
-  const [syncProgress, setSyncProgress] = useState<{ done: number; total: number; resolved: number } | null>(null)
+  const [syncStatus, setSyncStatus] = useState<SpotifySyncStatus>(() => getSpotifySyncStatus())
   const [resolvingItemId, setResolvingItemId] = useState<string | null>(null)
   const [addQuery, setAddQuery] = useState('')
   const [addHits, setAddHits] = useState<Track[]>([])
   const [searchingAdd, setSearchingAdd] = useState(false)
   const [searchAddErr, setSearchAddErr] = useState('')
   const submitAddSearch = useRef<(() => void) | null>(null)
-  const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => subscribeSpotifySync(setSyncStatus), [])
 
   useEffect(() => {
     setNameInput(playlist.name)
@@ -81,8 +88,6 @@ export default function PlaylistView({
     setAddHits([])
     setSearchAddErr('')
   }, [playlist.id, playlist.name, playlist.description])
-
-  useEffect(() => () => { abortRef.current?.abort() }, [])
 
   const trimmedAddQuery = addQuery.trim()
   const localCatalogHits = useMemo(() => {
@@ -149,38 +154,27 @@ export default function PlaylistView({
   const stats = playlistStats(playlist)
   const playable = resolvedPlaylistTracks(playlist)
   const totalMinutes = Math.max(0, Math.round(stats.durationSec / 60))
+  const syncing = syncStatus.running && syncStatus.activeKind === 'playlist' && syncStatus.activePlaylistId === playlist.id
+  const doneCount = stats.resolved + stats.unmatched
 
-  const startSync = async (retryUnmatched = false) => {
+  const startSync = (retryUnmatched = false) => {
     if (!online) {
       onToast('Conecte-se à internet para sincronizar as faixas do Spotify.')
       return
     }
-    if (syncing) return
-    const controller = new AbortController()
-    abortRef.current = controller
-    setSyncing(true)
-    setSyncProgress({ done: 0, total: Math.max(1, stats.pending + (retryUnmatched ? stats.unmatched : 0)), resolved: 0 })
-    try {
-      const result = await resolvePlaylistPending(playlist.id, {
-        retryUnmatched,
-        concurrency: 2,
-        signal: controller.signal,
-        onProgress: progress => {
-          setSyncProgress({ done: progress.done, total: progress.total, resolved: progress.resolved })
-          onChanged()
-        },
-      })
-      onChanged()
-      if (!controller.signal.aborted) {
-        onToast(`${result.resolved} de ${result.total} faixas sincronizadas`)
-      }
-    } catch {
-      onToast('Não foi possível sincronizar todas as faixas agora.')
-    } finally {
-      setSyncing(false)
-      setSyncProgress(null)
-      abortRef.current = null
+    if (syncing) {
+      pauseSpotifySync()
+      onToast('Sincronização pausada')
+      return
     }
+    if (retryUnmatched) {
+      const reset = retryUnmatchedSpotifyPlaylist(playlist.id)
+      onChanged()
+      if (reset > 0) onToast(`Tentando novamente ${reset} ${reset === 1 ? 'faixa' : 'faixas'}…`)
+      return
+    }
+    prioritizePlaylistSync(playlist.id)
+    onToast('Sincronizando esta playlist em prioridade…')
   }
 
   const playFromItem = async (item: PlaylistItem) => {
@@ -229,7 +223,7 @@ export default function PlaylistView({
       <div className="flex items-center justify-between gap-2 mb-4">
         <button
           type="button"
-          onClick={() => { abortRef.current?.abort(); onBack() }}
+          onClick={() => onBack()}
           className="pressable inline-flex items-center gap-1.5 h-9 px-3 -ml-2 rounded-full text-[13px] font-medium text-white/80 hover:bg-white/[0.08] hover:text-white"
         >
           <ArrowLeftIcon size={18} /> Playlists
@@ -335,8 +329,11 @@ export default function PlaylistView({
                       Spotify
                     </span>
                   )}
-                  {stats.pending > 0 && (
+                  {(stats.pending > 0 || stats.unmatched > 0) && (
                     <span className="text-white/70">• {stats.resolved}/{stats.total} prontas</span>
+                  )}
+                  {stats.unmatched > 0 && (
+                    <span className="text-amber-300/80">• {stats.unmatched} não encontradas</span>
                   )}
                 </div>
               </>
@@ -364,33 +361,30 @@ export default function PlaylistView({
           {(stats.pending > 0 || stats.unmatched > 0) && (
             <button
               type="button"
-              disabled={!online}
-              onClick={() => {
-                if (syncing) abortRef.current?.abort()
-                else void startSync(stats.pending === 0 && stats.unmatched > 0)
-              }}
+              disabled={!online && !syncing}
+              onClick={() => startSync(stats.pending === 0 && stats.unmatched > 0)}
               className="pressable h-10 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white/90 text-[13px] font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
             >
               <RefreshIcon size={14} className={syncing ? 'animate-spin' : ''} />
               {syncing
-                ? 'Parar'
+                ? 'Pausar'
                 : stats.pending > 0
                   ? `Sincronizar (${stats.pending})`
-                  : `Tentar pendentes (${stats.unmatched})`}
+                  : `Tentar novamente (${stats.unmatched})`}
             </button>
           )}
         </div>
 
-        {syncing && syncProgress && (
+        {syncing && stats.total > 0 && (
           <div className="mt-3.5 pt-3 border-t border-white/[0.07]">
             <div className="flex items-center justify-between text-[12px] text-white/65 tabular-nums mb-2">
-              <span>Sincronizando faixas do Spotify…</span>
-              <span>{syncProgress.done}/{syncProgress.total} ({syncProgress.resolved} prontas)</span>
+              <span>Sincronizando faixas do Spotify (continua em segundo plano)…</span>
+              <span>{doneCount}/{stats.total} ({stats.resolved} prontas)</span>
             </div>
             <WaveformProgress
               label="Progresso da sincronização da playlist"
-              value={syncProgress.done}
-              max={Math.max(1, syncProgress.total)}
+              value={doneCount}
+              max={Math.max(1, stats.total)}
               active
               compact
               seed={playlist.id}
@@ -608,7 +602,6 @@ export default function PlaylistView({
           message={`A playlist "${playlist.name}" (${stats.total} faixas) será removida da sua biblioteca.`}
           onCancel={() => setConfirmDelete(false)}
           onConfirm={async () => {
-            abortRef.current?.abort()
             const removed = deletePlaylist(playlist.id)
             setConfirmDelete(false)
             if (removed) onDeleted(removed)

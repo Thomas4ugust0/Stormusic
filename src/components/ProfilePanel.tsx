@@ -3,6 +3,7 @@ import Confirm from './Confirm'
 import ProfileTransfer from './ProfileTransfer'
 import { downloadSummary, hasBackup, restoreTaste, safeReset } from '../lib/safety'
 import { loadSpotifyTaste } from '../lib/spotifyImport'
+import { pauseSpotifySync } from '../lib/spotifySync'
 
 export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo, onOpenSpotifyImport }: {
   likes: number; locked: boolean; onClose: () => void; onChanged: () => void
@@ -110,6 +111,7 @@ export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo
             if (locked) throw new Error('Aguarde as operações em andamento terminarem.')
             if (action === 'restoreTaste') await restore()
             else {
+              if (action === 'taste') pauseSpotifySync()
               await safeReset(action, true)
               onChanged()
               if (action === 'taste') onUndo('Gosto e curtidas reiniciados', restore)

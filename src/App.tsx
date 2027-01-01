@@ -48,9 +48,19 @@ import SpotifyImportModal, { type SpotifyImportResult } from './components/Spoti
 import Confirm from './components/Confirm'
 import { backupTaste } from './lib/safety'
 import { getMode } from './lib/stream'
-import { rememberDuration, knownDuration, rememberTrackInfo, seedSpotifyTasteTracks, artistKey, titleKey, sameSong, rememberArtistSeed } from './lib/taste'
-import { loadPendingSpotifyLikes, loadSpotifyTaste, savePendingSpotifyLikes } from './lib/spotifyImport'
-import { resolveSpotifyBatch } from './lib/spotifyMatcher'
+import { rememberDuration, knownDuration, rememberTrackInfo, artistCompactKey, artistKey, titleKey, sameSong, rememberArtistSeed } from './lib/taste'
+import { loadSpotifyTaste } from './lib/spotifyImport'
+import {
+  getSpotifySyncStatus,
+  kickSpotifySync,
+  pauseSpotifySync,
+  resumeSpotifySync,
+  retryUnmatchedSpotifyLikes,
+  setSpotifySyncOnline,
+  subscribeSpotifyLikesAdded,
+  subscribeSpotifySync,
+  type SpotifySyncStatus,
+} from './lib/spotifySync'
 import { createPlaylist, listPlaylists, playlistStats, resolvedPlaylistTracks, restorePlaylist } from './lib/playlists'
 import { trackAmbient } from './lib/artworkColor'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -86,7 +96,7 @@ import {
 } from './components/Icons'
 import { TRACKS, GENRES, ARTISTS, MOODS, thumb, fmt, type Track, type Mood } from './lib/data'
 import { buildBlock, type Profile, type Feedback } from './lib/supermix'
-import { generateSupermix, savedMix, radioFrom, extend, record, recordPlayback, likedTracks, isLiked, hitToTrack, type Mix as MixT } from './lib/taste'
+import { generateSupermix, savedMix, radioFrom, extendRadio, createRadioSession, extend, record, recordPlayback, likedTracks, isLiked, hitToTrack, type Mix as MixT, type RadioSession } from './lib/taste'
 import { absorbSupermixHarvest, getGenrePlaylist, loadGenrePlaylist, purgeUnplayableFromGenrePlaylists, syncUserGenrePlaylists } from './lib/genrePlaylists'
 import { offlineTracks, offlineState, isOffline, storageInfo } from './lib/offline'
 import { resolveAudio, prefetch, invalidate, getRelay, setRelay, getAudioFlow, setAudioFlow, testAudioFlow, afFromHost, lastAudioFlowError, localRequest, cachedSearch, searchMusic, searchArtists, type AudioFlowCfg } from './lib/stream'
@@ -191,7 +201,8 @@ function DesktopPlayerWithClock({
 }
 const DESKTOP_VOLUME_KEY = 'ytm.desktopVolume'
 const OFFLINE_TARGET_SECONDS = 120 * 60
-const totalDuration = (tracks: Track[]) => tracks.reduce((seconds, track) => seconds + track.dur, 0)
+const DEFAULT_TRACK_DURATION = 210
+const totalDuration = (tracks: Track[]) => tracks.reduce((seconds, track) => seconds + (track.dur > 0 ? track.dur : DEFAULT_TRACK_DURATION), 0)
 const downloadedTracks = (library: ServerLibrary | null) => (library?.tracks || [])
   .filter(track => track.status === 'done')
   .map(track => ({ ...hitToTrack(track), dur: track.duration || knownDuration(track.id) }))
@@ -743,6 +754,7 @@ export default function App() {
   const [toast, setToast] = useState('')
   const [profileOpen, setProfileOpen] = useState(false)
   const [spotifyImportOpen, setSpotifyImportOpen] = useState(false)
+  const [spotifySync, setSpotifySync] = useState<SpotifySyncStatus>(() => getSpotifySyncStatus())
   const [playlistsRev, setPlaylistsRev] = useState(0)
   const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null)
   const [addToPlaylistTrack, setAddToPlaylistTrack] = useState<Track | null>(null)
@@ -774,7 +786,11 @@ export default function App() {
   const [genreRev, setGenreRev] = useState(0)
   const [loadingGenre, setLoadingGenre] = useState<string | null>(null)
   const listen = useRef<{ t: Track; sec: number; last: number; ended: boolean; suppressed?: boolean; recorded?: boolean; marked?: boolean; lastHeardAt?: number } | null>(null)
-  const radioSeed = useRef<Track | null>(null)
+  const radioSession = useRef<RadioSession | null>(null)
+  const radioReqId = useRef(0)
+  const radioLoadingRef = useRef(false)
+  const allowSelectedRepeatRef = useRef<string | null>(null)
+  const [radioUi, setRadioUi] = useState<{ anchorTitle: string; anchorArtist: string; subgenre?: string; loading: boolean } | null>(null)
   const [online, setOnline] = useState(() => navigator.onLine)
   const [library, setLibrary] = useState<ServerLibrary | null>(null)
   const doneTracksKey = useMemo(() => {
@@ -803,6 +819,7 @@ export default function App() {
   const dayPlan = useStoredRef<DailyPlan | null>('ytm.dailyPlan', null)
   const planning = useRef(false)
   const planClock = useRef(0)
+  const forceNextMix = useRef(false)
   const latest = useRef({ profile, mix, library, fb })
   latest.current = { profile, mix, library, fb }
   const [offRev, setOffRev] = useState(0)
@@ -937,22 +954,22 @@ export default function App() {
           ...track, dur: durations.get(track.ytId) || knownDuration(track.ytId, track.dur),
         }))
         if (!NATIVE) return buildPlan({ previous: preferFresh ? null : previous, events, candidates: withDurations(candidates), now })
-        const pending = withDurations(preferFresh ? [...candidates, ...(previous?.tracks || [])] : [...(previous?.tracks || []), ...candidates])
+        const pending = withDurations(
+          preferFresh
+            ? candidates
+            : [...(previous?.tracks || []), ...candidates],
+        )
         const options = { previous: null, events, now, size: 1 }
         const freshPool = pending.filter(track => !failed.has(track.ytId))
         const available = eligibleTracks(
           preferFresh
-            ? [...freshPool, ...downloads, ...pending.filter(track => failed.has(track.ytId))]
+            ? [...freshPool, ...pending.filter(track => failed.has(track.ytId)), ...downloads]
             : [...downloads, ...freshPool, ...pending.filter(track => failed.has(track.ytId))],
         )
-        const plan = buildPlan({ ...options, candidates: available })
-        if (expectedDuration(plan.tracks) >= OFFLINE_TARGET_SECONDS || available.length <= plan.tracks.length) return plan
-        const longer = buildPlan({ ...options, candidates: [...available].sort((a, b) =>
-          Number(failed.has(a.ytId)) - Number(failed.has(b.ytId)) || b.dur - a.dur) })
-        return expectedDuration(longer.tracks) > expectedDuration(plan.tracks) ? longer : plan
+        return buildPlan({ ...options, candidates: available })
       }
-      let candidates = context.mix?.tracks || []
-      let plan = makePlan(candidates, false)
+      let candidates = force ? [] : (context.mix?.tracks || [])
+      let plan = makePlan(candidates, force)
       if (force || (!NATIVE && plan.tracks.length < 25) || expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
         try {
           const generated = await generateSupermix(context.profile, 40)
@@ -960,9 +977,12 @@ export default function App() {
           absorbSupermixHarvest(generated.harvestedByGenre, context.profile)
           setGenreRev(r => r + 1)
         }
-        catch { setMixErr('Não foi possível buscar novas músicas. O intervalo e as remoções continuam sendo respeitados.') }
+        catch {
+          if (!candidates.length && context.mix?.tracks?.length) candidates = context.mix.tracks
+          setMixErr('Não foi possível buscar novas músicas. O intervalo e as remoções continuam sendo respeitados.')
+        }
         plan = makePlan(candidates, force)
-        if (NATIVE && expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS) {
+        if (NATIVE && (plan.tracks.length < 20 || expectedDuration(plan.tracks) < OFFLINE_TARGET_SECONDS)) {
           plan = makePlan([...candidates, ...buildBlock(context.profile, context.fb, 'all', plan.tracks.map(track => track.id), 40)], force)
         }
       }
@@ -991,7 +1011,12 @@ export default function App() {
           await sendPlan(eligibleTracks(previous.tracks), localStorage.getItem('ytm.planPending') === '1'); localStorage.setItem('ytm.planPending', '0')
         } catch { /* Retry when reconnected. */ }
       }
-      if (!NATIVE || latest.current.library) void refreshMix()
+      const shouldForce = forceNextMix.current
+      if (shouldForce) {
+        forceNextMix.current = false
+        planClock.current = 0
+      }
+      if (shouldForce || !NATIVE || latest.current.library) void refreshMix(shouldForce)
     }
     void sync()
     const timer = setInterval(() => void refreshMix(), 1800000)
@@ -1110,7 +1135,11 @@ export default function App() {
       : isOffline(t.ytId) || (!libraryError && library?.tracks.some(x => x.id === t.ytId && x.status === 'done')))
     const selected = requested[at]
     if (!allowed.length || (selected && !allowed.some(t => t.ytId === selected.ytId))) { flash('Faixa removida, tocada recentemente ou ainda não baixada.'); return false }
-    radioSeed.current = null
+    radioSession.current = null
+    radioReqId.current++
+    radioLoadingRef.current = false
+    allowSelectedRepeatRef.current = null
+    setRadioUi(null)
     setQueue(allowed); setIdx(Math.max(0, allowed.findIndex(t => t.ytId === selected?.ytId))); player.current?.intent(true, player.current.state.trackId !== selected?.ytId)
     return true
   }, [preview, online, libraryError, library, nativeDownloadIds, tasteRev, repeatDays])
@@ -1137,7 +1166,11 @@ export default function App() {
       const found = allowed.findIndex(t => t.ytId === list[at].ytId)
       if (found >= 0) startIndex = found
     }
-    radioSeed.current = null
+    radioSession.current = null
+    radioReqId.current++
+    radioLoadingRef.current = false
+    allowSelectedRepeatRef.current = ordered[startIndex]?.ytId ?? null
+    setRadioUi(null)
     if (player.current instanceof NativePlayer) player.current.ignoreRepeatNext = true
     setQueue(ordered)
     setIdx(startIndex)
@@ -1155,21 +1188,40 @@ export default function App() {
   }
   const playRadio = (t: Track) => {
     if (!online || libraryError) { flash('Busca e rádio indisponíveis. Use as faixas baixadas.'); return }
-    const backup = eligibleTracks([...hits.filter(h => h.ytId !== t.ytId), ...preview.slice(0, 6)], Date.now(), [t])
-    const initial = [t, ...backup.filter(x => x.ytId !== t.ytId).slice(0, 4)]
-    if (!startMix(initial, 0)) return
-    radioSeed.current = t
-    flash('Rádio: ' + t.title)
-    void radioFrom(t, []).then(result => {
+    if (isUnplayable(t.ytId) || isDownloadRemoved(t.ytId)) { flash('Faixa indisponível.'); return }
+    const reqId = ++radioReqId.current
+    const session = createRadioSession(t)
+    radioSession.current = session
+    radioLoadingRef.current = true
+    allowSelectedRepeatRef.current = t.ytId
+    setRadioUi({ anchorTitle: t.title, anchorArtist: t.artist, loading: true })
+    if (player.current instanceof NativePlayer) player.current.allowSelectedRepeatNext = true
+    setQueue([t])
+    setIdx(0)
+    player.current?.intent(true, player.current.state.trackId !== t.ytId)
+    flash('Rádio baseada em ' + t.title)
+    void radioFrom(t, [], 25, session).then(result => {
+      if (radioReqId.current !== reqId) return
+      radioSession.current = result.session
+      setRadioUi({
+        anchorTitle: result.session.anchor.title,
+        anchorArtist: result.session.anchor.artist,
+        subgenre: result.session.subgenre,
+        loading: false,
+      })
       const radioTail = eligibleTracks(result.tracks, Date.now(), [t]).filter(x => x.ytId !== t.ytId)
       if (!radioTail.length) return
       setQueue(current => {
-        if (!current.length || current[0]?.ytId !== t.ytId) return current
+        if (radioReqId.current !== reqId || !current.length || current[0]?.ytId !== t.ytId) return current
         const seen = new Set([t.ytId])
-        const merged = [current[0], ...radioTail.filter(x => !seen.has(x.ytId) && seen.add(x.ytId))]
-        return merged
+        return [current[0], ...radioTail.filter(x => !seen.has(x.ytId) && seen.add(x.ytId))]
       })
-    }).catch(() => {})
+    }).catch(() => {
+      if (radioReqId.current !== reqId) return
+      setRadioUi(current => current ? { ...current, loading: false } : null)
+    }).finally(() => {
+      if (radioReqId.current === reqId) radioLoadingRef.current = false
+    })
   }
 
   const playGenre = useCallback(async (genreId: string, list?: Track[], at = 0) => {
@@ -1195,6 +1247,10 @@ export default function App() {
 
   const changeMood = (m: Mood | 'all') => {
     setMood(m)
+    radioSession.current = null
+    radioReqId.current++
+    radioLoadingRef.current = false
+    setRadioUi(null)
     if (profile && queue.length && online && !libraryError) { const head = queue.slice(0, idx + 1); setQueue([...head, ...buildBlock(profile, fb, m, head.map((t) => t.id))]) }
     flash('Supermix recalculado: ' + MOODS.find((x) => x.id === m)!.label)
   }
@@ -1205,16 +1261,35 @@ export default function App() {
       void player.current.command({ type: 'feedback', id: cur.ytId, kind })
       return
     }
+    const wasCurLiked = isLiked(cur.ytId)
     const nf: Feedback = kind === 'like'
       ? { ...fb, liked: fb.liked.includes(cur.id) ? fb.liked.filter((x) => x !== cur.id) : [...fb.liked, cur.id], disliked: fb.disliked.filter((x) => x !== cur.id) }
       : { ...fb, disliked: [...new Set([...fb.disliked, cur.id])], liked: fb.liked.filter((x) => x !== cur.id) }
     setFb(nf)
-    const undoSignal = record(cur, kind === 'like' && isLiked(cur.ytId) ? 'unlike' : kind)
+    const undoSignal = record(cur, kind === 'like' && wasCurLiked ? 'unlike' : kind)
     setTasteRev((r) => r + 1)
+    const activeSession = radioSession.current
+    if (activeSession) {
+      if (kind === 'like' && !wasCurLiked) {
+        if (!activeSession.positiveSeeds.some(s => s.ytId === cur.ytId)) {
+          activeSession.positiveSeeds = [...activeSession.positiveSeeds, cur]
+        }
+      } else if (kind === 'dislike') {
+        const ak = artistCompactKey(cur.artist)
+        if (ak && !activeSession.avoidArtists.includes(ak)) {
+          activeSession.avoidArtists = [...activeSession.avoidArtists, ak]
+        }
+        if (!activeSession.skippedIds.includes(cur.ytId)) {
+          activeSession.skippedIds = [...activeSession.skippedIds, cur.ytId]
+        }
+      }
+    }
     const head = queue.slice(0, idx + 1)
-    if (mood !== 'all') setQueue([...head, ...buildBlock(profile, nf, mood, head.map((t) => t.id))])
+    if (!activeSession && mood !== 'all') setQueue([...head, ...buildBlock(profile, nf, mood, head.map((t) => t.id))])
     else if (kind === 'dislike') setQueue([...head, ...queue.slice(idx + 1).filter((t) => t.artist !== cur.artist)])
-    flash(kind === 'like' ? 'Mais faixas como esta no Supermix' : 'Entendido • removendo faixas parecidas')
+    flash(kind === 'like'
+      ? (activeSession ? 'Mais faixas parecidas nesta rádio' : 'Mais faixas como esta no Supermix')
+      : 'Entendido • removendo faixas parecidas')
     if (kind === 'like') {
       const id = cur.id
       const wasLiked = fb.liked.includes(id), wasDisliked = fb.disliked.includes(id)
@@ -1240,6 +1315,33 @@ export default function App() {
       setIdx(queue.findIndex((t, i) => i > idx && t.ytId === available[0].ytId))
       return
     }
+    const activeSession = radioSession.current
+    if (activeSession && online && !libraryError) {
+      if (radioLoadingRef.current) {
+        flash('Montando músicas parecidas…')
+        return
+      }
+      const reqId = radioReqId.current
+      const snapshot = queue
+      radioLoadingRef.current = true
+      void extendRadio(activeSession, snapshot, 15).then(result => {
+        if (radioReqId.current !== reqId) return
+        radioSession.current = result.session
+        const tail = eligibleTracks(result.tracks, Date.now(), snapshot).filter(t => !snapshot.some(x => x.ytId === t.ytId))
+        if (tail.length) {
+          setQueue(current => current === snapshot ? [...current, ...tail] : current)
+          setIdx(snapshot.length)
+        } else {
+          player.current?.intent(false)
+          flash('Não há mais faixas parecidas disponíveis sem repetir.')
+        }
+      }).catch(() => {
+        flash('Não foi possível buscar mais faixas parecidas.')
+      }).finally(() => {
+        if (radioReqId.current === reqId) radioLoadingRef.current = false
+      })
+      return
+    }
     const extra = online && !libraryError ? buildBlock(profile, fb, mood, queue.map(t => t.id)) : []
     if (extra.length) { setQueue([...queue, ...extra]); setIdx(queue.length) }
     else { player.current?.intent(false); setIdx(queue.length); flash('Não há mais faixas disponíveis sem repetir. Busque músicas novas ou ajuste o intervalo na Biblioteca.') }
@@ -1258,12 +1360,36 @@ export default function App() {
       return
     }
     if (playerState.status !== 'playing' || playerState.trackId !== cur?.ytId) return
+    if (radioLoadingRef.current) return
     let active = true
     const snapshot = queue
-    const seed = radioSeed.current
-    const recommendations = seed && snapshot.length === 1 && seed.ytId === cur.ytId
-      ? radioFrom(seed, []).then(r => r.tracks)
-      : mood === 'all' ? extend(snapshot, profile).then((r) => r.tracks) : Promise.reject()
+    const session = radioSession.current
+    const reqId = radioReqId.current
+    if (session) {
+      radioLoadingRef.current = true
+      const fetchMore = snapshot.length === 1 && session.anchor.ytId === cur.ytId
+        ? radioFrom(session.anchor, [], 25, session)
+        : extendRadio(session, snapshot, 15)
+      void fetchMore
+        .then(result => {
+          if (!active || radioReqId.current !== reqId) return
+          radioSession.current = result.session
+          setRadioUi({
+            anchorTitle: result.session.anchor.title,
+            anchorArtist: result.session.anchor.artist,
+            subgenre: result.session.subgenre,
+            loading: false,
+          })
+          const tail = eligibleTracks(result.tracks, Date.now(), snapshot).filter(t => !snapshot.some(x => x.ytId === t.ytId))
+          if (tail.length) setQueue(current => current === snapshot ? [...current, ...tail] : current)
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (radioReqId.current === reqId) radioLoadingRef.current = false
+        })
+      return () => { active = false }
+    }
+    const recommendations = mood === 'all' ? extend(snapshot, profile).then((r) => r.tracks) : Promise.reject()
     recommendations
       .catch(() => buildBlock(profile, fb, mood, snapshot.slice(-15).map((t) => t.id)))
       .then(add => {
@@ -1373,9 +1499,24 @@ export default function App() {
           if (ctx.online && !ctx.libraryError && ctx.profile && ctx.queue.length > 0 && player.current instanceof NativePlayer) {
             const seed = ctx.queue
             const activeProfile = ctx.profile
-            const nextTracks = ctx.mood === 'all'
-              ? extend(seed, activeProfile).then(r => r.tracks).catch(() => buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
-              : Promise.resolve(buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
+            const session = radioSession.current
+            const reqId = radioReqId.current
+            const nextTracks = session
+              ? extendRadio(session, seed, 18).then(r => {
+                if (radioReqId.current === reqId) {
+                  radioSession.current = r.session
+                  setRadioUi({
+                    anchorTitle: r.session.anchor.title,
+                    anchorArtist: r.session.anchor.artist,
+                    subgenre: r.session.subgenre,
+                    loading: false,
+                  })
+                }
+                return r.tracks
+              }).catch(() => [])
+              : ctx.mood === 'all'
+                ? extend(seed, activeProfile).then(r => r.tracks).catch(() => buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
+                : Promise.resolve(buildBlock(activeProfile, ctx.fb, ctx.mood, seed.slice(-15).map(t => t.id)))
             void nextTracks.then(added => {
               const tail = eligibleTracks(added, Date.now(), seed).filter(t => !seed.some(x => x.ytId === t.ytId))
               if (tail.length && player.current instanceof NativePlayer) {
@@ -1456,6 +1597,20 @@ export default function App() {
             record(vote.track, vote.kind, vote.at, true)
             currentVotes.set(vote.track.ytId, vote.kind)
             tasteDirty = true
+          }
+          const activeSession = radioSession.current
+          if (activeSession) {
+            if (vote.kind === 'like' && !activeSession.positiveSeeds.some(s => s.ytId === vote.track.ytId)) {
+              activeSession.positiveSeeds = [...activeSession.positiveSeeds, vote.track]
+            } else if (vote.kind === 'dislike') {
+              const ak = artistCompactKey(vote.track.artist)
+              if (ak && !activeSession.avoidArtists.includes(ak)) {
+                activeSession.avoidArtists = [...activeSession.avoidArtists, ak]
+              }
+              if (!activeSession.skippedIds.includes(vote.track.ytId)) {
+                activeSession.skippedIds = [...activeSession.skippedIds, vote.track.ytId]
+              }
+            }
           }
           setFb(current => ({ ...current,
             liked: [...current.liked.filter(id => id !== vote.track.id), ...(vote.kind === 'like' ? [vote.track.id] : [])],
@@ -1556,9 +1711,20 @@ export default function App() {
     if (loadedTrackId.current === cur.ytId) return
     const l = listen.current
     if (l && l.sec >= 1) markPlayed(l.t, l.lastHeardAt)
-    if (l && !l.recorded && !l.suppressed) { recordPlayback(l.t, l.sec, l.ended, l.lastHeardAt); if (l.sec >= 1 || l.ended) setTasteRev(r => r + 1) }
+    if (l && !l.recorded && !l.suppressed) {
+      recordPlayback(l.t, l.sec, l.ended, l.lastHeardAt)
+      if (l.sec >= 1 || l.ended) setTasteRev(r => r + 1)
+      const activeSession = radioSession.current
+      if (activeSession && l.t.ytId !== activeSession.anchor.ytId) {
+        if (!l.ended && l.sec >= 1 && l.sec < 15 && !activeSession.skippedIds.includes(l.t.ytId)) {
+          activeSession.skippedIds = [...activeSession.skippedIds, l.t.ytId]
+        }
+      }
+    }
     listen.current = { t: cur, sec: 0, last: 0, ended: false }
-    if (!(NATIVE && player.current?.state.trackId === cur.ytId) && !eligibleTracks([cur]).length) {
+    const allowSelected = allowSelectedRepeatRef.current === cur.ytId
+    if (allowSelected) allowSelectedRepeatRef.current = null
+    if (!allowSelected && !(NATIVE && player.current?.state.trackId === cur.ytId) && !eligibleTracks([cur]).length) {
       listen.current = null
       loadedTrackId.current = null
       callbacks.current.next()
@@ -1662,35 +1828,27 @@ export default function App() {
     return () => removeEventListener('stormusic-playlists', onPlaylists)
   }, [])
 
-  // Gently hydrate remaining Spotify saved likes in the background when online.
+  // Unified resilient Spotify sync coordinator (playlists + uncapped likes, single serialized worker).
   useEffect(() => {
-    if (!profile || !online || libraryError) return
-    const pending = loadPendingSpotifyLikes()
-    if (!pending.length) return
-    const controller = new AbortController()
-    const timer = setTimeout(() => {
-      const batch = pending.slice(0, 6)
-      const rest = pending.slice(6)
-      void resolveSpotifyBatch(batch, { concurrency: 1, signal: controller.signal }).then(results => {
-        if (controller.signal.aborted) return
-        savePendingSpotifyLikes(rest)
-        const resolved = results
-          .filter((r): r is { item: typeof batch[number]; track: Track } => !!r.track)
-          .map(r => ({ track: r.track, liked: true, score: 4 }))
-        if (resolved.length) {
-          const { addedLikes } = seedSpotifyTasteTracks(resolved)
-          if (addedLikes.length) {
-            setFb(current => ({
-              ...current,
-              liked: [...new Set([...current.liked, ...addedLikes.map(t => t.id)])],
-            }))
-            setTasteRev(r => r + 1)
-          }
-        }
-      }).catch(() => {})
-    }, 4500)
-    return () => { clearTimeout(timer); controller.abort() }
-  }, [profile, online, libraryError, tasteRev])
+    const unsubStatus = subscribeSpotifySync(setSpotifySync)
+    const unsubLikes = subscribeSpotifyLikesAdded(addedLikes => {
+      setFb(current => ({
+        ...current,
+        liked: [...new Set([...current.liked, ...addedLikes.map(t => t.id)])],
+      }))
+      setTasteRev(r => r + 1)
+    })
+    return () => {
+      unsubStatus()
+      unsubLikes()
+    }
+  }, [])
+
+  useEffect(() => {
+    const ready = !!profile && online && !libraryError
+    setSpotifySyncOnline(ready)
+    if (ready) void kickSpotifySync()
+  }, [profile, online, libraryError])
 
   const userPlaylists = useMemo(() => listPlaylists(), [playlistsRev])
   const userPlaylistCards = useMemo(
@@ -1737,7 +1895,18 @@ export default function App() {
     <div className="h-full max-w-[480px] mx-auto">
       <Onboarding
         online={online && !libraryError}
-        onDone={(p) => setProfile(p)}
+        onDone={(p) => {
+          dayPlan.current = null
+          planClock.current = 0
+          forceNextMix.current = true
+          try {
+            localStorage.removeItem('ytm.dailyPlan')
+            localStorage.removeItem('ytm.supermix')
+            localStorage.setItem('ytm.profile', JSON.stringify(p))
+          } catch { /* ignore */ }
+          setMix(null)
+          setProfile(p)
+        }}
         onOpenSpotify={() => setSpotifyImportOpen(true)}
         onImported={() => {
           dayPlan.current = null; planClock.current = 0; setMix(null)
@@ -1992,7 +2161,9 @@ export default function App() {
                     <div className="w-14 h-14 shrink-0 bg-[#2d1318] text-[#ff4e6b] grid place-items-center">
                       <ThumbUpIcon size={20} filled />
                     </div>
-                    <span className="text-[13px] font-semibold leading-tight line-clamp-2">Curtidas ({liked.length})</span>
+                    <span className="text-[13px] font-semibold leading-tight line-clamp-2 tabular-nums">
+                      Curtidas ({liked.length}{spotifySync.likes.pending > 0 ? `/${liked.length + spotifySync.likes.pending}` : ''})
+                    </span>
                   </button>
                 )}
                 {primaryGenre && (
@@ -2266,8 +2437,19 @@ export default function App() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <h2 className="text-[20px] font-bold tracking-[-0.02em] text-white">Curtidas</h2>
-                  <p className="text-[13px] text-white/55 tabular-nums mt-0.5">{liked.length} {liked.length === 1 ? 'faixa' : 'faixas'}</p>
-                  <div className="mt-3 flex items-center gap-2">
+                  <p className="text-[13px] text-white/55 tabular-nums mt-0.5">
+                    {liked.length} {liked.length === 1 ? 'faixa' : 'faixas'}
+                    {spotifySync.likes.pending > 0 && (
+                      <span>
+                        {' • '}
+                        {spotifySync.likes.pending} do Spotify {spotifySync.paused ? '(pausado)' : 'na fila'}
+                      </span>
+                    )}
+                    {spotifySync.likes.unmatched > 0 && (
+                      <span> • {spotifySync.likes.unmatched} não encontradas</span>
+                    )}
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={!liked.length}
@@ -2284,6 +2466,32 @@ export default function App() {
                     >
                       <ShuffleIcon size={14} /> Aleatório
                     </button>
+                    {spotifySync.likes.pending > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (spotifySync.paused) { resumeSpotifySync(); flash('Sincronização do Spotify retomada') }
+                          else { pauseSpotifySync(); flash('Sincronização do Spotify pausada') }
+                        }}
+                        className="pressable h-9 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white/85 text-[12.5px] font-medium inline-flex items-center gap-1.5"
+                      >
+                        <RefreshIcon size={13} className={spotifySync.running && spotifySync.activeKind === 'likes' ? 'animate-spin' : ''} />
+                        {spotifySync.paused ? 'Retomar' : 'Pausar fila'}
+                      </button>
+                    )}
+                    {spotifySync.likes.pending === 0 && spotifySync.likes.unmatched > 0 && (
+                      <button
+                        type="button"
+                        disabled={!online}
+                        onClick={() => {
+                          const n = retryUnmatchedSpotifyLikes()
+                          if (n > 0) flash(`Tentando novamente ${n} curtidas do Spotify…`)
+                        }}
+                        className="pressable h-9 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white/85 text-[12.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
+                      >
+                        <RefreshIcon size={13} /> Tentar novamente ({spotifySync.likes.unmatched})
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2458,6 +2666,9 @@ export default function App() {
                       <div className="text-[15px] font-semibold truncate text-white">Curtidas</div>
                       <div className="text-[12.5px] text-white/55 truncate mt-0.5 tabular-nums">
                         {liked.length} {liked.length === 1 ? 'faixa' : 'faixas'}
+                        {spotifySync.likes.pending > 0 && (
+                          <span> • +{spotifySync.likes.pending} Spotify {spotifySync.paused ? '(pausado)' : 'sincronizando'}</span>
+                        )}
                       </div>
                     </div>
                   </button>
@@ -2473,6 +2684,51 @@ export default function App() {
                   )}
                 </div>
               </section>
+
+              {(spotifySync.playlists.pending > 0 || spotifySync.likes.pending > 0 || spotifySync.backingOff) && (
+                <div className="rounded-2xl bg-[#121216] border border-[#1ed760]/25 px-3.5 py-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-[#1ed760] flex items-center gap-1.5">
+                        <RefreshIcon size={13} className={spotifySync.running ? 'animate-spin shrink-0' : 'shrink-0'} />
+                        <span className="truncate">
+                          {spotifySync.paused
+                            ? 'Sincronização do Spotify pausada'
+                            : spotifySync.backingOff
+                              ? 'Reconectando sincronização do Spotify…'
+                              : spotifySync.activeKind === 'playlist' && spotifySync.activePlaylistName
+                                ? `Sincronizando "${spotifySync.activePlaylistName}"…`
+                                : spotifySync.activeKind === 'likes'
+                                  ? 'Sincronizando curtidas do Spotify…'
+                                  : 'Fila do Spotify aguardando conexão'}
+                        </span>
+                      </div>
+                      <div className="text-[12px] text-white/60 tabular-nums mt-0.5">
+                        {spotifySync.playlists.total > 0 && (
+                          <span>Playlists: {spotifySync.playlists.resolved}/{spotifySync.playlists.total}</span>
+                        )}
+                        {spotifySync.playlists.total > 0 && spotifySync.likes.total > 0 && ' • '}
+                        {spotifySync.likes.total > 0 && (
+                          <span>Curtidas: {spotifySync.likes.resolved}/{spotifySync.likes.total}</span>
+                        )}
+                      </div>
+                      {spotifySync.lastError && (
+                        <div className="text-[11.5px] text-amber-300/85 mt-0.5">{spotifySync.lastError}</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (spotifySync.paused) { resumeSpotifySync(); flash('Sincronização retomada') }
+                        else { pauseSpotifySync(); flash('Sincronização pausada') }
+                      }}
+                      className="pressable shrink-0 h-8 px-3 rounded-full bg-white/[0.09] hover:bg-white/[0.15] text-[12px] font-medium text-white"
+                    >
+                      {spotifySync.paused ? 'Retomar' : 'Pausar'}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* User & Spotify Migrated Playlists */}
               <section>
@@ -2589,7 +2845,7 @@ export default function App() {
                       <h2 className="text-[15px] font-semibold text-white/75 mb-2">Na sua biblioteca</h2>
                       <div className="-mx-2.5 space-y-0.5">
                         {filtered.map((t, i) => (
-                          <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => startMix(filtered, i)} onAddToPlaylist={() => setAddToPlaylistTrack(t)} />
+                          <Row key={t.id} t={t} active={cur?.ytId === t.ytId} playing={playRequested} onPlay={() => (online && !libraryError ? playRadio(t) : startMix(filtered, i))} onAddToPlaylist={() => setAddToPlaylistTrack(t)} />
                         ))}
                       </div>
                     </>
@@ -3124,6 +3380,19 @@ export default function App() {
                 <Lyrics key={cur.ytId} track={cur} />
               ) : (
                 <div className="py-2 -mx-2.5 space-y-0.5">
+                  {radioUi && (
+                    <div className="mx-2.5 mb-2.5 rounded-xl bg-white/[0.06] border border-white/[0.08] px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-white/50">
+                          Rádio dinâmica{radioUi.subgenre ? ` • ${radioUi.subgenre}` : ''}
+                        </div>
+                        <div className="text-[13px] text-white/90 truncate mt-0.5">
+                          Baseada em <span className="font-semibold">{radioUi.anchorTitle}</span> — {radioUi.anchorArtist}
+                        </div>
+                      </div>
+                      {radioUi.loading && <RefreshIcon size={14} className="animate-spin text-white/60 shrink-0" />}
+                    </div>
+                  )}
                   {queue.slice(idx).map((t, i) => (
                     <Row
                       key={t.id + i}
@@ -3133,7 +3402,15 @@ export default function App() {
                       onPlay={() => setIdx(idx + i)}
                     />
                   ))}
-                  <div className="text-center text-[12px] text-white/40 py-5">Fila infinita</div>
+                  {radioUi?.loading && queue.length <= idx + 1 && (
+                    <div className="flex items-center justify-center gap-2 text-[13px] text-white/55 py-5">
+                      <RefreshIcon size={14} className="animate-spin" />
+                      <span>Buscando músicas parecidas…</span>
+                    </div>
+                  )}
+                  <div className="text-center text-[12px] text-white/40 py-5">
+                    {radioUi ? 'Rádio dinâmica • baseada na música escolhida' : 'Fila infinita'}
+                  </div>
                 </div>
               )}
             </div>

@@ -32,7 +32,7 @@ final class LocalEngine {
     private static final Executor PREFETCH = new ThreadPoolExecutor(
         1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8), new ThreadPoolExecutor.DiscardOldestPolicy());
     private static final Executor SEARCH = executor(2, 16);
-    private static final Executor RELATED = executor(1, 16);
+    private static final Executor RELATED = executor(2, 16);
 
     private static Executor executor(int threads, int capacity) {
         return new ThreadPoolExecutor(threads, threads, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(capacity));

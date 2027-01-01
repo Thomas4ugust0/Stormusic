@@ -6,13 +6,13 @@ import {
   loadSpotifyTaste,
   mergeSpotifyIntoProfile,
   parseSpotifyFiles,
-  savePendingSpotifyLikes,
   saveSpotifyTaste,
   type SpotifyParsedExport,
   type SpotifyTasteSnapshot,
   type SpotifyTrackRef,
 } from '../lib/spotifyImport'
 import { resolveSpotifyBatch } from '../lib/spotifyMatcher'
+import { enqueueSpotifyLikes, kickSpotifySync, pauseSpotifySync, prioritizePlaylistSync } from '../lib/spotifySync'
 import { fetchSpotifyPublicPlaylist, type SpotifyPublicPlaylistResponse } from '../lib/stream'
 import type { Profile } from '../lib/supermix'
 import { artistKey, seedSpotifyTasteTracks, titleKey } from '../lib/taste'
@@ -132,19 +132,25 @@ export default function SpotifyImportModal({
         ? mergeSpotifyIntoProfile(currentProfile, parsed)
         : undefined
 
-      // 2. Import selected playlists immediately (with instant local/cache pre-resolution)
+      // 2. Import ALL selected playlists immediately (with instant local/cache pre-resolution)
       const chosenPlaylists = parsed.playlists.filter((_, i) => selectedPlaylists[i])
       let firstPlaylistId: string | undefined
+      let warmupPlaylistId: string | undefined
+      let warmupMaxTracks = -1
       for (const draft of chosenPlaylists) {
         const { playlist } = upsertSpotifyPlaylist(draft)
         if (!firstPlaylistId) firstPlaylistId = playlist.id
+        if (draft.tracks.length > warmupMaxTracks) {
+          warmupMaxTracks = draft.tracks.length
+          warmupPlaylistId = playlist.id
+        }
       }
 
       // 3. Build priority seed + liked resolution batch
       const priorityQueue: (SpotifyTrackRef & { __liked: boolean; __score: number })[] = []
       const seenKey = new Set<string>()
       const pushCandidate = (ref: SpotifyTrackRef, liked: boolean, score: number) => {
-        const key = ref.uri || `${artistKey(ref.artist)}::${titleKey(ref.title)}`
+        const key = ref.uri || `${artistKey(ref.artist)}::${titleKey(ref.title, ref.artist)}`
         if (!key || seenKey.has(key)) return
         seenKey.add(key)
         priorityQueue.push({ ...ref, __liked: liked, __score: score })
@@ -198,13 +204,14 @@ export default function SpotifyImportModal({
         }
       }
 
-      // Queue remaining unresolved saved tracks so they can be merged gradually in the background
+      // Enqueue ALL remaining saved tracks (uncapped) into the unified persistent sync engine
+      let totalLikesQueued = 0
       if (mergeLikes && parsed.savedTracks.length > 0) {
-        const resolvedSet = new Set(addedLikes.map(t => `${artistKey(t.artist)}::${titleKey(t.title)}`))
-        const remainingLikes = parsed.savedTracks.filter(
-          t => !resolvedSet.has(`${artistKey(t.artist)}::${titleKey(t.title)}`),
-        )
-        if (remainingLikes.length) savePendingSpotifyLikes(remainingLikes)
+        const enq = enqueueSpotifyLikes(parsed.savedTracks, addedLikes)
+        if (enq.instantLikes.length) {
+          addedLikes = [...addedLikes, ...enq.instantLikes]
+        }
+        totalLikesQueued = enq.pendingCount
       }
 
       // 4. Persist Spotify taste snapshot
@@ -217,21 +224,35 @@ export default function SpotifyImportModal({
         setExistingTaste(snapshot)
       }
 
-      // 5. Warm first few tracks of the first imported playlist so it plays immediately
-      if (online && firstPlaylistId && !controller.signal.aborted) {
-        setProgress({ label: 'Preparando sua primeira playlist…', done: 0, total: 10 })
-        await resolvePlaylistPending(firstPlaylistId, {
+      // 5. Warm first few tracks of a chosen playlist immediately, then hand off all remaining playlists + likes to unified background sync
+      const targetWarmupId = warmupPlaylistId || firstPlaylistId
+      if (online && targetWarmupId && !controller.signal.aborted) {
+        setProgress({ label: 'Preparando faixas iniciais…', done: 0, total: 10 })
+        await resolvePlaylistPending(targetWarmupId, {
           limit: 10,
           concurrency: 2,
           signal: controller.signal,
-          onProgress: p => setProgress({ label: 'Preparando sua primeira playlist…', done: p.done, total: p.total }),
+          onProgress: p => setProgress({ label: 'Preparando faixas iniciais…', done: p.done, total: p.total }),
         })
+      }
+
+      if (online) {
+        if (firstPlaylistId) prioritizePlaylistSync(firstPlaylistId)
+        else void kickSpotifySync()
       }
 
       const parts: string[] = []
       if (useTaste) parts.push('gosto calibrado')
-      if (addedLikes.length) parts.push(`${addedLikes.length} curtidas`)
-      if (chosenPlaylists.length) parts.push(`${chosenPlaylists.length} ${chosenPlaylists.length === 1 ? 'playlist' : 'playlists'}`)
+      if (mergeLikes && parsed.savedTracks.length) {
+        parts.push(
+          totalLikesQueued > 0
+            ? `${parsed.savedTracks.length} curtidas (${addedLikes.length} prontas, resto em fila)`
+            : `${addedLikes.length} curtidas`,
+        )
+      }
+      if (chosenPlaylists.length) {
+        parts.push(`${chosenPlaylists.length} ${chosenPlaylists.length === 1 ? 'playlist' : 'playlists'}`)
+      }
 
       onImported({
         profile: nextProfile,
@@ -276,6 +297,9 @@ export default function SpotifyImportModal({
           signal: controller.signal,
           onProgress: p => setProgress({ label: 'Sincronizando faixas iniciais…', done: p.done, total: p.total }),
         })
+        if (publicPl.tracks.length > initialBatch) {
+          prioritizePlaylistSync(playlist.id)
+        }
       }
 
       let nextProfile: Profile | undefined
@@ -394,6 +418,7 @@ export default function SpotifyImportModal({
                 <button
                   type="button"
                   onClick={() => {
+                    pauseSpotifySync()
                     clearSpotifyTaste()
                     setExistingTaste(null)
                     onImported({
@@ -475,13 +500,21 @@ export default function SpotifyImportModal({
                   </div>
                   <div className="rounded-lg bg-white/[0.05] px-2.5 py-2">
                     <div className="text-[16px] font-bold tabular-nums">{parsed.stats.playlists}</div>
-                    <div className="text-[11px] text-white/50">Playlists</div>
+                    <div className="text-[11px] text-white/50">Playlists ({parsed.stats.playlistTracks})</div>
                   </div>
                   <div className="rounded-lg bg-white/[0.05] px-2.5 py-2">
                     <div className="text-[16px] font-bold tabular-nums">{parsed.topArtists.length}</div>
                     <div className="text-[11px] text-white/50">Artistas</div>
                   </div>
                 </div>
+
+                {parsed.warnings.length > 0 && (
+                  <div className="mt-2.5 rounded-lg bg-amber-400/10 border border-amber-400/25 px-3 py-2 text-[11.5px] text-amber-200/90 space-y-0.5">
+                    {parsed.warnings.slice(0, 3).map((w, i) => (
+                      <div key={i}>• {w}</div>
+                    ))}
+                  </div>
+                )}
 
                 {parsed.topArtists.length > 0 && (
                   <div className="mt-3">

@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { GENRES, TRACKS, type Track } from './data.ts'
-import { isLikelyInstrumental, isLikelyLiveOrAudience, isUnwantedTrack } from './musicFilter.ts'
-import { blendCandidates, scoreTaste, type Cand } from './taste.ts'
+import { isLikelyDerivativeEdit, isLikelyInstrumental, isLikelyLiveOrAudience, isUnwantedTrack } from './musicFilter.ts'
+import { blendCandidates, rankRadioCandidates, scoreTaste, type Cand } from './taste.ts'
 import { dailyGenreQuery, dailyRotate, localDayKey } from './genrePlaylists.ts'
 
 const makeTrack = (id: string, title: string, artist: string, genre = 'rock'): Track => ({
@@ -308,4 +308,188 @@ test('repeat cooldown blocks Artist - Title official videos, VEVO channels, gene
   markPlayed(espressoAudio, now - 3 * 86400000)
   const cooldownOut = eligibleTracks([espressoVideo, espressoVevo, espressoGeneric, tasteVideo], now)
   assert.deepEqual(cooldownOut.map(x => x.ytId), ['KEG7b851Ric'])
+})
+
+test('onboarding artists anchor pickSeeds, match Topic/VEVO channel variants, and populate buildBlock without unchosen catalog takeover', async t => {
+  const map = new Map<string, string>()
+  const prevStorage = globalThis.localStorage
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v) },
+      removeItem: (k: string) => { map.delete(k) },
+    },
+  })
+  t.after(() => { Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage }) })
+
+  const { pickSeeds, rememberArtistSeed, rememberArtistTracks, reloadTaste } = await import('./taste.ts')
+  const { buildBlock } = await import('./supermix.ts')
+  reloadTaste()
+
+  const customArtists = ['Bon Jovi', 'AC/DC', 'Twenty One Pilots', 'Djavan', 'Radiohead']
+  customArtists.forEach((artist, i) => {
+    const t1 = makeTrack(`seed${i}track1`.padEnd(11, '0'), `${artist} Hit 1`, artist, 'yt')
+    const t2 = makeTrack(`seed${i}track2`.padEnd(11, '0'), `${artist} Hit 2`, artist, 'yt')
+    rememberArtistSeed(artist, t1)
+    rememberArtistTracks(artist, [t1, t2])
+  })
+
+  const profile = { genres: ['rock', 'pop', 'mpb'], subs: ['Clássico'], artists: customArtists }
+  const m = scoreTaste(profile, [], {}, 40_000_000_000)
+  const seeds = pickSeeds(profile, m, 6, 3)
+  assert.equal(seeds.length, 5, 'fresh profile with 5 chosen artists anchors seeds on all 5 chosen artists')
+  const seedArtists = new Set(seeds.map(s => s.artist))
+  for (const artist of customArtists) {
+    assert.ok(seedArtists.has(artist), `expected chosen artist ${artist} in Supermix seeds`)
+  }
+
+  // Topic and VEVO variants must match onboarding artist affinity
+  const pool = new Map<string, Cand>()
+  pool.set('acdc0000001', { t: makeTrack('acdc0000001', 'Back In Black', 'AC/DC - Topic', 'rock'), rank: 0.7, votes: 1 })
+  pool.set('bonj0000001', { t: makeTrack('bonj0000001', 'Livin On A Prayer', 'BonJoviVEVO', 'rock'), rank: 0.7, votes: 1 })
+  for (let i = 0; i < 8; i++) {
+    const id = `random0000${i}`.slice(0, 11)
+    pool.set(id, { t: makeTrack(id, `Random Song ${i}`, `Other Band ${i}`, 'rock'), rank: 0.8, votes: 1 })
+  }
+  const { tracks, kinds } = blendCandidates(pool, m, 10, { ids: new Set(), keys: [] }, [], undefined, () => 0.1)
+  assert.equal(kinds['acdc0000001'], 'fav', 'AC/DC - Topic must match onboarding artist AC/DC as validated comfort')
+  assert.equal(kinds['bonj0000001'], 'fav', 'BonJoviVEVO must match onboarding artist Bon Jovi as validated comfort')
+  assert.ok(tracks.slice(0, 3).some(tr => tr.ytId === 'acdc0000001' || tr.ytId === 'bonj0000001'))
+
+  // Local fallback buildBlock must surface cached custom onboarding artist tracks immediately
+  const localBlock = buildBlock(profile, { liked: [], disliked: [], played: [] }, 'all', [], 10)
+  const customInBlock = localBlock.filter(tr => customArtists.includes(tr.artist))
+  assert.ok(customInBlock.length >= 4, `expected >= 4 chosen onboarding artist tracks in local block, got ${customInBlock.length}`)
+})
+
+test('isLikelyDerivativeEdit blocks slowed/sped-up/nightcore/8d/pot-pourri edits without false positives on studio songs', () => {
+  const blocked = [
+    'Nightcall (Slowed + Reverb)',
+    'Apocalypse - (slowed and reverb)',
+    'let it happen - slowed+pitched down',
+    'Espresso (Sped Up)',
+    'Blinding Lights [Nightcore]',
+    'Midnight City (8D Audio)',
+    'Quer Voar (Bass Boosted)',
+    'Pot-Pourri: Sinônimos / Pense Em Mim',
+    'Classic Rock (Medley)',
+    'Snowfall (1 Hour Loop)',
+  ]
+  for (const title of blocked) {
+    assert.equal(isLikelyDerivativeEdit(title), true, `expected derivative edit rejection for: ${title}`)
+  }
+
+  const allowed = [
+    'Slow Dancing in a Burning Room',
+    'Slow Hands',
+    'Speed of Sound',
+    'Reverb',
+    'Nightcall',
+    'Under Your Spell',
+    'Sleepwalking',
+  ]
+  for (const title of allowed) {
+    assert.equal(isLikelyDerivativeEdit(title), false, `must not falsely reject studio title: ${title}`)
+  }
+})
+
+test('rankRadioCandidates stays strictly locked to search seed without leaking Supermix/profile history, balances same-artist and similar artists, and suppresses drift', () => {
+  const now = 50_000_000_000
+  const seed = makeTrack('LfgNorryffc', 'Nightcall', 'Kavinsky', 'eletronica')
+
+  // Polluted user listening history across completely unrelated genres (Sertanejo, Funk, MPB)
+  const unrelatedMeta: Record<string, { title: string; artist: string; dur: number; sub: string; genre?: string }> = {
+    sert0000001: { title: 'Evidências', artist: 'Chitãozinho & Xororó', dur: 280, sub: 'Raiz', genre: 'sertanejo' },
+    funk0000001: { title: 'Bum Bum Tam Tam', artist: 'MC Fioti', dur: 214, sub: 'Funk Carioca', genre: 'funk' },
+    mpb00000001: { title: 'Flor de Lis', artist: 'Djavan', dur: 226, sub: 'MPB', genre: 'mpb' },
+  }
+  const events: { y: string; k: 'like' | 'listen'; at: number }[] = [
+    { y: 'sert0000001', k: 'like', at: now - 15 * 86400000 },
+    { y: 'funk0000001', k: 'like', at: now - 15 * 86400000 },
+    { y: 'mpb00000001', k: 'like', at: now - 15 * 86400000 },
+  ]
+  const profile = { genres: ['sertanejo', 'funk', 'mpb'], subs: ['Raiz', 'Funk Carioca'], artists: ['Chitãozinho & Xororó', 'MC Fioti', 'Djavan'] }
+  const m = scoreTaste(profile, events, unrelatedMeta, now, { 'mc fioti': 8, djavan: 8 })
+
+  const upNext = [
+    { id: 'kav00000001', title: 'Odd Look', artist: 'Kavinsky', album: 'OutRun', duration: 252, year: 2013 },
+    { id: 'm8300000001', title: 'Midnight City', artist: 'M83', album: 'Hurry Up', duration: 244, year: 2011 },
+    { id: 'dft00000001', title: 'Veridis Quo', artist: 'Daft Punk', album: 'Discovery', duration: 345, year: 2001 },
+    { id: 'tc000000001', title: 'On the Run', artist: 'Timecop1983', album: 'Night Drive', duration: 301, year: 2018 },
+    { id: 'kav00000002', title: 'Trigger', artist: 'Kavinsky', album: 'Reborn', duration: 220, year: 2022 },
+    { id: 'jst00000001', title: 'D.A.N.C.E.', artist: 'Justice', album: 'Cross', duration: 242, year: 2007 },
+    { id: 'cov00000001', title: 'Nightcall', artist: 'London Grammar', album: 'If You Wait', duration: 270, year: 2013 }, // cover of seed -> must be blocked
+    { id: 'slw00000001', title: 'After Dark (Slowed + Reverb)', artist: 'Mr.Kitty', album: null, duration: 260, year: 2020 }, // derivative edit -> must be blocked
+    { id: 'drf00000001', title: 'Evidências', artist: 'Chitãozinho & Xororó', album: null, duration: 280, year: 1990 }, // cross-genre drift -> demoted
+    { id: 'col00000001', title: 'A Real Hero', artist: 'College & Electric Youth', album: 'Drive', duration: 267, year: 2011 },
+    { id: 'kav00000003', title: 'Pacific Coast Highway', artist: 'Kavinsky', album: 'OutRun', duration: 345, year: 2012 },
+    { id: 'des00000001', title: 'Under Your Spell', artist: 'Desire', album: 'II', duration: 237, year: 2009 },
+    { id: 'cg000000001', title: 'Sleepwalking', artist: 'The Chain Gang of 1974', album: 'Daydream Forever', duration: 218, year: 2014 },
+    { id: 'tox00000001', title: 'My Only Chance', artist: 'The Toxic Avenger', album: 'Furi', duration: 240, year: 2016 },
+    { id: 'mrk00000001', title: 'After Dark', artist: 'Mr.Kitty', album: 'Time', duration: 259, year: 2014 },
+    { id: 'avd00000001', title: 'Blocked Song', artist: 'Disliked Synth Band', album: null, duration: 210, year: 2014 },
+  ]
+  const related = [
+    { id: 'des00000001', title: 'Under Your Spell', artist: 'Desire', album: 'II', duration: 237, year: 2009 },
+    { id: 'col00000001', title: 'A Real Hero', artist: 'College & Electric Youth', album: 'Drive', duration: 267, year: 2011 },
+    { id: 'cg000000001', title: 'Sleepwalking', artist: 'The Chain Gang of 1974', album: 'Daydream Forever', duration: 218, year: 2014 },
+    { id: 'kav00000001', title: 'Odd Look', artist: 'Kavinsky', album: 'OutRun', duration: 252, year: 2013 },
+  ]
+  const subgenreTracks = [
+    { id: 'm8300000001', title: 'Midnight City', artist: 'M83', album: 'Hurry Up', duration: 244, year: 2011 },
+    { id: 'col00000001', title: 'A Real Hero', artist: 'College & Electric Youth', album: 'Drive', duration: 267, year: 2011 },
+    { id: 'dft00000001', title: 'Veridis Quo', artist: 'Daft Punk', album: 'Discovery', duration: 345, year: 2001 },
+    { id: 'jst00000001', title: 'D.A.N.C.E.', artist: 'Justice', album: 'Cross', duration: 242, year: 2007 },
+    { id: 'tox00000001', title: 'My Only Chance', artist: 'The Toxic Avenger', album: 'Furi', duration: 240, year: 2016 },
+    { id: 'kav00000001', title: 'Odd Look', artist: 'Kavinsky', album: 'OutRun', duration: 252, year: 2013 },
+  ]
+
+  const { tracks } = rankRadioCandidates(
+    seed,
+    [{
+      seed,
+      response: {
+        results: upNext,
+        radio: {
+          seedArtist: 'Kavinsky',
+          seedYear: 2013,
+          subgenre: 'Dance alternativo',
+          tags: ['Eletrônica', 'Dance alternativo'],
+          similarArtists: ['Justice', 'College', 'Daft Punk', 'M83', 'Electric Youth', 'The Toxic Avenger'],
+          upNext,
+          related,
+          subgenreTracks,
+          sameArtistTracks: [],
+        },
+      },
+    }],
+    m,
+    {
+      size: 12,
+      avoidArtists: ['Disliked Synth Band'],
+      jitter: () => 0,
+    },
+  )
+
+  const ids = tracks.map(tr => tr.ytId)
+  // Zero Supermix / unrelated user favorites leaked
+  assert.ok(!ids.includes('sert0000001'), 'unrelated liked Sertanejo track must not leak into Synthwave radio')
+  assert.ok(!ids.includes('funk0000001'), 'unrelated liked Funk track must not leak into Synthwave radio')
+  assert.ok(!ids.includes('mpb00000001'), 'unrelated liked MPB track must not leak into Synthwave radio')
+  // Cover of seed, derivative edit, and session-disliked artist blocked
+  assert.ok(!ids.includes('cov00000001'), 'cover of seed song must be blocked')
+  assert.ok(!ids.includes('slw00000001'), 'slowed + reverb edit must be blocked')
+  assert.ok(!ids.includes('avd00000001'), 'session-disliked artist must be blocked')
+  // Position 0 (queue #2) must NOT be back-to-back Kavinsky; position 2 (queue #4) brings similar same-artist track
+  assert.notEqual(tracks[0].artist, 'Kavinsky', 'first recommended track after seed should be a similar peer artist')
+  assert.equal(tracks[2].artist, 'Kavinsky', 'same-artist similar track should appear cleanly at queue slot #4 (tail index 2)')
+  assert.equal(tracks[2].ytId, 'kav00000001', 'highest-consensus same-artist track (Odd Look) should rank first')
+  // Cross-genre drift (Chitãozinho & Xororó) must be demoted below all coherent synthwave peers
+  const driftIdx = ids.indexOf('drf00000001')
+  assert.ok(driftIdx === -1 || driftIdx >= 8, `cross-genre drift must be demoted, found at index ${driftIdx}`)
+  // No back-to-back artist repetition anywhere
+  for (let i = 1; i < tracks.length; i++) {
+    assert.notEqual(tracks[i].artist, tracks[i - 1].artist, 'radio queue must never play same artist back-to-back')
+  }
 })

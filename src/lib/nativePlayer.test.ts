@@ -145,3 +145,41 @@ test('delta snapshots preserve cached queue/history, use onmessage bridge, skip 
   assert.equal(latest.tracks.length, 2, 'cached tracks remain populated on delta snapshot')
   assert.equal(player.position, 14)
 })
+
+test('deferred radio queue syncs seamlessly when radio resolves before initial native load returns', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const requests: Record<string, any>[] = []
+  const window = Object.assign(new EventTarget(), { StormusicNative: { postMessage: (raw: string) => requests.push(JSON.parse(raw)) } })
+  Object.assign(globalThis, { window, document: Object.assign(new EventTarget(), { hidden: false }) })
+  const snapshots: NativeSnapshot[] = []
+  const player = new NativePlayer({ state: () => {}, time: () => {}, source: () => {}, warning: () => {}, ended: () => {} }, s => snapshots.push(s))
+  t.after(() => { player.destroy(); Reflect.deleteProperty(globalThis, 'window'); Reflect.deleteProperty(globalThis, 'document') })
+  const respond = async (request: Record<string, any>, payload: NativeSnapshot) => {
+    window.dispatchEvent(new CustomEvent('stormusic-native', { detail: { requestId: request.requestId, payload } }))
+    await Promise.resolve(); await Promise.resolve()
+  }
+
+  // Initial playRadio starts with [a] and allowSelectedRepeatNext
+  player.allowSelectedRepeatNext = true
+  player.setQueue([a], a.ytId)
+  player.intent(true, true)
+  const loading = player.load(a.ytId, null)
+  assert.equal(requests[1].type, 'queue')
+  assert.equal(requests[1].allowSelectedRepeat, true)
+  assert.equal(requests[1].tracks.length, 1)
+
+  // Before native responds to load([a]), cached radio populates [a, b]
+  player.setQueue([a, b], a.ytId)
+
+  // Now native responds to the initial 1-track load
+  await respond(requests[1], { ...snapshot(a.ytId), tracks: [a] })
+  await loading
+
+  // Must NOT revert UI to 1 track and must immediately dispatch preserve:true with [a, b]
+  assert.equal(snapshots.at(-1)?.tracksChanged, false)
+  assert.equal(snapshots.at(-1)?.tracks.length, 2)
+  const preserveReq = requests.at(-1)!
+  assert.equal(preserveReq.type, 'queue')
+  assert.equal(preserveReq.preserve, true)
+  assert.equal(preserveReq.tracks.length, 2)
+})

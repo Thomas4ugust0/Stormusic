@@ -1,6 +1,10 @@
 import type { Track } from './data.ts'
 import type { SpotifyPlaylistDraft, SpotifyTrackRef } from './spotifyImport.ts'
-import { lookupLocalSpotifyMatch, resolveSpotifyBatch, resolveSpotifyTrack } from './spotifyMatcher.ts'
+import {
+  lookupLocalSpotifyMatch,
+  resolveSpotifyBatchDetailed,
+  resolveSpotifyTrackDetailed,
+} from './spotifyMatcher.ts'
 import type { SearchHit } from './stream.ts'
 import { artistKey, titleKey } from './taste.ts'
 
@@ -24,22 +28,44 @@ export type UserPlaylist = {
 }
 
 const STORAGE_KEY = 'ytm.playlists.v1'
-const MAX_PLAYLISTS = 100
-const MAX_ITEMS_PER_PLAYLIST = 1000
+const MAX_PLAYLISTS = 250
+const MAX_ITEMS_PER_PLAYLIST = 2500
 
 function uid(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 }
 
 function normName(value: string): string {
-  return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim()
+  return (value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim()
+}
+
+function normFallback(value: string): string {
+  return (value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+function spotifyRefKey(ref: SpotifyTrackRef): string {
+  if (ref.uri) return ref.uri
+  const a = artistKey(ref.artist) || normFallback(ref.artist)
+  const t = normFallback(ref.title) || titleKey(ref.title, ref.artist)
+  return a && t ? `sp:${a}::${t}` : ''
 }
 
 function itemKey(item: Pick<PlaylistItem, 'track' | 'spotify'>): string {
+  if (item.spotify) {
+    const sk = spotifyRefKey(item.spotify)
+    if (sk) return sk
+  }
   if (item.track?.ytId) return 'yt:' + item.track.ytId
-  if (item.spotify?.uri) return item.spotify.uri
-  if (item.spotify) return `sp:${artistKey(item.spotify.artist)}::${titleKey(item.spotify.title)}`
   return ''
+}
+
+function compactSpotifyRef(ref: SpotifyTrackRef): SpotifyTrackRef {
+  const out: SpotifyTrackRef = { title: ref.title, artist: ref.artist }
+  if (ref.album) out.album = ref.album
+  if (ref.uri) out.uri = ref.uri
+  if (ref.durationSec) out.durationSec = ref.durationSec
+  if (ref.addedAt) out.addedAt = ref.addedAt
+  return out
 }
 
 function loadRaw(storage: Storage = localStorage): UserPlaylist[] {
@@ -59,7 +85,18 @@ function loadRaw(storage: Storage = localStorage): UserPlaylist[] {
 }
 
 function saveRaw(playlists: UserPlaylist[], storage: Storage = localStorage) {
-  storage.setItem(STORAGE_KEY, JSON.stringify(playlists.slice(0, MAX_PLAYLISTS)))
+  const payload = JSON.stringify(playlists.slice(0, MAX_PLAYLISTS))
+  try {
+    storage.setItem(STORAGE_KEY, payload)
+  } catch {
+    // Reclaim acceleration cache space first if WebView localStorage quota is tight.
+    try {
+      storage.removeItem('ytm.spotifyResolveCache.v1')
+      storage.setItem(STORAGE_KEY, payload)
+    } catch {
+      throw new Error('Armazenamento local cheio. Remova algumas playlists antigas e tente novamente.')
+    }
+  }
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new Event('stormusic-playlists'))
   }
@@ -232,11 +269,14 @@ export function upsertSpotifyPlaylist(
 ): { playlist: UserPlaylist; added: number; preResolved: number } {
   const all = loadRaw(storage)
   const now = Date.now()
-  const existing = all.find(
-    p =>
-      (draft.spotifyId && p.spotifyId === draft.spotifyId) ||
-      (p.source !== 'local' && normName(p.name) === normName(draft.name)),
-  )
+  const existing = all.find(p => {
+    if (draft.spotifyId && p.spotifyId) return p.spotifyId === draft.spotifyId
+    if (draft.spotifyId && !p.spotifyId) {
+      // Upgrade legacy imported playlist without spotifyId only on first occurrence name match
+      return p.source === draft.source && normName(p.name) === normName(draft.name)
+    }
+    return p.source !== 'local' && normName(p.name) === normName(draft.name)
+  })
 
   const playlist: UserPlaylist = existing ?? {
     id: uid('pl'),
@@ -249,25 +289,39 @@ export function upsertSpotifyPlaylist(
     items: [],
   }
 
-  if (existing && draft.description && !existing.description) {
-    existing.description = draft.description.trim().slice(0, 240)
+  if (existing) {
+    if (draft.spotifyId && !existing.spotifyId) existing.spotifyId = draft.spotifyId
+    if (draft.description && !existing.description) {
+      existing.description = draft.description.trim().slice(0, 240)
+    }
   }
 
-  const seen = new Set(playlist.items.map(itemKey).filter(Boolean))
+  const seenSp = new Set<string>()
+  const seenYt = new Set<string>()
+  for (const existingItem of playlist.items) {
+    const k = itemKey(existingItem)
+    if (k) seenSp.add(k)
+    if (existingItem.track?.ytId) seenYt.add(existingItem.track.ytId)
+  }
+
   let added = 0
   let preResolved = 0
 
-  for (const ref of draft.tracks) {
+  for (const rawRef of draft.tracks) {
     if (playlist.items.length >= MAX_ITEMS_PER_PLAYLIST) break
+    const ref = compactSpotifyRef(rawRef)
+    const spKey = spotifyRefKey(ref)
+    if (spKey && seenSp.has(spKey)) continue
+
     const localMatch = lookupLocalSpotifyMatch(ref)
+    if (localMatch && seenYt.has(localMatch.ytId)) continue
+
     const candidateItem: PlaylistItem = localMatch
       ? { id: uid('it'), addedAt: now, track: localMatch, spotify: ref, status: 'resolved' }
       : { id: uid('it'), addedAt: now, spotify: ref, status: 'pending' }
-    const k = itemKey(candidateItem)
-    const spKey = ref.uri || `sp:${artistKey(ref.artist)}::${titleKey(ref.title)}`
-    if ((k && seen.has(k)) || seen.has(spKey)) continue
-    if (k) seen.add(k)
-    seen.add(spKey)
+
+    if (spKey) seenSp.add(spKey)
+    if (localMatch) seenYt.add(localMatch.ytId)
     playlist.items.push(candidateItem)
     added++
     if (localMatch) preResolved++
@@ -277,6 +331,27 @@ export function upsertSpotifyPlaylist(
   if (!existing) all.unshift(playlist)
   saveRaw(all, storage)
   return { playlist, added, preResolved }
+}
+
+export function resetPlaylistUnmatchedToPending(
+  playlistId: string,
+  storage: Storage = localStorage,
+): number {
+  const all = loadRaw(storage)
+  const target = all.find(p => p.id === playlistId)
+  if (!target) return 0
+  let count = 0
+  for (const item of target.items) {
+    if (!item.track && item.spotify && item.status === 'unmatched') {
+      item.status = 'pending'
+      count++
+    }
+  }
+  if (count > 0) {
+    target.updatedAt = Date.now()
+    saveRaw(all, storage)
+  }
+  return count
 }
 
 export async function resolvePlaylistItemNow(
@@ -291,21 +366,24 @@ export async function resolvePlaylistItemNow(
   if (item.track) return item.track
   if (!item.spotify) return null
 
-  const resolved = await resolveSpotifyTrack(item.spotify, searchFn)
+  const res = await resolveSpotifyTrackDetailed(item.spotify, searchFn)
   const all = loadRaw(storage)
   const target = all.find(p => p.id === playlistId)
   const targetItem = target?.items.find(i => i.id === itemId)
   if (target && targetItem) {
-    if (resolved) {
-      targetItem.track = resolved
+    if (res.status === 'resolved') {
+      targetItem.track = res.track
       targetItem.status = 'resolved'
-    } else {
+      target.updatedAt = Date.now()
+      saveRaw(all, storage)
+    } else if (res.status === 'not_found') {
       targetItem.status = 'unmatched'
+      target.updatedAt = Date.now()
+      saveRaw(all, storage)
     }
-    target.updatedAt = Date.now()
-    saveRaw(all, storage)
+    // On transient_error, keep status='pending' so the track is never falsely marked unmatched!
   }
-  return resolved
+  return res.status === 'resolved' ? res.track : null
 }
 
 export async function resolvePlaylistPending(
@@ -314,14 +392,15 @@ export async function resolvePlaylistPending(
     limit?: number
     retryUnmatched?: boolean
     concurrency?: number
+    delayMs?: number
     signal?: AbortSignal
     searchFn?: (query: string) => Promise<SearchHit[]>
-    onProgress?: (progress: { resolved: number; unmatched: number; done: number; total: number }) => void
+    onProgress?: (progress: { resolved: number; unmatched: number; deferred: number; done: number; total: number }) => void
   } = {},
   storage: Storage = localStorage,
-): Promise<{ resolved: number; unmatched: number; total: number }> {
+): Promise<{ resolved: number; unmatched: number; deferred: number; total: number; pausedByErrors: boolean }> {
   const initial = getPlaylist(playlistId, storage)
-  if (!initial) return { resolved: 0, unmatched: 0, total: 0 }
+  if (!initial) return { resolved: 0, unmatched: 0, deferred: 0, total: 0, pausedByErrors: false }
 
   const targets = initial.items
     .filter(
@@ -332,22 +411,23 @@ export async function resolvePlaylistPending(
     )
     .slice(0, options.limit ?? initial.items.length)
 
-  if (!targets.length) return { resolved: 0, unmatched: 0, total: 0 }
+  if (!targets.length) return { resolved: 0, unmatched: 0, deferred: 0, total: 0, pausedByErrors: false }
 
   let resolvedCount = 0
   let unmatchedCount = 0
-  const updates = new Map<string, Track | null>()
+  let deferredCount = 0
+  const updates = new Map<string, { status: 'resolved'; track: Track } | { status: 'unmatched' }>()
 
   const flush = () => {
     if (!updates.size) return
     const all = loadRaw(storage)
     const pl = all.find(p => p.id === playlistId)
     if (!pl) return
-    for (const [itemId, track] of updates) {
+    for (const [itemId, update] of updates) {
       const it = pl.items.find(x => x.id === itemId)
       if (!it) continue
-      if (track) {
-        it.track = track
+      if (update.status === 'resolved') {
+        it.track = update.track
         it.status = 'resolved'
       } else {
         it.status = 'unmatched'
@@ -359,20 +439,28 @@ export async function resolvePlaylistPending(
   }
 
   const refs = targets.map(t => ({ ...t.spotify!, __itemId: t.id }))
-  await resolveSpotifyBatch(refs, {
+  const { pausedByErrors } = await resolveSpotifyBatchDetailed(refs, {
     concurrency: options.concurrency ?? 2,
+    delayMs: options.delayMs ?? 0,
     signal: options.signal,
     searchFn: options.searchFn,
-    onItem: (ref, track, _idx, done, total) => {
-      if (track) resolvedCount++
-      else unmatchedCount++
-      updates.set(ref.__itemId, track)
+    onItem: (res, _idx, done, total) => {
+      if (res.status === 'resolved' && res.track) {
+        resolvedCount++
+        updates.set(res.item.__itemId, { status: 'resolved', track: res.track })
+      } else if (res.status === 'not_found') {
+        unmatchedCount++
+        updates.set(res.item.__itemId, { status: 'unmatched' })
+      } else {
+        // Transient network/rate-limit failure: keep item pending so it retries cleanly later.
+        deferredCount++
+      }
       if (updates.size >= 4 || done === total) flush()
-      options.onProgress?.({ resolved: resolvedCount, unmatched: unmatchedCount, done, total })
+      options.onProgress?.({ resolved: resolvedCount, unmatched: unmatchedCount, deferred: deferredCount, done, total })
     },
   })
   flush()
-  return { resolved: resolvedCount, unmatched: unmatchedCount, total: targets.length }
+  return { resolved: resolvedCount, unmatched: unmatchedCount, deferred: deferredCount, total: targets.length, pausedByErrors }
 }
 
 export function playlistStats(playlist: UserPlaylist) {
@@ -406,6 +494,24 @@ export function playlistStats(playlist: UserPlaylist) {
     durationSec,
     covers,
   }
+}
+
+export function allPlaylistsSyncSummary(storage: Storage = localStorage) {
+  const lists = loadRaw(storage).filter(p => p.source !== 'local')
+  let total = 0
+  let resolved = 0
+  let pending = 0
+  let unmatched = 0
+  let incompletePlaylists = 0
+  for (const pl of lists) {
+    const st = playlistStats(pl)
+    total += st.total
+    resolved += st.resolved
+    pending += st.pending
+    unmatched += st.unmatched
+    if (st.pending > 0) incompletePlaylists++
+  }
+  return { playlists: lists.length, incompletePlaylists, total, resolved, pending, unmatched }
 }
 
 export function resolvedPlaylistTracks(playlist: UserPlaylist): Track[] {

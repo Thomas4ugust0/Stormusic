@@ -1235,6 +1235,7 @@ public final class PlaybackService extends MediaLibraryService {
                 String selected = input.getString("selected");
                 boolean preserve = input.optBoolean("preserve");
                 boolean ignoreRepeat = input.optBoolean("ignoreRepeat");
+                boolean allowSelectedRepeat = input.optBoolean("allowSelectedRepeat");
                 // A response delayed by a suspended web view must not rewind an autonomous transition.
                 if (preserve && !currentId.equals(input.optString("expected"))) return;
                 int nextDays = Math.max(0, Math.min(10, input.optInt("repeatDays", repeatDays)));
@@ -1245,7 +1246,7 @@ public final class PlaybackService extends MediaLibraryService {
                 }
                 if (!preserve) sessionIgnoreRepeat = ignoreRepeat;
                 JSONArray rawTracks = input.getJSONArray("tracks");
-                if (!ignoreRepeat && !selected.equals(currentId)) {
+                if (!ignoreRepeat && !allowSelectedRepeat && !selected.equals(currentId)) {
                     String selTitle = null, selArtist = null;
                     for (int i = 0; i < rawTracks.length(); i++) {
                         JSONObject tr = rawTracks.optJSONObject(i);
@@ -1257,7 +1258,7 @@ public final class PlaybackService extends MediaLibraryService {
                     }
                     if (recentlyHeard(selected, selTitle, selArtist)) throw new IllegalArgumentException("Faixa dentro do intervalo sem repetição.");
                 }
-                List<MediaItem> incoming = items(rawTracks, currentId, ignoreRepeat);
+                List<MediaItem> incoming = items(rawTracks, allowSelectedRepeat ? selected : currentId, ignoreRepeat);
                 int at = indexOf(incoming, selected);
                 if (at < 0 && !preserve && !incoming.isEmpty()) {
                     at = 0;
