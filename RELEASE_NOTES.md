@@ -1,5 +1,10 @@
 # Notas da versão — Stormusic
 
+## [1.4.10] — Transferência de perfil confiável, rollback limpo e contagem offline corrigida
+- **Geração de código sempre confiável:** corrigido o erro `"Perfil, curtidas ou histórico inválidos"` ao gerar o código de transferência — entradas antigas ou incompletas de metadados (`sub` ausente, duração nula, gêneros legados ou IDs malformados) agora são saneadas automaticamente na exportação sem perder seus dados.
+- **Rollback completo em 1 passo:** importar um código de transferência agora pausa e limpa automaticamente a fila e o modelo de gosto do Spotify ativo, restaurando o perfil anterior de forma limpa.
+- **Contador Offline correto no Perfil:** o card **Offline** do painel de perfil agora exibe a quantidade e o tamanho reais em MB das músicas baixadas no disco do Android (antes lia apenas o cache do navegador e mostrava `0 (0.0 MB)`).
+
 ## [1.4.9] — Extração resiliente do ZIP do Spotify, playlists completas e curtidas estáveis
 - **Extrator de ZIP muito mais robusto:** adicionado suporte a ZIP64, ZIPs aninhados, caminhos com barra invertida, BOM UTF-8, validação CRC-32, isolamento de erros por arquivo e recuperação automática por cabeçalhos locais quando o pacote vier parcialmente truncado.
 - **Zero perda de músicas e playlists na leitura do Spotify:** corrigido o descarte de faixas em outros alfabetos (cirílico, japonês, coreano, chinês e símbolos), preservados remixes/versões distintas, desambiguadas playlists com nomes repetidos (ex.: `Nome` e `Nome (2)`), suporte a arquivos locais/episódios musicais em playlists e leitura completa dos formatos atuais (`Follow.json` com `userIsFollowing`, `UserAttributes.json`, `Marquee.json` e `YourSoundCapsule.json`).

@@ -31,11 +31,108 @@ export function readProfileTransfer(raw: string): Values {
   return Object.fromEntries(keys.map(k => [k, values[k]])) as Values
 }
 
+function cleanStringList(raw: unknown, maxLen = 10000): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const v of raw) {
+    if (typeof v !== 'string') continue
+    out.push(v.slice(0, 1000))
+    if (out.length >= maxLen) break
+  }
+  return out
+}
+
+function sanitizeExportValues(storage: Storage): Values {
+  // 1. Sanitize profile
+  let rawProfile: any = null
+  try { rawProfile = JSON.parse(storage.getItem('ytm.profile') || 'null') } catch { rawProfile = null }
+  if (!object(rawProfile)) {
+    throw new Error('Nenhum perfil configurado para exportar ainda.')
+  }
+  const knownGenreIds = new Set(GENRES.map(g => g.id))
+  const validGenres = cleanStringList(rawProfile.genres).filter(g => knownGenreIds.has(g))
+  const profileObj = {
+    genres: validGenres.length ? validGenres : ['pop'],
+    subs: cleanStringList(rawProfile.subs),
+    artists: cleanStringList(rawProfile.artists),
+  }
+
+  // 2. Sanitize feedback
+  let rawFb: any = {}
+  try { rawFb = JSON.parse(storage.getItem('ytm.fb') || '{}') } catch { rawFb = {} }
+  const fbObj = {
+    liked: cleanStringList(rawFb?.liked),
+    disliked: cleanStringList(rawFb?.disliked),
+    played: cleanStringList(rawFb?.played),
+  }
+
+  // 3. Sanitize taste events, metadata, and playedAt
+  let rawTaste: any = {}
+  try { rawTaste = JSON.parse(storage.getItem('ytm.taste') || '{}') } catch { rawTaste = {} }
+  const validKinds = new Set(['listen', 'skip', 'like', 'dislike', 'unlike'])
+  const rawEvents = Array.isArray(rawTaste?.ev) ? rawTaste.ev : []
+  const cleanEvents: { y: string; k: string; at: number }[] = []
+  for (const e of rawEvents) {
+    if (!object(e) || typeof e.y !== 'string' || !id(e.y) || !validKinds.has(e.k)) continue
+    const at = typeof e.at === 'number' && Number.isFinite(e.at) && e.at >= 0 ? e.at : 0
+    cleanEvents.push({ y: e.y, k: e.k, at })
+  }
+  let ev = cleanEvents
+  if (ev.length > 10000) {
+    const latestVoteIdx = new Map<string, number>()
+    for (let i = 0; i < ev.length; i++) {
+      if (ev[i].k === 'like' || ev[i].k === 'dislike' || ev[i].k === 'unlike') latestVoteIdx.set(ev[i].y, i)
+    }
+    const pinned = new Set(latestVoteIdx.values())
+    const cutoff = ev.length - 10000
+    ev = ev.filter((_, i) => i >= cutoff || pinned.has(i)).slice(-10000)
+  }
+
+  const cleanMeta: Record<string, { title: string; artist: string; sub: string; dur: number; genre?: string }> = {}
+  if (object(rawTaste?.meta)) {
+    for (const [key, m] of Object.entries(rawTaste.meta) as [string, any][]) {
+      if (!id(key) || !object(m)) continue
+      const entry: { title: string; artist: string; sub: string; dur: number; genre?: string } = {
+        title: typeof m.title === 'string' ? m.title.slice(0, 1000) : '',
+        artist: typeof m.artist === 'string' ? m.artist.slice(0, 1000) : '',
+        sub: typeof m.sub === 'string' ? m.sub.slice(0, 1000) : '',
+        dur: typeof m.dur === 'number' && Number.isFinite(m.dur) && m.dur >= 0 ? m.dur : 0,
+      }
+      if (typeof m.genre === 'string' && m.genre.length <= 100) entry.genre = m.genre
+      cleanMeta[key] = entry
+    }
+  }
+
+  const tasteObj: Record<string, unknown> = { ev, meta: cleanMeta }
+  if (object(rawTaste?.playedAt)) {
+    const cleanPlayedAt: Record<string, number> = {}
+    for (const [key, at] of Object.entries(rawTaste.playedAt)) {
+      if (id(key) && typeof at === 'number' && Number.isFinite(at) && at >= 0) {
+        cleanPlayedAt[key] = at
+      }
+    }
+    tasteObj.playedAt = cleanPlayedAt
+  }
+
+  return {
+    'ytm.profile': JSON.stringify(profileObj),
+    'ytm.fb': JSON.stringify(fbObj),
+    'ytm.taste': JSON.stringify(tasteObj),
+  }
+}
+
 export function exportProfile(storage: Storage = localStorage) {
-  const values = Object.fromEntries(keys.map(k => [k, storage.getItem(k) ?? (k === 'ytm.fb' ? '{"liked":[],"disliked":[],"played":[]}' : k === 'ytm.taste' ? '{"ev":[],"meta":{}}' : 'null')]))
-  const code = JSON.stringify({ version: 1, kind: 'stormusic-profile', values })
-  readProfileTransfer(code)
-  return code
+  const rawValues = Object.fromEntries(keys.map(k => [k, storage.getItem(k) ?? (k === 'ytm.fb' ? '{"liked":[],"disliked":[],"played":[]}' : k === 'ytm.taste' ? '{"ev":[],"meta":{}}' : 'null')]))
+  const rawCode = JSON.stringify({ version: 1, kind: 'stormusic-profile', values: rawValues })
+  try {
+    readProfileTransfer(rawCode)
+    return rawCode
+  } catch {
+    const sanitizedValues = sanitizeExportValues(storage)
+    const cleanCode = JSON.stringify({ version: 1, kind: 'stormusic-profile', values: sanitizedValues })
+    readProfileTransfer(cleanCode)
+    return cleanCode
+  }
 }
 
 export function importProfile(raw: string, storage: Storage = localStorage) {

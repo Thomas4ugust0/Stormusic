@@ -1,5 +1,7 @@
 import { useId, useRef, useState } from 'react'
 import { exportProfile, importProfile, readProfileTransfer } from '../lib/profileTransfer'
+import { clearSpotifyTaste } from '../lib/spotifyImport'
+import { pauseSpotifySync } from '../lib/spotifySync'
 import { reloadTaste } from '../lib/taste'
 import Confirm from './Confirm'
 
@@ -61,6 +63,8 @@ export default function ProfileTransfer({ onImported, locked = false, importingO
           onCancel={() => setConfirm(false)}
           onConfirm={async () => {
             if (locked) throw new Error('Aguarde as operações em andamento.')
+            pauseSpotifySync()
+            clearSpotifyTaste()
             importProfile(code); reloadTaste(); setConfirm(false); setCode(''); setMessage('Perfil importado.'); onImported()
           }}
         />

@@ -166,7 +166,7 @@ export function rememberDuration(id: string, duration: number, track?: Track) {
   }
   const mix = savedMix()
   if (mix?.tracks.some((t) => t.ytId === id)) {
-    for (const t of mix.tracks) if (t.ytId === id) { t.dur = duration; store.meta[id] = { ...store.meta[id], title: t.title, artist: t.artist, sub: t.sub, dur: duration } }
+    for (const t of mix.tracks) if (t.ytId === id) { t.dur = duration; store.meta[id] = { ...store.meta[id], title: t.title || '', artist: t.artist || '', sub: t.sub || '', dur: Number.isFinite(duration) && duration >= 0 ? duration : 0 } }
     localStorage.setItem(MIX_KEY, JSON.stringify(mix)); save()
   }
 }

@@ -44,3 +44,34 @@ test('partial storage failure rolls back imported values and previous backup', (
   assert.throws(() => importProfile(exportProfile(source()), to), /quota/)
   assert.deepEqual(to.map, before)
 })
+test('exportProfile self-heals messy local metadata, missing sub/dur, legacy genres, and malformed IDs', () => {
+  const messy = storage()
+  messy.setItem('ytm.profile', JSON.stringify({ genres: ['legacy_removed', 'rock'], subs: ['Indie', null], artists: ['Arctic Monkeys'] }))
+  messy.setItem('ytm.fb', JSON.stringify({ liked: ['yt:native00001'], disliked: null }))
+  messy.setItem('ytm.taste', JSON.stringify({
+    ev: [
+      { y: 'native00001', k: 'like', at: 42 },
+      { y: 'bad_id', k: 'listen', at: 10 },
+      { y: 'native00001', k: 'listen', at: -5 },
+    ],
+    meta: {
+      native00001: { title: 'Song', artist: 'Artist', dur: null }, // missing sub + null dur
+      bad_key: { title: 'Broken', artist: 'X', sub: '', dur: 10 },
+    },
+    playedAt: { native00001: 42, bad_id: 99 },
+  }))
+
+  const code = exportProfile(messy)
+  const dest = storage()
+  importProfile(code, dest)
+
+  const prof = JSON.parse(dest.getItem('ytm.profile')!)
+  assert.deepEqual(prof.genres, ['rock'])
+  assert.deepEqual(prof.subs, ['Indie'])
+  const taste = JSON.parse(dest.getItem('ytm.taste')!)
+  assert.equal(taste.meta.native00001.sub, '')
+  assert.equal(taste.meta.native00001.dur, 0)
+  assert.equal(taste.meta.bad_key, undefined)
+  assert.equal(taste.ev.length, 2)
+  assert.deepEqual(taste.playedAt, { native00001: 42 })
+})
