@@ -176,12 +176,66 @@ def classify_error(error):
     return 'extractor_outdated'
 
 
+def source_loudness(value):
+    return value if type(value) in (int, float) and -60 <= value <= 40 else None
+
+
+def apply_source_loudness(video_id, responses, formats):
+    levels = {}
+    default = None
+    for response in responses:
+        if (response.get('videoDetails') or {}).get('videoId') != video_id:
+            continue
+        config = (response.get('playerConfig') or {}).get('audioConfig') or {}
+        if default is None:
+            default = source_loudness(config.get('loudnessDb'))
+        for audio in (response.get('streamingData') or {}).get('adaptiveFormats') or ():
+            level = source_loudness(audio.get('loudnessDb'))
+            if level is not None:
+                language = (audio.get('audioTrack') or {}).get('id', '').partition('.')[0]
+                key = (str(audio.get('itag')), language, bool(audio.get('isDrc')))
+                levels.setdefault(key, level)
+    for fmt in formats:
+        if fmt.get('vcodec') != 'none':
+            continue
+        drc = 'DRC' in (fmt.get('format_note') or '')
+        language = fmt.get('language') or ''
+        original = not language or (fmt.get('language_preference') or 0) > 0
+        key = (fmt.get('format_id', '').partition('-')[0], language, drc)
+        level = levels.get(key, default if original and not drc else None)
+        if level is not None:
+            fmt['stormusic_loudness_db'] = level
+
+
+def attach_loudness_extractor(client):
+    try:
+        from yt_dlp.extractor.youtube import YoutubeIE as BaseYoutubeIE
+        if not hasattr(client, 'add_info_extractor'):
+            return
+        class YoutubeIE(BaseYoutubeIE):
+            def _list_formats(self, video_id, microformats, video_details, player_responses, player_url, duration=None):
+                result = super()._list_formats(video_id, microformats, video_details, player_responses, player_url, duration)
+                apply_source_loudness(video_id, player_responses, result[2])
+                return result
+        client.add_info_extractor(YoutubeIE())
+    except Exception:
+        pass
+
+
+FAST_AUDIO_FORMAT = (
+    'bestaudio[protocol=https][acodec^=opus][format_id!*=drc][format_note!*=DRC]/'
+    'bestaudio[protocol=https][ext=webm][format_id!*=drc][format_note!*=DRC]/'
+    'bestaudio[protocol=https][ext=m4a][format_id!*=drc][format_note!*=DRC]/'
+    'bestaudio[protocol=https][ext~="^(webm|m4a)$"]'
+)
+FULL_AUDIO_FORMAT = FAST_AUDIO_FORMAT + '/bestaudio[protocol=https]/bestaudio'
+
 output = sys.stdout
 with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
     base_options = {
         'quiet': True, 'no_warnings': True, 'logger': Quiet(),
         'skip_download': True, 'noplaylist': True,
-        'format': 'bestaudio[ext=m4a][protocol=https]/bestaudio[ext=webm][protocol=https]/bestaudio[protocol=https]/bestaudio',
+        'format': FULL_AUDIO_FORMAT,
         'js_runtimes': {'node': {'path': os.environ.get('STORMUSIC_NODE')}},
         'socket_timeout': 6,
         'retries': 0,
@@ -194,7 +248,7 @@ with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink), contextlib
             params = dict(base_options)
             if mode == 'fast':
                 params.update(
-                    format='bestaudio[ext=m4a][protocol=https]/bestaudio[ext=webm][protocol=https]',
+                    format=FAST_AUDIO_FORMAT,
                     extractor_args={'youtube': {
                         'player_client': ['visionos'], 'skip': ['dash', 'hls'], 'player_skip': ['initial_data'],
                     }},
@@ -207,7 +261,9 @@ with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink), contextlib
                 params.update(extractor_args={'youtube': {
                     'player_client': ['tv'], 'skip': ['dash', 'hls'], 'player_skip': ['initial_data'],
                 }})
-            clients[mode] = yt_dlp.YoutubeDL(params)
+            client = yt_dlp.YoutubeDL(params)
+            attach_loudness_extractor(client)
+            clients[mode] = client
         return clients[mode]
 
     for line in sys.stdin:
@@ -247,8 +303,12 @@ with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink), contextlib
             if not info or not info.get('url'):
                 result = {'id': request_id, 'error': last_code}
             else:
-                result = {'id': request_id, 'result': {k: info.get(k) for k in
-                          ('url', 'duration', 'ext', 'abr', 'http_headers', 'format_id')}}
+                payload = {k: info.get(k) for k in
+                           ('url', 'duration', 'ext', 'abr', 'tbr', 'acodec', 'asr', 'http_headers', 'format_id')}
+                loudness = source_loudness(info.get('stormusic_loudness_db'))
+                if loudness is not None:
+                    payload['loudness_db'] = loudness
+                result = {'id': request_id, 'result': payload}
         except Exception as error:
             result = {'id': request_id, 'error': classify_error(error)}
         output.write(json.dumps(result) + '\n')

@@ -18,7 +18,17 @@ import Lyrics from './components/Lyrics'
 import WaveformProgress from './components/WaveformProgress'
 import { Player, type PlayerHooks } from './lib/player'
 import { NativePlayer, hasNativePlayer, type NativeSnapshot } from './lib/nativePlayer'
-import { getAudioSettings, saveAudioSettings, type AudioSettings, type EqPreset } from './lib/audioEffects'
+import {
+  AUDIO_SETTINGS_KEY,
+  formatAudioQualityBadge,
+  getAudioSettings,
+  normalizeAudioSettings,
+  saveAudioSettings,
+  type AudioQualityInfo,
+  type AudioSettings,
+  type NormalizedAudioSettings,
+} from './lib/audioEffects'
+import AudioSettingsPanel from './components/AudioSettingsPanel'
 import { isUnwantedTrack } from './lib/musicFilter'
 import { initialPlayer } from './lib/playerMachine'
 import { buildPlan, type DailyPlan } from './lib/dailyPlan'
@@ -736,7 +746,9 @@ export default function App() {
   const [playerState, setPlayerState] = useState(initialPlayer)
   const [playShortcutPending, setPlayShortcutPending] = useState(false)
   const lastPlayShortcut = useRef(0)
-  const [audioSettings, setAudioSettings] = useState<AudioSettings>(getAudioSettings)
+  const [audioSettings, setAudioSettings] = useState<NormalizedAudioSettings>(getAudioSettings)
+  const [audioQuality, setAudioQuality] = useState<AudioQualityInfo | null>(null)
+  const audioSettingsInitialized = useRef(false)
   const player = useRef<Player | NativePlayer | null>(null)
   const playRequested = playerState.wantPlay
   const setPlaying = (value: boolean) => player.current?.intent(value)
@@ -1571,7 +1583,20 @@ export default function App() {
         setQueue(current => current.filter((t, i) => i <= callbacks.current.idx || t.ytId !== id))
       },
       source: value => {
-        setSource(value.source); const track = callbacks.current.cur
+        const nextQuality: AudioQualityInfo | null = value.quality || (value.codec || value.bitrate || value.sampleRate
+          ? {
+            codec: value.codec,
+            bitrate: value.bitrate,
+            sampleRate: value.sampleRate,
+            floatOutput: !NATIVE ? true : undefined,
+            source: value.source,
+            loudnessDb: value.loudnessDb,
+          }
+          : null)
+        setAudioQuality(nextQuality)
+        const qualityBadge = formatAudioQualityBadge(nextQuality, true)
+        setSource(qualityBadge ? `${qualityBadge} • ${value.source}` : value.source)
+        const track = callbacks.current.cur
         if (!NATIVE && track && value.duration) rememberDuration(track.ytId, value.duration, track)
         clock.setDuration(value.duration || (track ? knownDuration(track.ytId, track.dur) : 0))
         audio.current = engine.audio
@@ -1581,6 +1606,17 @@ export default function App() {
       if (snapshot.playShortcutId && snapshot.playShortcutId !== lastPlayShortcut.current) {
         lastPlayShortcut.current = snapshot.playShortcutId
         setPlayShortcutPending(true)
+      }
+      if (snapshot.audioQuality) {
+        setAudioQuality(snapshot.audioQuality)
+      }
+      if (snapshot.audioSettingsChanged && snapshot.audioSettings && !audioSettingsInitialized.current) {
+        audioSettingsInitialized.current = true
+        const hasLocalV3 = (() => { try { return !!localStorage.getItem(AUDIO_SETTINGS_KEY) } catch { return false } })()
+        if (!hasLocalV3) {
+          saveAudioSettings(snapshot.audioSettings)
+          setAudioSettings(snapshot.audioSettings)
+        }
       }
       if (snapshot.unplayableChanged !== false && snapshot.unplayableIds?.length) {
         callbacks.current.quarantineTracks(snapshot.unplayableIds)
@@ -1659,6 +1695,13 @@ export default function App() {
     }
     const engine: Player | NativePlayer = NATIVE ? new NativePlayer(hooks, onNativeSnapshot) : new Player(hooks)
     player.current = engine; audio.current = engine.audio
+    if (NATIVE) {
+      const hasLocalV3 = (() => { try { return !!localStorage.getItem(AUDIO_SETTINGS_KEY) } catch { return false } })()
+      if (hasLocalV3) {
+        audioSettingsInitialized.current = true
+        engine.setAudioSettings(getAudioSettings())
+      }
+    }
     return () => { engine.destroy(); player.current = null }
   }, [])
   useEffect(() => {
@@ -1685,7 +1728,8 @@ export default function App() {
     player.current.syncFeedback(syncList)
   }, [queue, tasteRev, fb])
   const updateAudioSettings = (change: Partial<AudioSettings>) => {
-    const settings = { ...audioSettings, ...change }
+    const settings = normalizeAudioSettings({ ...audioSettings, ...change })
+    audioSettingsInitialized.current = true
     saveAudioSettings(settings); setAudioSettings(settings)
     player.current?.setAudioSettings(settings)
   }
@@ -3035,55 +3079,12 @@ export default function App() {
                 </section>
               )}
 
-              {NATIVE ? (
-                <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4 text-[13px] space-y-2">
-                  <h2 className="text-[18px] font-semibold tracking-[-0.015em] text-white">Player Android</h2>
-                  <p className="text-white/60 leading-relaxed">Reprodução contínua com tela bloqueada, controles na notificação e normalização de volume com proteção contra picos.</p>
-                </section>
-              ) : (
-                <section className="mt-4 rounded-2xl bg-[#121216] border border-white/[0.07] p-4 space-y-3.5 text-[14px]">
-                  <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Áudio</h2>
-                  <label className="flex items-center justify-between gap-3 cursor-pointer">
-                    <span className="text-[14px] text-white/85">Reduzir faixas muito altas</span>
-                    <input
-                      type="checkbox"
-                      checked={audioSettings.normalize}
-                      onChange={e => updateAudioSettings({ normalize: e.target.checked })}
-                      className="h-4 w-4 accent-[#e50c16]"
-                    />
-                  </label>
-                  <label className="flex items-center justify-between gap-3">
-                    <span className="text-[14px] text-white/85">Equalização</span>
-                    <select
-                      className="rounded-lg bg-[#1a1a20] border border-white/10 px-3 py-1.5 text-[13px]"
-                      value={audioSettings.eq}
-                      onChange={e => updateAudioSettings({ eq: e.target.value as EqPreset })}
-                    >
-                      <option value="neutro">Neutra</option>
-                      <option value="voz">Voz</option>
-                      <option value="grave">Graves</option>
-                      <option value="brilho">Brilho</option>
-                    </select>
-                  </label>
-                  <div>
-                    <div className="flex items-center justify-between text-[14px] text-white/85 mb-2">
-                      <span>Transição entre músicas</span>
-                      <span className="tabular-nums text-white/60">{audioSettings.crossfade} s</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="brand-slider w-full"
-                      min={0}
-                      max={8}
-                      step={1}
-                      value={audioSettings.crossfade}
-                      style={{ ['--p' as string]: `${(audioSettings.crossfade / 8) * 100}%` }}
-                      aria-label="Duração da transição entre músicas"
-                      onChange={e => updateAudioSettings({ crossfade: Number(e.target.value) })}
-                    />
-                  </div>
-                </section>
-              )}
+              <AudioSettingsPanel
+                settings={audioSettings}
+                native={NATIVE}
+                quality={audioQuality}
+                onChange={updateAudioSettings}
+              />
 
               {NATIVE ? (
                 <AndroidUpdates

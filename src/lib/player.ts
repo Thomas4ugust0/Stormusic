@@ -1,8 +1,17 @@
 import { initialPlayer, reduce, type PlayerEvent, type PlayerState } from './playerMachine.ts'
-import { AudioEffects, type AudioSettings } from './audioEffects.ts'
+import { AudioEffects, type AudioQualityInfo, type AudioSettings } from './audioEffects.ts'
 import { isPermanentTrackFailure } from './listeningPolicy.ts'
 
-type Source = { url: string; duration?: number; source: string }
+type Source = {
+  url: string
+  duration?: number
+  source: string
+  codec?: string
+  bitrate?: number
+  sampleRate?: number
+  loudnessDb?: number | null
+  quality?: AudioQualityInfo
+}
 export type ResolveTrackFn = (forceRefresh?: boolean) => Promise<Source>
 export type PlayerHooks = {
   state: (state: PlayerState) => void
@@ -92,7 +101,7 @@ export class Player {
         if (requestId !== this.state.requestId || element !== this.audio) return
         element.src = refreshed.url
         this.effects.ensure(refreshed.url)
-        this.effects.resetLevel(this.active)
+        this.effects.setTrackLoudness(this.active, refreshed.loudnessDb)
         this.effects.setFade(this.active, 1)
         element.dataset.ready = '1'
         this.hooks.source(refreshed)
@@ -163,7 +172,7 @@ export class Player {
       if (!crossfade) { this.pause(old); old.removeAttribute('src'); old.load() }
       else this.fadingFrom = old
       this.effects.ensure(source.url)
-      this.effects.resetLevel(this.active)
+      this.effects.setTrackLoudness(this.active, source.loudnessDb)
       this.effects.setFade(this.active, crossfade ? 0 : 1)
       this.audio.dataset.ready = '1'; this.hooks.source(source); this.dispatch({ type: 'RESOLVED', requestId })
       if (this.state.wantPlay) await this.play()
@@ -188,7 +197,7 @@ export class Player {
         source = await resolve(true)
       }
       if (requestId !== this.state.requestId) return
-      this.audio.src = source.url; this.effects.ensure(source.url); this.effects.resetLevel(this.active); this.effects.setFade(this.active, 1)
+      this.audio.src = source.url; this.effects.ensure(source.url); this.effects.setTrackLoudness(this.active, source.loudnessDb); this.effects.setFade(this.active, 1)
       this.audio.dataset.ready = '1'; this.hooks.source(source)
       this.dispatch({ type: 'RESOLVED', requestId })
       if (this.state.wantPlay) {

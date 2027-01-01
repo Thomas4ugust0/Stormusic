@@ -1,8 +1,9 @@
 package app.stormusic;
 
-/** Streaming estimate for recordings without a source loudness tag. Level is measured before gain. */
+/** Streaming BS.1770 K-weighted loudness estimator for tracks without a source loudness tag. */
 final class TrackLoudness {
-    private static final double TARGET_LUFS = -16;
+    private static final double DEFAULT_TARGET_LUFS = -16.0;
+    private final double targetLufs;
     private final Filter shelf;
     private final Filter highPass;
     private final int channels;
@@ -19,7 +20,12 @@ final class TrackLoudness {
     private double gain = 1;
 
     TrackLoudness(int sampleRate, int channels) {
+        this(sampleRate, channels, DEFAULT_TARGET_LUFS);
+    }
+
+    TrackLoudness(int sampleRate, int channels, double targetLufs) {
         this.channels = channels;
+        this.targetLufs = Double.isFinite(targetLufs) ? targetLufs : DEFAULT_TARGET_LUFS;
         // BS.1770 K-weighting, with the two stages transformed for the decoder's sample rate.
         double k = Math.tan(Math.PI * 1681.974450955533 / sampleRate);
         double q = 0.7071752369554196;
@@ -43,7 +49,23 @@ final class TrackLoudness {
                 blockEnergy += value * value;
             }
         }
-        int frames = count / channels;
+        return finishBlock(blockEnergy, count / channels);
+    }
+
+    double measure(double[] pcm, int count) {
+        int index = 0;
+        double blockEnergy = 0;
+        while (index < count) {
+            for (int ch = 0; ch < channels; ch++) {
+                double value = highPass.apply(shelf.apply(pcm[index++], ch), ch);
+                blockEnergy += value * value;
+            }
+        }
+        return finishBlock(blockEnergy, count / channels);
+    }
+
+    private double finishBlock(double blockEnergy, int frames) {
+        if (frames <= 0) return gain;
         if (hops == 0 && blocks == 0 && blockEnergy < 0.00001 * frames) return 1;
         hopFrames += frames;
         hopEnergy += blockEnergy;
@@ -89,10 +111,10 @@ final class TrackLoudness {
         return Math.max(0, Math.min(95, (int) Math.floor(80 + 10 * Math.log10(energy))));
     }
 
-    private static double gainForEnergy(double energy) {
+    private double gainForEnergy(double energy) {
         // Don't raise the noise floor of a silent opening.
         if (energy < 0.00001) return 1;
-        return linearGain(TARGET_LUFS + 0.691 - 10 * Math.log10(energy));
+        return linearGain(targetLufs + 0.691 - 10 * Math.log10(energy));
     }
 
     static double linearGain(double db) {

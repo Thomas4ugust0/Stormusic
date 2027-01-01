@@ -65,6 +65,8 @@ async function transfer(track: Entry, source: Resolved, signal: AbortSignal) {
     signal.throwIfAborted()
     await rename(audioPath(track.id, true), audioPath(track.id))
     track.partialKey = ''; track.partialExpires = 0; track.status = 'done'; track.percent = 100; track.error = null
+    track.mime = source.mime; track.codec = source.codec; track.bitrate = source.bitrate; track.sampleRate = source.sampleRate
+    if (typeof source.loudnessDb === 'number' && Number.isFinite(source.loudnessDb)) track.loudnessDb = source.loudnessDb
   } finally { signal.removeEventListener('abort', abort); clearTimeout(timeout); controller.abort(); void reader?.cancel().catch(() => {}); await file?.close() }
 }
 export function runDownloads(until = 0, reset = true, overrides: Partial<Dependencies> = {}, queueOnly = false): Promise<void> {

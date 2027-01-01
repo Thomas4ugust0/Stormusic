@@ -70,6 +70,10 @@ public final class PlaybackService extends MediaLibraryService {
     private static final int STALL_TIMEOUT_TICKS = 6;
 
     private ExoPlayer player;
+    private MusicRenderers renderers;
+    private AudioProfile audioProfile = AudioProfile.DEFAULT;
+    private long audioSettingsVersion = 1;
+    private boolean audioSettingsDirty;
     private final Set<String> refreshAudio = ConcurrentHashMap.newKeySet();
     private final Set<String> retriedTracks = new HashSet<>();
     private final Set<String> reportedUnplayable = ConcurrentHashMap.newKeySet();
@@ -132,14 +136,27 @@ public final class PlaybackService extends MediaLibraryService {
         feedback = new NativeFeedback(saved.getString("feedback", "{}"));
         try { history = new JSONObject(saved.getString("history", "{}")); } catch (Exception ignored) { }
         repeatDays = saved.getInt("repeatDays", 1);
-        var renderers = new MusicRenderers(this);
+        try {
+            String rawAudio = saved.getString("audioProfile", "");
+            if (rawAudio != null && !rawAudio.isEmpty()) {
+                audioProfile = AudioProfile.fromJson(new JSONObject(rawAudio));
+            }
+        } catch (Exception ignored) { }
+        renderers = new MusicRenderers(this, audioProfile);
         var sources = new ResolvingDataSource.Factory(new DefaultDataSource.Factory(this,
             new DefaultHttpDataSource.Factory().setConnectTimeoutMs(6000).setReadTimeoutMs(10000)), data -> {
                 String id = data.uri.getLastPathSegment();
                 if (!"stormusic".equals(data.uri.getScheme()) || id == null || !id.matches("[A-Za-z0-9_-]{11}"))
                     throw new java.io.IOException("Faixa inválida");
                 JSONObject source = LocalEngine.resolve(this, id, refreshAudio.remove(id), offline);
-                renderers.rememberLevel(id, source.optDouble("loudnessDb", Double.NaN));
+                renderers.rememberSourceInfo(
+                    id,
+                    source.optDouble("loudnessDb", Double.NaN),
+                    source.optString("codec", ""),
+                    source.optInt("bitrate", 0),
+                    source.optInt("sampleRate", 0),
+                    source.optString("source", "")
+                );
                 if (source.has("file")) return data.withUri(Uri.fromFile(new File(source.optString("file"))));
                 Map<String, String> headers = new HashMap<>(data.httpRequestHeaders);
                 JSONObject upstream = source.optJSONObject("headers");
@@ -1307,6 +1324,19 @@ public final class PlaybackService extends MediaLibraryService {
                 persistPositionOnly();
                 break;
             }
+            case "audioSettings": {
+                JSONObject payload = input.optJSONObject("settings");
+                if (payload == null) payload = input;
+                AudioProfile nextProfile = AudioProfile.fromJson(payload);
+                if (!nextProfile.equals(audioProfile)) {
+                    audioProfile = nextProfile;
+                    if (renderers != null) renderers.setAudioProfile(audioProfile);
+                    audioSettingsVersion++;
+                    audioSettingsDirty = true;
+                    schedulePersist();
+                }
+                break;
+            }
             case "next": next(); markQueueDirty(); schedulePersist(); break;
             case "previous": if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem(); else player.seekTo(0); markQueueDirty(); schedulePersist(); break;
             default: throw new IllegalArgumentException("Comando desconhecido.");
@@ -1338,12 +1368,14 @@ public final class PlaybackService extends MediaLibraryService {
         long knownHistory = input != null ? input.optLong("knownHistory", -1L) : -1L;
         long knownFeedback = input != null ? input.optLong("knownFeedback", -1L) : -1L;
         long knownUnplayable = input != null ? input.optLong("knownUnplayable", -1L) : -1L;
+        long knownAudioSettings = input != null ? input.optLong("knownAudioSettings", -1L) : -1L;
 
         JSONObject out = new JSONObject();
         String status = (player.getPlayerError() != null && !error.isEmpty()) ? "error" : player.isPlaying() ? "playing" :
             player.getPlaybackState() == Player.STATE_BUFFERING ? "buffering" : "paused";
+        String activeTrackId = player.getCurrentMediaItem() == null ? "" : player.getCurrentMediaItem().mediaId;
         out.put("status", status); out.put("wantPlay", player.getPlayWhenReady());
-        out.put("trackId", player.getCurrentMediaItem() == null ? "" : player.getCurrentMediaItem().mediaId);
+        out.put("trackId", activeTrackId);
         out.put("position", player.getCurrentPosition() / 1000.0);
         out.put("duration", Math.max(0, player.getDuration()) / 1000.0);
         out.put("index", player.getCurrentMediaItemIndex());
@@ -1353,10 +1385,16 @@ public final class PlaybackService extends MediaLibraryService {
         out.put("historyVersion", historyVersion);
         out.put("feedbackVersion", feedback.revision());
         out.put("unplayableVersion", unplayableVersion);
+        out.put("audioSettingsVersion", audioSettingsVersion);
+        if (renderers != null) {
+            JSONObject quality = renderers.activeQualityJson(activeTrackId);
+            if (quality != null) out.put("audioQuality", quality);
+        }
         if (knownQueue != queueVersion) out.put("tracks", tracksJson());
         if (knownHistory != historyVersion) out.put("history", history);
         if (knownFeedback != feedback.revision()) out.put("feedback", feedback.snapshot());
         if (knownUnplayable != unplayableVersion) out.put("unplayableIds", new JSONArray(reportedUnplayable));
+        if (knownAudioSettings != audioSettingsVersion) out.put("audioSettings", audioProfile.toJson());
         return out;
     }
 
@@ -1382,7 +1420,7 @@ public final class PlaybackService extends MediaLibraryService {
         persistScheduled = false;
         handler.removeCallbacks(persistTask);
         if (player == null || saved == null) return;
-        if (!queueDirty && !historyDirty && !feedbackDirty && !policyDirty) {
+        if (!queueDirty && !historyDirty && !feedbackDirty && !policyDirty && !audioSettingsDirty) {
             persistPositionOnly();
             return;
         }
@@ -1427,6 +1465,10 @@ public final class PlaybackService extends MediaLibraryService {
             if (policyDirty) {
                 editor.putInt("repeatDays", repeatDays);
                 policyDirty = false;
+            }
+            if (audioSettingsDirty) {
+                editor.putString("audioProfile", audioProfile.toJson().toString());
+                audioSettingsDirty = false;
             }
             editor.apply();
         } catch (Exception ignored) { }

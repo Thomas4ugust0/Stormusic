@@ -6,7 +6,26 @@ import { noteCache, noteExtraction } from './metrics.ts'
 import { isAudienceTrackInfo } from './music.ts'
 
 export type Purpose = 'play' | 'prefetch' | 'download'
-export type Resolved = { url: string; headers?: Record<string, string>; duration: number; source: string; mime: string; bitrate: number; expires: number }
+export type Resolved = {
+  url: string
+  headers?: Record<string, string>
+  duration: number
+  source: string
+  mime: string
+  bitrate: number
+  codec?: string
+  sampleRate?: number
+  loudnessDb?: number | null
+  expires: number
+}
+function codecLabel(acodec: unknown, ext: unknown): string {
+  const raw = String(acodec || '').toLowerCase()
+  if (raw.includes('opus')) return 'Opus'
+  if (raw.includes('mp4a') || raw.includes('aac')) return 'AAC'
+  if (raw.includes('vorbis')) return 'Vorbis'
+  if (raw.includes('flac')) return 'FLAC'
+  return String(ext || '').toLowerCase() === 'webm' ? 'Opus' : 'AAC'
+}
 type Job = { id: string; priority: number; run: () => Promise<void> }
 const UNPLAYABLE_TTL_MS = 7 * 86400_000
 const PERMANENT_CODES = new Set(['track_unavailable', 'live_not_supported', 'audience_not_supported', 'video_private', 'video_age_restricted'])
@@ -101,7 +120,9 @@ function invalidateResolved(id: string) {
 function extractAudio(id: string, fast: boolean, purpose: Purpose) {
   if (process.env.RELAY_RESOLVER !== 'spawn') return request(id, fast)
   const options = fast ? ['--extractor-args', 'youtube:player_client=visionos;skip=dash,hls;player_skip=initial_data'] : []
-  const format = fast ? 'bestaudio[ext=m4a][protocol=https]/bestaudio[ext=webm][protocol=https]' : 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio'
+  const format = fast
+    ? 'bestaudio[protocol=https][acodec^=opus][format_id!*=drc][format_note!*=DRC]/bestaudio[protocol=https][ext=webm][format_id!*=drc][format_note!*=DRC]/bestaudio[protocol=https][ext=m4a][format_id!*=drc][format_note!*=DRC]/bestaudio[protocol=https][ext~="^(webm|m4a)$"]'
+    : 'bestaudio[acodec^=opus][format_id!*=drc][format_note!*=DRC]/bestaudio[ext=webm][format_id!*=drc][format_note!*=DRC]/bestaudio[ext=m4a][format_id!*=drc][format_note!*=DRC]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio'
   return extract(['-j', '--no-playlist', ...options, '-f', format, '--', 'https://www.youtube.com/watch?v=' + id], purpose === 'play')
 }
 function resolveTrack(id: string, purpose: Purpose = 'play'): Promise<Resolved> {
@@ -133,8 +154,23 @@ function resolveTrack(id: string, purpose: Purpose = 'play'): Promise<Resolved> 
         const url = new URL(j.url)
         if (url.protocol !== 'https:' && url.protocol !== 'http:') throw failure()
         const expires = Math.min(clock() + 5 * 3600000, (Number(url.searchParams.get('expire')) * 1000 || Infinity) - 60000)
-        const mime = j.ext === 'webm' ? 'audio/webm' : 'audio/mp4'
-        const value: Resolved = { url: url.href, headers: j.http_headers, duration: Number(j.duration) || 0, source: 'yt-dlp local', mime, bitrate: (j.abr || 0) * 1000, expires }
+        const mime = j.ext === 'webm' ? 'audio/webm' : j.ext === 'ogg' || j.ext === 'opus' ? 'audio/ogg' : 'audio/mp4'
+        const codec = codecLabel(j.acodec, j.ext)
+        const bitrate = Math.round(((j.abr || j.tbr || 0) as number) * 1000)
+        const sampleRate = Number(j.asr) > 0 ? Math.round(Number(j.asr)) : (codec === 'Opus' ? 48000 : 44100)
+        const loudnessDb = typeof j.loudness_db === 'number' && Number.isFinite(j.loudness_db) ? j.loudness_db : null
+        const value: Resolved = {
+          url: url.href,
+          headers: j.http_headers,
+          duration: Number(j.duration) || 0,
+          source: 'yt-dlp local',
+          mime,
+          bitrate,
+          codec,
+          sampleRate,
+          loudnessDb,
+          expires,
+        }
         cache.delete(id); cache.set(id, value)
         if (cache.size > 300) cache.delete(cache.keys().next().value!)
         resolve(value)

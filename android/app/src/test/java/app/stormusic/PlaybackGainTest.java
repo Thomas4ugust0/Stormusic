@@ -137,4 +137,128 @@ public class PlaybackGainTest {
         double expected = Math.pow(10, 3.0 / 20);
         for (int i = 0; i < pcm.length; i++) assertEquals(pcm[i] * expected, out[i], 0.501);
     }
+
+    private static float[] renderFloat(short[] samples, int rate, int channels, double tag, AudioProfile profile) throws Exception {
+        MusicAudioProcessor processor = new MusicAudioProcessor(true, profile);
+        androidx.media3.common.audio.AudioProcessor.AudioFormat outFmt = processor.configure(
+                new androidx.media3.common.audio.AudioProcessor.AudioFormat(rate, channels,
+                        androidx.media3.common.C.ENCODING_PCM_16BIT));
+        assertEquals(androidx.media3.common.C.ENCODING_PCM_FLOAT, outFmt.encoding);
+        processor.beginStream(tag);
+        processor.flush();
+        ByteBuffer input = buffer(samples.length * 2);
+        input.asShortBuffer().put(samples);
+        ByteBuffer output = buffer(samples.length * 4);
+        int chunkBytes = 512 * channels * 2;
+        while (input.position() < input.capacity()) {
+            input.limit(Math.min(input.capacity(), input.position() + chunkBytes));
+            processor.queueInput(input);
+            output.put(processor.getOutput());
+        }
+        processor.queueEndOfStream();
+        output.put(processor.getOutput());
+        assertTrue(processor.isEnded());
+        assertEquals(samples.length * 4, output.position());
+        output.flip();
+        float[] result = new float[samples.length];
+        output.asFloatBuffer().get(result);
+        processor.reset();
+        return result;
+    }
+
+    private static double rmsFloat(float[] samples, int from, int to, int channelOffset, int stride) {
+        double sum = 0;
+        int n = 0;
+        for (int i = from + channelOffset; i < to; i += stride) {
+            sum += (double) samples[i] * samples[i];
+            n++;
+        }
+        return Math.sqrt(sum / Math.max(1, n));
+    }
+
+    private static short[] sineFreq(int rate, int frames, double freqHz, double amplitude, boolean leftOnly) {
+        short[] pcm = new short[frames * 2];
+        for (int f = 0; f < frames; f++) {
+            short v = (short) Math.round(amplitude * 32767.0 * Math.sin(2.0 * Math.PI * freqHz * f / rate));
+            pcm[f * 2] = v;
+            pcm[f * 2 + 1] = leftOnly ? 0 : v;
+        }
+        return pcm;
+    }
+
+    @Test public void float32PipelineCalibratesSpotifyLoudnessModesAndMasterOff() throws Exception {
+        int rate = 48000;
+        short[] pcm = sineFreq(rate, rate, 1000, 0.25, false);
+        float[] off = renderFloat(pcm, rate, 2, 6.0, new AudioProfile("off", "puro", null, false, true));
+        float[] normal = renderFloat(pcm, rate, 2, 6.0, new AudioProfile("normal", "puro", null, false, true));
+        float[] loud = renderFloat(pcm, rate, 2, 6.0, new AudioProfile("loud", "puro", null, false, true));
+        float[] quiet = renderFloat(pcm, rate, 2, 6.0, new AudioProfile("quiet", "puro", null, false, true));
+
+        double rmsOff = rmsFloat(off, rate / 2, rate * 2, 0, 2);
+        double rmsNormal = rmsFloat(normal, rate / 2, rate * 2, 0, 2);
+        double rmsLoud = rmsFloat(loud, rate / 2, rate * 2, 0, 2);
+        double rmsQuiet = rmsFloat(quiet, rate / 2, rate * 2, 0, 2);
+
+        // Off preserves original master (+6 dB above -14 LUFS Normal)
+        assertEquals(6.0, 20.0 * Math.log10(rmsOff / rmsNormal), 0.1);
+        // Loud (-11 LUFS) is +3 dB above Normal (-14 LUFS)
+        assertEquals(3.0, 20.0 * Math.log10(rmsLoud / rmsNormal), 0.1);
+        // Normal (-14 LUFS) is +2 dB above Quiet (-16 LUFS)
+        assertEquals(2.0, 20.0 * Math.log10(rmsNormal / rmsQuiet), 0.1);
+    }
+
+    @Test public void tenBandEqShapesFrequencyResponseWithoutClipping() throws Exception {
+        int rate = 48000;
+        double[] bassBoost = new double[]{0, 6.0, 0, 0, 0, 0, 0, 0, 0, 0};
+        AudioProfile eqProfile = new AudioProfile("off", "personalizado", bassBoost, false, true);
+        short[] lowTone = sineFreq(rate, rate, 62.0, 0.35, false);
+        short[] midTone = sineFreq(rate, rate, 1000.0, 0.35, false);
+
+        float[] lowOut = renderFloat(lowTone, rate, 2, Double.NaN, eqProfile);
+        float[] midOut = renderFloat(midTone, rate, 2, Double.NaN, eqProfile);
+
+        double lowRms = rmsFloat(lowOut, rate / 2, rate * 2, 0, 2);
+        double midRms = rmsFloat(midOut, rate / 2, rate * 2, 0, 2);
+        // 62 Hz boosted by +6 dB relative to 1 kHz even with auto-preamp applied
+        assertTrue("Expected ~6 dB relative bass boost, got " + (20 * Math.log10(lowRms / midRms)),
+                20.0 * Math.log10(lowRms / midRms) > 4.5);
+        for (float sample : lowOut) assertTrue("No clipping allowed", Math.abs(sample) <= 1.0f);
+    }
+
+    @Test public void bs2bCrossfeedBlendsLowFrequenciesAndPreservesHighSeparation() throws Exception {
+        int rate = 48000;
+        AudioProfile crossfeedOn = new AudioProfile("off", "puro", null, true, true);
+        AudioProfile crossfeedOff = new AudioProfile("off", "puro", null, false, true);
+
+        short[] lowLeft = sineFreq(rate, rate, 180.0, 0.4, true);
+        short[] highLeft = sineFreq(rate, rate, 6000.0, 0.4, true);
+
+        float[] lowOff = renderFloat(lowLeft, rate, 2, Double.NaN, crossfeedOff);
+        float[] lowOn = renderFloat(lowLeft, rate, 2, Double.NaN, crossfeedOn);
+        float[] highOn = renderFloat(highLeft, rate, 2, Double.NaN, crossfeedOn);
+
+        assertEquals(0.0, rmsFloat(lowOff, rate / 2, rate * 2, 1, 2), 1e-6);
+        double lowBleed = rmsFloat(lowOn, rate / 2, rate * 2, 1, 2) / rmsFloat(lowOn, rate / 2, rate * 2, 0, 2);
+        double highBleed = rmsFloat(highOn, rate / 2, rate * 2, 1, 2) / rmsFloat(highOn, rate / 2, rate * 2, 0, 2);
+        assertTrue("Low frequency should crossfeed ~-11..-8 dB, got " + lowBleed, lowBleed > 0.20 && lowBleed < 0.36);
+        assertTrue("High frequency should remain strongly separated, got " + highBleed, highBleed < lowBleed * 0.35);
+    }
+
+    @Test public void audioProfileJsonMigratesLegacyPresetsAndClampsBands() throws Exception {
+        org.json.JSONObject legacy = new org.json.JSONObject("{\"normalize\":false,\"eq\":\"neutro\"}");
+        AudioProfile p1 = AudioProfile.fromJson(legacy);
+        assertEquals("off", p1.loudnessMode);
+        assertEquals("puro", p1.eqPreset);
+        assertFalse(p1.hasActiveEq());
+
+        org.json.JSONObject custom = new org.json.JSONObject(
+                "{\"loudnessMode\":\"loud\",\"eq\":\"personalizado\",\"eqBands\":[18,-20,3.5],\"crossfeed\":true}");
+        AudioProfile p2 = AudioProfile.fromJson(custom);
+        assertEquals("loud", p2.loudnessMode);
+        assertEquals(9.0, p2.eqBands[0], 1e-6);
+        assertEquals(-9.0, p2.eqBands[1], 1e-6);
+        assertEquals(3.5, p2.eqBands[2], 1e-6);
+        assertTrue(p2.crossfeed);
+        assertEquals(p2, AudioProfile.fromJson(p2.toJson()));
+    }
 }

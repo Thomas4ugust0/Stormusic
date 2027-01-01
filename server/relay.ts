@@ -12,7 +12,7 @@ import { fetchPublicSpotifyPlaylist } from './spotify.ts'
 import { healthStatus, startUpdate } from './admin.ts'
 import { noteCache, requestMetric } from './metrics.ts'
 
-type Resolved = { headers?: Record<string, string>; url: string; duration: number; source: string; mime: string; bitrate: number; expires: number }
+type Resolved = { headers?: Record<string, string>; url: string; duration: number; source: string; mime: string; bitrate: number; codec?: string; sampleRate?: number; loudnessDb?: number | null; expires: number }
 
 const STATIC_PIPED = ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.r4fo.com', 'https://pipedapi.leptons.xyz']
 const STATIC_INV = ['https://inv.nadeko.net', 'https://invidious.nerdvpn.de', 'https://yewtu.be', 'https://invidious.f5.si', 'https://iv.melmac.space']
@@ -161,10 +161,28 @@ export const handler: Connect.NextHandleFunction = async (req, res, next) => {
       const id = u.pathname.slice('/api/resolve/'.length)
       if (!videoId.test(id)) throw new ApiError('invalid_input', 'ID de vídeo inválido.', 400)
       const local = (await library()).tracks.find(t => t.id === id && t.status === 'done' && !t.removed)
-      if (local) return send(res, 200, { url: '/api/audio?id=' + id, duration: local.duration, source: 'Disco do celular', mime: 'audio/mp4', bitrate: 0 })
+      if (local) return send(res, 200, {
+        url: '/api/audio?id=' + id,
+        duration: local.duration,
+        source: 'Disco do celular',
+        mime: local.mime || 'audio/mp4',
+        bitrate: local.bitrate || 0,
+        codec: local.codec || ((local.mime || '').includes('webm') ? 'Opus' : 'AAC'),
+        sampleRate: local.sampleRate || ((local.mime || '').includes('webm') ? 48000 : 44100),
+        loudnessDb: local.loudnessDb ?? null,
+      })
       metric = requestMetric(req, res, id, 'resolve')
       const r = await metric.resolve(() => resolve(id, req.headers['x-stormusic-purpose'] === 'download' ? 'download' : req.headers['x-stormusic-purpose'] === 'prefetch' ? 'prefetch' : 'play'))
-      return send(res, 200, { url: '/api/audio?id=' + id, duration: r.duration, source: r.source, mime: r.mime, bitrate: r.bitrate })
+      return send(res, 200, {
+        url: '/api/audio?id=' + id,
+        duration: r.duration,
+        source: r.source,
+        mime: r.mime,
+        bitrate: r.bitrate,
+        codec: r.codec,
+        sampleRate: r.sampleRate,
+        loudnessDb: r.loudnessDb ?? null,
+      })
     }
     if (u.pathname === '/api/audio') {
       const id = u.searchParams.get('id') ?? ''

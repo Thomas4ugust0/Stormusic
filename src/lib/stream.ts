@@ -199,7 +199,17 @@ export async function testAudioFlow(c: AudioFlowCfg): Promise<string> {
   return `yt-dlp ${h.ytdlp_version}`
 }
 
-export type Resolved = { url: string; source: string; duration?: number; real: boolean; blob?: Blob }
+export type Resolved = {
+  url: string
+  source: string
+  duration?: number
+  real: boolean
+  blob?: Blob
+  codec?: string
+  bitrate?: number
+  sampleRate?: number
+  loudnessDb?: number | null
+}
 const cache = new Map<string, Resolved>() // blob: URLs from AudioFlow stay alive while cached
 const inflight = new Map<string, Promise<Resolved>>()
 

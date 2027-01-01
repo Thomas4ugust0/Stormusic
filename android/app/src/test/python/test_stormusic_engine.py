@@ -135,14 +135,21 @@ class EngineTest(unittest.TestCase):
         self.engine.put_plan({"tracks": [{"id": FIRST}]})
         response = Response(b"opus", 4)
         response.headers.replace_header("Content-Type", "audio/webm")
-        with patch.object(self.engine, "extract", return_value={"url": URL, "ext": "webm", "stormusic_loudness_db": -5.2}), patch(
-                "stormusic_engine.open_audio", return_value=response):
+        with patch.object(self.engine, "extract", return_value={
+            "url": URL, "ext": "webm", "acodec": "opus", "abr": 134.2, "asr": 48000, "stormusic_loudness_db": -5.2
+        }) as extract_mock, patch("stormusic_engine.open_audio", return_value=response):
             self.engine.download(FIRST)
+        fmt_arg = extract_mock.call_args.kwargs["format"]
+        self.assertIn("acodec^=opus", fmt_arg)
+        self.assertIn("format_id!*=drc", fmt_arg)
         engine = Engine(self.path, "qjs")
         with patch.object(engine, "extract", side_effect=AssertionError("offline")):
             source = engine.resolve(FIRST, local_only=True)
             self.assertEqual(Path(source["file"]).read_bytes(), b"opus")
             self.assertEqual(source["loudnessDb"], -5.2)
+            self.assertEqual(source["codec"], "Opus")
+            self.assertEqual(source["bitrate"], 134)
+            self.assertEqual(source["sampleRate"], 48000)
             self.assertEqual(json.loads(engine.completed_downloads_json())[0]["id"], FIRST)
             engine.retire_download(FIRST, 1)
             self.assertFalse(Path(source["file"]).exists())

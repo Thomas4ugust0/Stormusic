@@ -10,7 +10,26 @@ import { ApiError, videoId } from './runtime.ts'
 
 export const MAX_DOWNLOADS = 40
 export type Track = { id: string; title: string; artist: string; album?: string; duration: number }
-export type Entry = Track & { status: 'queued' | 'resolving' | 'downloading' | 'done' | 'failed'; bytes: number; total: number; percent: number; attempts: number; error: string | null; updatedAt: number; addedAt: number; removed?: boolean; outsideSince?: number; cleanupEligible?: boolean; partialKey?: string; partialExpires?: number }
+export type Entry = Track & {
+  status: 'queued' | 'resolving' | 'downloading' | 'done' | 'failed'
+  bytes: number
+  total: number
+  percent: number
+  attempts: number
+  error: string | null
+  updatedAt: number
+  addedAt: number
+  removed?: boolean
+  outsideSince?: number
+  cleanupEligible?: boolean
+  partialKey?: string
+  partialExpires?: number
+  mime?: string
+  codec?: string
+  bitrate?: number
+  sampleRate?: number
+  loudnessDb?: number | null
+}
 export type State = { version: 1; tracks: Entry[]; nextRunAt: number; windowEndAt: number; lastRunAt: number; lastRunStatus: string; running: boolean; currentId: string | null; pauseUntil: number; pauses: number; blocked: number; storageVersion?: number }
 export const directory = () => process.env.RELAY_STATE_DIR || resolve(homedir(), '.stormusic')
 export const audioPath = (id: string, partial = false) => {
@@ -140,7 +159,7 @@ export async function serveDisk(id: string, req: IncomingMessage, res: ServerRes
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= info.size) { res.setHeader('content-range', `bytes */${info.size}`); res.statusCode = 416; res.end(); return true }
     res.statusCode = 206; res.setHeader('content-range', `bytes ${start}-${end}/${info.size}`)
   }
-  res.setHeader('content-type', 'audio/mp4'); res.setHeader('content-length', end - start + 1)
+  res.setHeader('content-type', track.mime || 'audio/mp4'); res.setHeader('content-length', end - start + 1)
   res.setHeader('accept-ranges', 'bytes'); res.setHeader('x-stormusic-source', 'disk'); res.setHeader('cache-control', 'no-store')
   if (req.method === 'HEAD') res.end()
   else { const stream = createReadStream(audioPath(id), { start, end }); stream.on('error', () => res.destroy()); res.once('close', () => stream.destroy()); stream.pipe(res) }

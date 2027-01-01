@@ -1,7 +1,7 @@
 import { initialPlayer, type PlayerState } from './playerMachine.ts'
 import type { Track } from './data.ts'
 import type { PlayerHooks } from './player.ts'
-import type { AudioSettings } from './audioEffects.ts'
+import { normalizeAudioSettings, type AudioQualityInfo, type AudioSettings, type NormalizedAudioSettings } from './audioEffects.ts'
 import { getRepeatDays } from './listeningPolicy.ts'
 
 export type NativeVote = { kind: 'like' | 'dislike' | 'unlike'; track: Track }
@@ -12,14 +12,18 @@ export type NativeSnapshot = {
   playShortcutId?: number
   unplayableIds?: string[]
   history: Record<string, { at: number; startedAt: number; seconds: number; track: Track }>
+  audioQuality?: AudioQualityInfo
+  audioSettings?: NormalizedAudioSettings
   queueVersion?: number
   historyVersion?: number
   feedbackVersion?: number
   unplayableVersion?: number
+  audioSettingsVersion?: number
   tracksChanged?: boolean
   historyChanged?: boolean
   feedbackChanged?: boolean
   unplayableChanged?: boolean
+  audioSettingsChanged?: boolean
 }
 type NativeBridge = {
   postMessage: (value: string) => void
@@ -114,10 +118,14 @@ export class NativePlayer {
   knownHistoryVersion = -1
   knownFeedbackVersion = -1
   knownUnplayableVersion = -1
+  knownAudioSettingsVersion = -1
   cachedTracks: Track[] = []
   cachedHistory: NativeSnapshot['history'] = {}
   cachedFeedback: NativeSnapshot['feedback'] = undefined
   cachedUnplayableIds: string[] = []
+  cachedAudioSettings: NormalizedAudioSettings | undefined = undefined
+  audioSettingsSignature = ''
+  lastQualitySignature = ''
   knownNativeHistoryAt = new Map<string, number>()
   hasDeliveredState = false
   timer: ReturnType<typeof setTimeout> | undefined
@@ -146,6 +154,7 @@ export class NativePlayer {
     if (this.knownHistoryVersion >= 0) requestPayload.knownHistory = this.knownHistoryVersion
     if (this.knownFeedbackVersion >= 0) requestPayload.knownFeedback = this.knownFeedbackVersion
     if (this.knownUnplayableVersion >= 0) requestPayload.knownUnplayable = this.knownUnplayableVersion
+    if (this.knownAudioSettingsVersion >= 0) requestPayload.knownAudioSettings = this.knownAudioSettingsVersion
     try {
       const raw = await nativeRequest(requestPayload)
       if (this.disposed || sequence < this.received || sequence < this.mutation) return
@@ -155,6 +164,7 @@ export class NativePlayer {
       const historyChanged = raw.history !== undefined
       const feedbackChanged = raw.feedback !== undefined
       const unplayableChanged = Array.isArray(raw.unplayableIds)
+      const audioSettingsChanged = raw.audioSettings !== undefined
 
       if (tracksChanged) {
         this.cachedTracks = raw.tracks!
@@ -175,6 +185,16 @@ export class NativePlayer {
       if (unplayableChanged) {
         this.cachedUnplayableIds = raw.unplayableIds!
       }
+      if (audioSettingsChanged) {
+        this.cachedAudioSettings = normalizeAudioSettings(raw.audioSettings)
+        this.audioSettingsSignature = JSON.stringify({
+          loudnessMode: this.cachedAudioSettings.loudnessMode,
+          eq: this.cachedAudioSettings.eq,
+          eqBands: this.cachedAudioSettings.eqBands,
+          crossfeed: this.cachedAudioSettings.crossfeed,
+          truePeakLimiter: this.cachedAudioSettings.truePeakLimiter,
+        })
+      }
       if (typeof raw.queueVersion === 'number') this.knownQueueVersion = raw.queueVersion
       if (typeof raw.historyVersion === 'number') this.knownHistoryVersion = raw.historyVersion
       if (typeof raw.feedbackVersion === 'number') {
@@ -182,6 +202,7 @@ export class NativePlayer {
         this.feedbackRevision = raw.feedbackVersion
       }
       if (typeof raw.unplayableVersion === 'number') this.knownUnplayableVersion = raw.unplayableVersion
+      if (typeof raw.audioSettingsVersion === 'number') this.knownAudioSettingsVersion = raw.audioSettingsVersion
 
       const snapshot: NativeSnapshot = {
         status: raw.status ?? 'paused',
@@ -197,14 +218,18 @@ export class NativePlayer {
         feedback: this.cachedFeedback,
         unplayableIds: this.cachedUnplayableIds,
         history: this.cachedHistory,
+        audioQuality: raw.audioQuality,
+        audioSettings: this.cachedAudioSettings,
         queueVersion: raw.queueVersion,
         historyVersion: raw.historyVersion,
         feedbackVersion: raw.feedbackVersion,
         unplayableVersion: raw.unplayableVersion,
+        audioSettingsVersion: raw.audioSettingsVersion,
         tracksChanged,
         historyChanged,
         feedbackChanged,
         unplayableChanged,
+        audioSettingsChanged,
       }
 
       const prevState = this.state
@@ -240,7 +265,20 @@ export class NativePlayer {
         this.hooks.state(this.state)
       }
       this.onSnapshot(snapshot)
-      if (changed) this.hooks.source({ source: 'Player Android', url: '', duration: snapshot.duration })
+      const qualitySig = snapshot.audioQuality ? JSON.stringify(snapshot.audioQuality) : ''
+      if (changed || (qualitySig && qualitySig !== this.lastQualitySignature)) {
+        this.lastQualitySignature = qualitySig
+        this.hooks.source({
+          source: snapshot.audioQuality?.source || 'Player Android',
+          url: '',
+          duration: snapshot.duration,
+          codec: snapshot.audioQuality?.codec,
+          bitrate: snapshot.audioQuality?.bitrate,
+          sampleRate: snapshot.audioQuality?.sampleRate,
+          loudnessDb: snapshot.audioQuality?.loudnessDb,
+          quality: snapshot.audioQuality,
+        })
+      }
       // Listening history comes from the service, including time while JS was suspended.
       this.hooks.time(snapshot.position, snapshot.duration)
       if (snapshot.error && snapshot.error !== this.lastError) {
@@ -328,6 +366,20 @@ export class NativePlayer {
     if (this.pendingTrack === id) this.pendingTrack = ''
   }
   async prepare(_id: string, _resolve: unknown) { /* Native playlist handles next-track loading. */ }
-  setAudioSettings(_settings: AudioSettings) { /* Web effects are not displayed in native mode. */ }
+  setAudioSettings(settings: AudioSettings) {
+    const normalized = normalizeAudioSettings(settings)
+    const payload = {
+      loudnessMode: normalized.loudnessMode,
+      eq: normalized.eq,
+      eqBands: normalized.eqBands,
+      crossfeed: normalized.crossfeed,
+      truePeakLimiter: normalized.truePeakLimiter,
+    }
+    const signature = JSON.stringify(payload)
+    if (signature === this.audioSettingsSignature) return
+    this.audioSettingsSignature = signature
+    this.cachedAudioSettings = normalized
+    void this.command({ type: 'audioSettings', settings: payload })
+  }
   destroy() { this.disposed = true; clearTimeout(this.timer); document.removeEventListener('visibilitychange', this.visibility) }
 }

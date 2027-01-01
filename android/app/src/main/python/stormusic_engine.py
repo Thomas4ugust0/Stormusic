@@ -139,6 +139,29 @@ DEAD_TITLE_RE = re.compile(r"^\[(deleted|private) video\]$", re.I)
 RESOLVE_BUDGET_PLAY_SEC = 10.0
 RESOLVE_BUDGET_DOWNLOAD_SEC = 14.0
 RESOLVE_BUDGET_PREFETCH_SEC = 5.0
+AUDIO_FORMAT_SELECTOR = (
+    "bestaudio[protocol=https][acodec^=opus][format_id!*=drc][format_note!*=DRC]/"
+    "bestaudio[protocol=https][ext=webm][format_id!*=drc][format_note!*=DRC]/"
+    "bestaudio[protocol=https][ext=m4a][format_id!*=drc][format_note!*=DRC]/"
+    "bestaudio[protocol=https][ext~='^(webm|m4a)$']/"
+    "bestaudio[protocol=https]/"
+    "bestaudio[vcodec=none][protocol^=http]"
+)
+
+
+def audio_codec_label(acodec, ext=""):
+    raw = str(acodec or "").lower()
+    if "opus" in raw:
+        return "Opus"
+    if "mp4a" in raw or "aac" in raw:
+        return "AAC"
+    if "vorbis" in raw:
+        return "Vorbis"
+    if "flac" in raw:
+        return "FLAC"
+    if str(ext or "").lower() == "webm":
+        return "Opus"
+    return "AAC"
 
 
 class EngineError(Exception):
@@ -1097,7 +1120,12 @@ class Engine:
             track = self.tracks.get(ident, {})
             target = self.audio_path(ident)
             if track.get("status") == "done" and target.is_file() and target.stat().st_size > 0:
-                return dict(file=str(target), duration=track["duration"], loudnessDb=track.get("loudnessDb"), source="Baixada no Android")
+                ext = track.get("ext") or target.suffix.lstrip(".")
+                codec = track.get("codec") or audio_codec_label("", ext)
+                sample_rate = track.get("sampleRate") or (48000 if codec == "Opus" else 44100)
+                bitrate = track.get("bitrate") or 0
+                return dict(file=str(target), duration=track["duration"], loudnessDb=track.get("loudnessDb"),
+                            codec=codec, bitrate=bitrate, sampleRate=sample_rate, source="Baixada no Android")
             if local_only:
                 raise EngineError("Faixa não baixada.", 404)
             if refresh:
@@ -1184,7 +1212,7 @@ class Engine:
         else:
             options = {}
         info = self.extract("https://www.youtube.com/watch?v=" + ident, extractor="Youtube",
-                            noplaylist=True, format="bestaudio[protocol=https][ext~='^(m4a|webm)$']/bestaudio[protocol=https]/bestaudio[vcodec=none][protocol^=http]", **options)
+                            noplaylist=True, format=AUDIO_FORMAT_SELECTOR, **options)
         if info.get("is_live") or info.get("was_live") or info.get("live_status") in ("is_live", "is_upcoming", "was_live", "post_live"):
             raise TrackUnavailable("Transmissões ao vivo não são suportadas.")
         if is_audience_info(info):
@@ -1199,8 +1227,14 @@ class Engine:
             raw_artist,
             info.get("channel") or info.get("uploader") or "",
         )
-        return dict(url=url, ext="webm" if info.get("ext") == "webm" else "m4a",
+        ext = "webm" if info.get("ext") == "webm" else "m4a"
+        codec = audio_codec_label(info.get("acodec"), ext)
+        bitrate = round(positive_number(info.get("abr") or info.get("tbr")))
+        sample_rate = int(positive_number(info.get("asr"))) or (48000 if codec == "Opus" else 44100)
+        drc = "drc" in str(info.get("format_id") or "").lower() or "DRC" in str(info.get("format_note") or "")
+        return dict(url=url, ext=ext,
                     client="visionos" if fast else (client or "default"),
+                    codec=codec, bitrate=bitrate, sampleRate=sample_rate, drc=drc,
                     loudnessDb=source_loudness(info.get("stormusic_loudness_db")), duration=positive_number(info.get("duration")), source="Motor Android",
                     artist=resolved_artist or None, title=resolved_title or None,
                     headers=dict(info.get("http_headers", {})), expires=(int(expires) if expires.isdecimal() else time.time() + 600) - 60)
@@ -1767,7 +1801,10 @@ class Engine:
                             del self.tracks[victim["id"]]
                         os.replace(partial, self.directory / (ident + "." + source["ext"]))
                         completed = True
-                        track.update(status="done", ext=source["ext"], loudnessDb=source["loudnessDb"], bytes=count, total=count, percent=100, updatedAt=milliseconds(),
+                        track.update(status="done", ext=source["ext"], loudnessDb=source["loudnessDb"],
+                                     codec=source.get("codec"), bitrate=source.get("bitrate", 0),
+                                     sampleRate=source.get("sampleRate", 0),
+                                     bytes=count, total=count, percent=100, updatedAt=milliseconds(),
                                      duration=source["duration"] or track["duration"])
                         self.save()
                     return
@@ -1887,7 +1924,7 @@ class Engine:
             return 204, None
         if method == "GET" and url.path.startswith("/api/resolve/"):
             source = self.resolve(url.path.removeprefix("/api/resolve/"))
-            out = {key: source[key] for key in ("source", "duration") if key in source}
+            out = {key: source[key] for key in ("source", "duration", "codec", "bitrate", "sampleRate", "loudnessDb") if key in source and source[key] is not None}
             if source.get("artist"):
                 out["artist"] = source["artist"]
             if source.get("title"):
