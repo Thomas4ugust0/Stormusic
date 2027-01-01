@@ -159,9 +159,15 @@ export function hasActiveEqBands(bands: readonly number[]): boolean {
 }
 
 export function eqAutoPreampDb(bands: readonly number[]): number {
-  let maxBoost = 0
-  for (const value of bands) if (value > maxBoost) maxBoost = value
-  return maxBoost > 0.1 ? -Math.min(EQ_MAX_DB, maxBoost * 0.75) : 0
+  let maxComposite = 0
+  for (let i = 0; i < bands.length; i++) {
+    const left = i > 0 && bands[i - 1] > 0 ? bands[i - 1] * 0.45 : 0
+    const right = i + 1 < bands.length && bands[i + 1] > 0 ? bands[i + 1] * 0.45 : 0
+    const center = Math.max(0, bands[i])
+    const combined = center + left + right
+    if (combined > maxComposite) maxComposite = combined
+  }
+  return maxComposite > 0.1 ? -Math.min(EQ_MAX_DB, maxComposite) : 0
 }
 
 export function loudnessOffsetDb(mode: LoudnessMode): number {

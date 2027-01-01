@@ -41,7 +41,7 @@ test('normalizeAudioSettings migrates legacy presets, syncs loudnessMode and cla
   assert.equal(custom.eqBands[3], 0)
   assert.equal(custom.eqBands[4], 4.5)
   assert.equal(custom.crossfeed, true)
-  assert.equal(eqAutoPreampDb(custom.eqBands), -6.75)
+  assert.equal(eqAutoPreampDb(custom.eqBands), -9)
 })
 
 test('formatAudioQualityBadge formats codec, kbps, sample rate and float output cleanly', () => {

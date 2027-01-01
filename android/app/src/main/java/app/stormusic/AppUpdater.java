@@ -32,12 +32,14 @@ import java.util.regex.Pattern;
 final class AppUpdater {
     private static final String REPO = "Thomas4ugust0/Stormusic";
     private static final String MANIFEST_TEMPLATE = "https://github.com/" + REPO + "/releases/download/channel-%s/manifest.json";
+    private static final String RELEASE_TAG_API_TEMPLATE = "https://api.github.com/repos/" + REPO + "/releases/tags/channel-%s";
     private static final String RELEASES_API = "https://api.github.com/repos/" + REPO + "/releases?per_page=10";
     private static final String RELEASES_PAGE = "https://github.com/" + REPO + "/releases";
     private static final int MAX_APK_BYTES = 200 * 1024 * 1024;
     private static final int MAX_JSON_BYTES = 512 * 1024;
     private static final Set<String> ALLOWED_HOSTS = new HashSet<>(Arrays.asList(
         "github.com",
+        "api.github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "github-releases.githubusercontent.com"
@@ -72,31 +74,42 @@ final class AppUpdater {
                 String path = uri.getPath();
                 return path != null && path.startsWith("/" + REPO + "/");
             }
+            if ("api.github.com".equals(lower)) {
+                String path = uri.getPath();
+                return path != null && path.startsWith("/repos/" + REPO + "/");
+            }
             return true;
         } catch (Exception ignored) {
             return false;
         }
     }
 
+    static String baseVersion(String raw) {
+        if (raw == null) return "";
+        return raw.trim().replaceFirst("-beta(?:\\.[A-Za-z0-9._-]+)?$", "");
+    }
+
     static String evaluateStatus(int installedCode, String installedChannel, String targetChannel,
             int remoteCode, String installedVersion, String remoteVersion) {
         String installedCh = normalizeChannel(installedChannel);
         String targetCh = normalizeChannel(targetChannel);
-        if (remoteCode > 0) {
+        if (remoteCode > 0 && installedCode > 0) {
             if (remoteCode > installedCode) return "available";
             if (remoteCode == installedCode) {
                 if (!targetCh.equals(installedCh)) return "available";
-                if (remoteVersion != null && !remoteVersion.isEmpty() && !remoteVersion.equals(installedVersion)) {
-                    return "available";
-                }
+                // Same versionCode on the same channel means this exact build is already installed
+                // (beta manifests append -beta.<sha> while BuildConfig.VERSION_NAME is the base semver).
                 return "up_to_date";
             }
             if ("stable".equals(targetCh) && "beta".equals(installedCh)) return "downgrade_pending";
             return "up_to_date";
         }
-        if (remoteVersion != null && !remoteVersion.isEmpty() && !remoteVersion.equals(installedVersion)) {
+        String instBase = baseVersion(installedVersion);
+        String remBase = baseVersion(remoteVersion);
+        if (!remBase.isEmpty() && !remBase.equals(instBase)) {
             return "available";
         }
+        if (!targetCh.equals(installedCh)) return "available";
         return "up_to_date";
     }
 
@@ -179,6 +192,10 @@ final class AppUpdater {
     static JSONObject check(String rawChannel) throws Exception {
         String channel = normalizeChannel(rawChannel);
         JSONObject remote = fetchManifest(channel);
+        JSONObject apiRemote = fetchChannelReleaseFromApi(channel);
+        if (apiRemote != null && (remote == null || apiRemote.optInt("versionCode", 0) > remote.optInt("versionCode", 0))) {
+            remote = apiRemote;
+        }
         if (remote == null) {
             remote = fetchFromReleasesApi(channel);
         }
@@ -201,14 +218,30 @@ final class AppUpdater {
             BuildConfig.VERSION_NAME,
             remote.optString("version", "")
         );
+        if ("up_to_date".equals(status)) {
+            synchronized (LOCK) {
+                if (!"downloading".equals(state) && !"verifying".equals(state)) {
+                    state = "idle";
+                    percent = 0;
+                    bytes = 0;
+                    total = 0;
+                    message = "";
+                }
+            }
+        }
         out.put("status", status);
         out.put("remote", remote);
         return out;
     }
 
+    private static String withCacheBust(String url) {
+        String sep = url.contains("?") ? "&" : "?";
+        return url + sep + "t=" + System.currentTimeMillis();
+    }
+
     private static JSONObject fetchManifest(String channel) {
         try {
-            String raw = httpGetString(String.format(Locale.ROOT, MANIFEST_TEMPLATE, channel), false);
+            String raw = httpGetString(withCacheBust(String.format(Locale.ROOT, MANIFEST_TEMPLATE, channel)), false);
             if (raw == null) return null;
             JSONObject json = new JSONObject(raw);
             String apkUrl = json.optString("apkUrl", "");
@@ -221,8 +254,53 @@ final class AppUpdater {
         }
     }
 
+    /** Queries the uncached GitHub tag API directly so brand-new releases appear immediately even if CDN caches manifest.json. */
+    private static JSONObject fetchChannelReleaseFromApi(String channel) {
+        try {
+            String raw = httpGetString(withCacheBust(String.format(Locale.ROOT, RELEASE_TAG_API_TEMPLATE, channel)), true);
+            if (raw == null) return null;
+            JSONObject rel = new JSONObject(raw);
+            if (rel.optBoolean("draft")) return null;
+            JSONArray assets = rel.optJSONArray("assets");
+            String manifestApiUrl = "";
+            String apkUrl = "";
+            long apkSize = 0;
+            if (assets != null) {
+                for (int i = 0; i < assets.length(); i++) {
+                    JSONObject asset = assets.optJSONObject(i);
+                    if (asset == null) continue;
+                    String name = asset.optString("name", "").toLowerCase(Locale.ROOT);
+                    if ("manifest.json".equals(name)) {
+                        manifestApiUrl = asset.optString("browser_download_url", "");
+                    } else if (name.endsWith(".apk") && apkUrl.isEmpty()) {
+                        apkUrl = asset.optString("browser_download_url", "");
+                        apkSize = asset.optLong("size", 0);
+                    }
+                }
+            }
+            JSONObject fromRelease = apkUrl.isEmpty() ? null : buildRemoteFromRelease(rel, channel, apkUrl, apkSize);
+            if (!manifestApiUrl.isEmpty() && isAllowedUrl(manifestApiUrl)) {
+                String updatedAt = rel.optString("published_at", String.valueOf(System.currentTimeMillis()));
+                String manifestRaw = httpGetString(manifestApiUrl + "?t=" + System.currentTimeMillis() + "&v=" + Uri.encode(updatedAt), false);
+                if (manifestRaw != null) {
+                    JSONObject parsed = new JSONObject(manifestRaw);
+                    if (isAllowedUrl(parsed.optString("apkUrl", ""))) {
+                        if (!parsed.has("releaseUrl")) parsed.put("releaseUrl", RELEASES_PAGE);
+                        if (!parsed.has("notes")) parsed.put("notes", new JSONArray());
+                        if (fromRelease == null || parsed.optInt("versionCode", 0) >= fromRelease.optInt("versionCode", 0)) {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+            return fromRelease;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static JSONObject fetchFromReleasesApi(String channel) throws Exception {
-        String raw = httpGetString(RELEASES_API, true);
+        String raw = httpGetString(withCacheBust(RELEASES_API), true);
         if (raw == null) return null;
         return parseGitHubRelease(new JSONArray(raw), channel);
     }
@@ -255,9 +333,12 @@ final class AppUpdater {
         for (int hops = 0; hops < 5; hops++) {
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
             conn.setConnectTimeout(12000);
             conn.setReadTimeout(30000);
             conn.setRequestProperty("User-Agent", "Stormusic-Android/" + BuildConfig.VERSION_NAME);
+            conn.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");
+            conn.setRequestProperty("Pragma", "no-cache");
             if (githubApi) conn.setRequestProperty("Accept", "application/vnd.github+json");
             int code = conn.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
@@ -302,11 +383,12 @@ final class AppUpdater {
         File dir = new File(appContext.getCacheDir(), "updates");
         File apkFile = new File(dir, "stormusic-update.apk");
 
+        String cacheKey = apkUrl + "|" + expectedSha + "|" + version;
         synchronized (LOCK) {
             if ("downloading".equals(state) || "verifying".equals(state)) {
                 return status(appContext);
             }
-            if (apkUrl.equals(downloadedUrl) && apkFile.isFile() && apkFile.length() > 0) {
+            if (!expectedSha.isEmpty() && cacheKey.equals(downloadedUrl) && apkFile.isFile() && apkFile.length() > 0) {
                 launchInstallerLocked(appContext, apkFile);
                 return status(appContext);
             }
@@ -319,11 +401,11 @@ final class AppUpdater {
             targetVersion = version;
         }
 
-        EXECUTOR.execute(() -> downloadAndInstall(appContext, apkUrl, expectedSha, apkFile));
+        EXECUTOR.execute(() -> downloadAndInstall(appContext, apkUrl, expectedSha, cacheKey, apkFile));
         return status(appContext);
     }
 
-    private static void downloadAndInstall(Context context, String apkUrl, String expectedSha, File apkFile) {
+    private static void downloadAndInstall(Context context, String apkUrl, String expectedSha, String cacheKey, File apkFile) {
         File dir = apkFile.getParentFile();
         File partFile = new File(dir, "stormusic-update.apk.part");
         try {
@@ -331,7 +413,7 @@ final class AppUpdater {
                 throw new IOException("Não foi possível preparar a pasta de atualização.");
             }
             if (partFile.exists()) partFile.delete();
-            HttpURLConnection conn = openFollowed(apkUrl, false);
+            HttpURLConnection conn = openFollowed(withCacheBust(apkUrl), false);
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             try {
                 int code = conn.getResponseCode();
@@ -392,7 +474,7 @@ final class AppUpdater {
             }
 
             synchronized (LOCK) {
-                downloadedUrl = apkUrl;
+                downloadedUrl = cacheKey;
                 launchInstallerLocked(context, apkFile);
             }
         } catch (Exception failure) {

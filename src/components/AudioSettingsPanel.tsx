@@ -144,8 +144,9 @@ function AudioInfoModal({ onClose }: { onClose: () => void }) {
     const dx = t.clientX - start.x
     const dy = t.clientY - start.y
     if (!start.locked) {
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return
-      start.locked = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y'
+      if (Math.abs(dx) < 12 && Math.abs(dy) < 10) return
+      // Strongly favor native vertical scrolling unless the gesture is clearly horizontal.
+      start.locked = Math.abs(dx) > Math.abs(dy) * 1.4 ? 'x' : 'y'
     }
     if (start.locked === 'x') {
       const resisted = (slide === 0 && dx > 0) || (slide === total - 1 && dx < 0) ? dx * 0.25 : dx
@@ -214,15 +215,15 @@ function AudioInfoModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
-        {/* Swipeable 3-slide track */}
+        {/* Swipeable 3-slide track with explicit mobile-scrollable panel height */}
         <div
-          className="overflow-hidden flex-1 min-h-0"
+          className="overflow-x-hidden"
           onTouchStart={onTouchStart}
           onTouchMove={onTouchMove}
           onTouchEnd={onTouchEnd}
         >
           <div
-            className="flex h-full"
+            className="flex items-start"
             style={{
               transform: `translate3d(calc(-${slide * 100}% + ${dragX}px), 0, 0)`,
               transition: dragX === 0 ? 'transform 320ms cubic-bezier(0.16, 1, 0.3, 1)' : 'none',
@@ -233,7 +234,8 @@ function AudioInfoModal({ onClose }: { onClose: () => void }) {
                 key={section.id}
                 role="tabpanel"
                 aria-label={section.title}
-                className="w-full shrink-0 overflow-y-auto px-5 pb-4 space-y-3"
+                style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+                className="w-full shrink-0 max-h-[54dvh] overflow-y-auto overscroll-y-contain px-5 pb-4 space-y-3"
               >
                 <div>
                   <h3 className="text-[15px] font-semibold text-white">{section.title}</h3>

@@ -128,6 +128,7 @@ final class AudioProfile {
     double ceilingDb() {
         switch (loudnessMode) {
             case LOUDNESS_OFF: return -0.3;
+            case LOUDNESS_LOUD: return -1.2;
             case LOUDNESS_QUIET: return -2.0;
             default: return -1.0;
         }
@@ -140,14 +141,21 @@ final class AudioProfile {
         return false;
     }
 
-    /** Automatic negative preamp when bands are boosted so EQ preserves clean headroom. */
+    /**
+     * Automatic negative preamp accounting for overlapping adjacent EQ bands so boosted
+     * bass/treble presets never drive the limiter into heavy pumping or crackles.
+     */
     double eqAutoPreampDb() {
-        double maxBoost = 0.0;
-        for (double gain : eqBands) {
-            if (gain > maxBoost) maxBoost = gain;
+        double maxComposite = 0.0;
+        for (int i = 0; i < eqBands.length; i++) {
+            double left = i > 0 && eqBands[i - 1] > 0 ? eqBands[i - 1] * 0.45 : 0.0;
+            double right = i + 1 < eqBands.length && eqBands[i + 1] > 0 ? eqBands[i + 1] * 0.45 : 0.0;
+            double center = Math.max(0.0, eqBands[i]);
+            double combined = center + left + right;
+            if (combined > maxComposite) maxComposite = combined;
         }
-        if (maxBoost <= 0.1) return 0.0;
-        return -Math.min(MAX_BAND_DB, maxBoost * 0.75);
+        if (maxComposite <= 0.1) return 0.0;
+        return -Math.min(MAX_BAND_DB, maxComposite);
     }
 
     static AudioProfile fromJson(JSONObject obj) {

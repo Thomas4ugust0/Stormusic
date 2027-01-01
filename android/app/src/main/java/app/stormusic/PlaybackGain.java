@@ -19,6 +19,7 @@ final class PlaybackGain {
     private final int channels;
     private final double sourceLoudnessDb;
     private final double release;
+    private final double[] smoothRamp;
     private final BiquadBand[] eqBands;
     private final double crossfeedAlpha;
     private double crossfeedLowL;
@@ -28,6 +29,9 @@ final class PlaybackGain {
     private double sourceGain;
     private TrackLoudness meter;
     private double ceiling;
+    private double softKneeThreshold;
+    private double softKneeCeiling;
+    private boolean softKneeActive;
     private double eqPreampGain = 1.0;
     private boolean eqActive;
     private boolean crossfeedActive;
@@ -47,7 +51,12 @@ final class PlaybackGain {
         this.channels = channels;
         this.sourceLoudnessDb = sourceLoudnessDb;
         int frames = Math.max(TAPS, Math.round(rate / 100f));
-        release = -Math.expm1(-frames / (0.20 * rate));
+        release = -Math.expm1(-frames / (0.30 * rate));
+        smoothRamp = new double[frames];
+        for (int f = 0; f < frames; f++) {
+            // Cosine S-curve has zero derivative at both block boundaries, eliminating 100 Hz gain-step crackles.
+            smoothRamp[f] = 0.5 - 0.5 * Math.cos(Math.PI * f / frames);
+        }
         older = new Block(frames * channels);
         pending = new Block(frames * channels);
         incoming = new Block(frames * channels);
@@ -70,6 +79,10 @@ final class PlaybackGain {
         this.loudnessOff = AudioProfile.LOUDNESS_OFF.equals(next.loudnessMode);
         this.ceiling = Math.pow(10.0, next.ceilingDb() / 20.0);
         this.limiterActive = next.truePeakLimiter;
+        this.softKneeActive = next.truePeakLimiter && AudioProfile.LOUDNESS_LOUD.equals(next.loudnessMode);
+        // In Loud (-11 LUFS) mode, round micro-peaks smoothly above -2.85 dBFS up to -0.8 dBTP (zero hard-clip crackles).
+        this.softKneeThreshold = 0.72;
+        this.softKneeCeiling = Math.pow(10.0, -0.8 / 20.0);
         this.crossfeedActive = next.crossfeed && channels == 2;
         this.eqActive = next.hasActiveEq();
         this.eqPreampGain = eqActive ? TrackLoudness.linearGain(next.eqAutoPreampDb()) : 1.0;
@@ -207,28 +220,34 @@ final class PlaybackGain {
             double start = Double.isNaN(lastGain) ? older.gain : Math.min(lastGain, older.gain);
             double end = Math.min(older.gain, pending.count == 0 ? older.gain : pending.gain);
             if (end > start) end = start + (end - start) * release;
-            double step = (end - start) * channels / older.count;
-            double gain = start;
+            double delta = end - start;
+            int frames = older.count / channels;
+            boolean useTable = frames == smoothRamp.length;
             int index = 0;
             if (floatOutput) {
-                while (index < older.count) {
+                for (int f = 0; f < frames; f++) {
+                    double t = useTable ? smoothRamp[f] : (0.5 - 0.5 * Math.cos(Math.PI * f / Math.max(1, frames)));
+                    double gain = start + delta * t;
                     for (int ch = 0; ch < channels; ch++) {
                         double out = older.samples[index++] * gain;
+                        if (softKneeActive) out = softKnee(out);
                         if (out > 1.0) out = 1.0;
                         else if (out < -1.0) out = -1.0;
                         output.putFloat((float) out);
                     }
-                    gain += step;
                 }
             } else {
-                while (index < older.count) {
+                for (int f = 0; f < frames; f++) {
+                    double t = useTable ? smoothRamp[f] : (0.5 - 0.5 * Math.cos(Math.PI * f / Math.max(1, frames)));
+                    double gain = start + delta * t;
                     for (int ch = 0; ch < channels; ch++) {
-                        long rounded = Math.round(older.samples[index++] * gain * 32768.0);
+                        double out = older.samples[index++] * gain;
+                        if (softKneeActive) out = softKnee(out);
+                        long rounded = Math.round(out * 32768.0);
                         if (rounded > 32767) rounded = 32767;
                         else if (rounded < -32768) rounded = -32768;
                         output.putShort((short) rounded);
                     }
-                    gain += step;
                 }
             }
             // A silent block can reach the next gain inaudibly, even after a long silent intro.
@@ -240,6 +259,15 @@ final class PlaybackGain {
         incoming = reuse;
         incoming.count = 0;
         incoming.peak = 0;
+    }
+
+    /** C2-continuous tanh soft-knee shaper: bit-transparent below threshold, smoothly rounds peaks below ceiling. */
+    private double softKnee(double x) {
+        double abs = Math.abs(x);
+        if (abs <= softKneeThreshold) return x;
+        double span = softKneeCeiling - softKneeThreshold;
+        double shaped = softKneeThreshold + span * Math.tanh((abs - softKneeThreshold) / span);
+        return x >= 0 ? shaped : -shaped;
     }
 
     private double reconstructedPeak() {

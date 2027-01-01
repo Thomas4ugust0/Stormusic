@@ -378,7 +378,8 @@ export function AndroidUpdates({
           <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Atualizações do Android</h2>
           {health?.app_version && (
             <p className="mt-1 text-[13px] tabular-nums text-white/65">
-              Stormusic {health.app_version} • {channelLabel(installedChannel)}
+              Stormusic {health.app_version}
+              {health.app_version_code ? ` (${health.app_version_code})` : ''} • {channelLabel(installedChannel)}
               {health.ytdlp_version ? ` • yt-dlp ${health.ytdlp_version}` : ''}
             </p>
           )}

@@ -21,6 +21,8 @@ public final class AppUpdaterTest {
         assertEquals("available", AppUpdater.evaluateStatus(10, "stable", "stable", 11, "1.3.0", "1.4.0"));
         assertEquals("up_to_date", AppUpdater.evaluateStatus(10, "stable", "stable", 10, "1.3.0", "1.3.0"));
         assertEquals("available", AppUpdater.evaluateStatus(10, "stable", "beta", 11, "1.3.0", "1.4.0-beta.1"));
+        assertEquals("up_to_date", AppUpdater.evaluateStatus(27, "beta", "beta", 27, "1.5.0", "1.5.0-beta.2faa9ee"));
+        assertEquals("available", AppUpdater.evaluateStatus(27, "beta", "beta", 28, "1.5.0", "1.5.0-beta.abc1234"));
         assertEquals("available", AppUpdater.evaluateStatus(10, "beta", "stable", 10, "1.3.0-beta.1", "1.3.0"));
         assertEquals("available", AppUpdater.evaluateStatus(11, "beta", "stable", 12, "1.4.0-beta.1", "1.4.0"));
         assertEquals("downgrade_pending", AppUpdater.evaluateStatus(11, "beta", "stable", 10, "1.4.0-beta.1", "1.3.0"));

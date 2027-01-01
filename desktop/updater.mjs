@@ -55,10 +55,11 @@ export function evaluateDesktopStatus({ installedCode, installedChannel, targetC
   if (curCh !== wantCh) return 'available'
   if (remoteCode > 0 && installedCode > 0) {
     if (remoteCode > installedCode) return 'available'
-    if (remoteCode === installedCode && remoteVersion && remoteVersion !== installedVersion) return 'available'
+    // Same versionCode on the same channel means this build is already installed (ignoring -beta.<sha> suffix).
     return 'up_to_date'
   }
-  if (remoteVersion && remoteVersion !== installedVersion) return 'available'
+  const base = (v) => String(v || '').trim().replace(/-beta(?:\.[A-Za-z0-9._-]+)?$/, '')
+  if (remoteVersion && base(remoteVersion) !== base(installedVersion)) return 'available'
   return 'up_to_date'
 }
 
@@ -106,7 +107,12 @@ async function fetchFollow(startUrl, headers, fetchImpl = fetch) {
   for (let hop = 0; hop < 5; hop++) {
     const response = await fetchImpl(current, {
       redirect: 'manual',
-      headers,
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache, no-store, max-age=0',
+        Pragma: 'no-cache',
+        ...headers,
+      },
       signal: AbortSignal.timeout(25000),
     })
     if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -145,9 +151,10 @@ export function createDesktopUpdater({
 
   async function check(rawChannel) {
     const channel = normalizeChannel(rawChannel)
+    const bust = Date.now()
     let remote = null
     try {
-      const res = await fetchFollow(MANIFEST_URL(channel), { 'User-Agent': ua }, fetchImpl)
+      const res = await fetchFollow(`${MANIFEST_URL(channel)}?t=${bust}`, { 'User-Agent': ua }, fetchImpl)
       if (res.ok) {
         const parsed = await res.json()
         const downloadUrl = parsed.exeUrl || parsed.apkUrl || ''
@@ -170,7 +177,7 @@ export function createDesktopUpdater({
     } catch { /* fall back to GitHub Releases API */ }
 
     if (!remote) {
-      const res = await fetchFollow(RELEASES_API, { 'User-Agent': ua, Accept: 'application/vnd.github+json' }, fetchImpl)
+      const res = await fetchFollow(`${RELEASES_API}&t=${bust}`, { 'User-Agent': ua, Accept: 'application/vnd.github+json' }, fetchImpl)
       if (res.ok) remote = parseGitHubRelease(await res.json(), channel)
       else if (res.status !== 404) throw new Error(`Falha ao consultar GitHub (HTTP ${res.status}).`)
     }

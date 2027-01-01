@@ -20,6 +20,8 @@ test('desktop updater allowlist, status transitions (including beta opt-out), an
 
   assert.equal(evaluateDesktopStatus({ installedCode: 11, installedChannel: 'stable', targetChannel: 'stable', remoteCode: 12, installedVersion: '1.3.1', remoteVersion: '1.3.2' }), 'available')
   assert.equal(evaluateDesktopStatus({ installedCode: 12, installedChannel: 'stable', targetChannel: 'stable', remoteCode: 12, installedVersion: '1.3.2', remoteVersion: '1.3.2' }), 'up_to_date')
+  assert.equal(evaluateDesktopStatus({ installedCode: 27, installedChannel: 'beta', targetChannel: 'beta', remoteCode: 27, installedVersion: '1.5.0', remoteVersion: '1.5.0-beta.2faa9ee' }), 'up_to_date')
+  assert.equal(evaluateDesktopStatus({ installedCode: 27, installedChannel: 'beta', targetChannel: 'beta', remoteCode: 28, installedVersion: '1.5.0', remoteVersion: '1.5.0-beta.abc1234' }), 'available')
   assert.equal(evaluateDesktopStatus({ installedCode: 12, installedChannel: 'beta', targetChannel: 'stable', remoteCode: 11, installedVersion: '1.4.0-beta', remoteVersion: '1.3.1' }), 'available')
   assert.deepEqual(parseNotes('# Título\n- Nota 1\n• Nota 2\nSHA256: 123'), ['Nota 1', 'Nota 2'])
 })
@@ -39,7 +41,8 @@ test('desktop updater checks channel manifest and downloads SHA-256 verified PE 
     platform: 'linux',
     onReveal: p => { revealed = p },
     fetchImpl: async (url) => {
-      if (String(url).endsWith('desktop-manifest.json')) {
+      if (String(url).includes('desktop-manifest.json')) {
+        assert.match(String(url), /\?t=\d+/)
         return new Response(JSON.stringify({
           channel: 'stable',
           version: '1.3.2',

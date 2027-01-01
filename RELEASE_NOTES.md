@@ -1,10 +1,10 @@
 # Notas da versão — Stormusic
 
-## [1.5.0] — Som mais nítido, volume equilibrado e guia de áudio
+## [1.5.0] — Som mais nítido, volume equilibrado e atualizador instantâneo
 - **Qualidade máxima de áudio automática:** prioridade para o melhor stream de áudio disponível no Android e no Windows, sem compressão artificial de dinâmica e com processamento interno 64-bit / saída 32-bit Float no Android.
-- **Volume no padrão Spotify:** seletor deslizante em ordem intuitiva (**Original**, **Suave**, **Normal** e **Alto**), acabando com o som baixo e abafado nas faixas do Android.
-- **Estilos de som com visual do Stormusic e guia interativo:** novo seletor estilizado (*Natural*, *Estúdio*, *Mais graves*, *Mais voz*, *Mais brilho*, *Acústico*, *Carro* e *Personalizado*), opção **Som aberto nos fones** sem coloração tonal em vozes/graves centrais e botão **ⓘ** com modal deslizável em 3 telas explicando cada ajuste em linguagem simples.
-- **Interface limpa na Biblioteca e no Player:** removidos termos técnicos e excesso visual, mantendo o player e as configurações diretos e fáceis de usar.
+- **Modo Alto limpo e sem estalos:** limitador com rampa cossenoidal suave, soft-knee progressivo e auto-preamp que considera bandas vizinhas do equalizador — eliminando estalos sutis em trechos fortes no modo **Alto** e em perfis com graves reforçados.
+- **Volume no padrão Spotify e guia interativo:** seletor deslizante em ordem intuitiva (**Original**, **Suave**, **Normal** e **Alto**), seletor estilizado de **Estilo de som**, opção **Som aberto nos fones** sem coloração tonal e modal **ⓘ** com 3 telas roláveis no celular.
+- **Atualizador sem cache e detecção exata da versão instalada:** verificação em tempo real no GitHub sem atraso de cache, fim do aviso falso de atualização quando a build atual já está instalada e exibição do número da build na Biblioteca.
 
 ## [1.4.10] — Transferência de perfil confiável, rollback limpo e contagem offline corrigida
 - **Geração de código sempre confiável:** corrigido o erro `"Perfil, curtidas ou histórico inválidos"` ao gerar o código de transferência — entradas antigas ou incompletas de metadados (`sub` ausente, duração nula, gêneros legados ou IDs malformados) agora são saneadas automaticamente na exportação sem perder seus dados.

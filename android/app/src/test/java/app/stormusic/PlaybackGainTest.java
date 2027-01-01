@@ -249,6 +249,31 @@ public class PlaybackGainTest {
         assertEquals(1.0, rmsFloat(monoOn, rate / 2, rate * 2, 0, 2) / rmsFloat(monoOff, rate / 2, rate * 2, 0, 2), 1e-4);
     }
 
+    @Test public void loudModeWithBassBoostLimitsSmoothlyWithoutHardClippingOrClicks() throws Exception {
+        int rate = 48000;
+        AudioProfile loudBass = new AudioProfile("loud", "graves", null, false, true);
+        // Loud full-scale 60 Hz bass burst + 1 kHz signal pushed by Loud (+3 dB) + Bass EQ
+        short[] pcm = new short[rate * 2];
+        for (int f = 0; f < rate; f++) {
+            double v = 0.72 * Math.sin(2.0 * Math.PI * 60.0 * f / rate)
+                    + 0.25 * Math.sin(2.0 * Math.PI * 1000.0 * f / rate);
+            short s = (short) Math.round(Math.max(-1.0, Math.min(1.0, v)) * 32767.0);
+            pcm[f * 2] = s;
+            pcm[f * 2 + 1] = s;
+        }
+        float[] out = renderFloat(pcm, rate, 2, -2.0, loudBass);
+        float maxAbs = 0f;
+        float maxDiff = 0f;
+        for (int i = 2; i < out.length; i += 2) {
+            maxAbs = Math.max(maxAbs, Math.abs(out[i]));
+            maxDiff = Math.max(maxDiff, Math.abs(out[i] - out[i - 2]));
+        }
+        // Strictly bounded below -0.7 dBTP with zero hard-clipping clicks
+        assertTrue("Peak must stay cleanly under soft-knee ceiling, got " + maxAbs, maxAbs <= 0.92f);
+        // Smooth waveform continuity (a click/discontinuity would produce a large single-sample jump)
+        assertTrue("Sample-to-sample continuity must remain smooth, got maxDiff=" + maxDiff, maxDiff < 0.20f);
+    }
+
     @Test public void audioProfileJsonMigratesLegacyPresetsAndClampsBands() throws Exception {
         org.json.JSONObject legacy = new org.json.JSONObject("{\"normalize\":false,\"eq\":\"neutro\"}");
         AudioProfile p1 = AudioProfile.fromJson(legacy);
