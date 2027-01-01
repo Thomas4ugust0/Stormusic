@@ -112,8 +112,9 @@ test('AudioEffects builds 10-band EQ, crossfeed, true-peak limiter and Spotify-c
     // Switching to Loud (-11 LUFS) lifts gain by +3 dB -> -3 dB total
     effects.configure({ normalize: true, loudnessMode: 'loud', eq: 'puro', crossfeed: true, truePeakLimiter: true, crossfade: 0 })
     assert.ok(Math.abs(effects.level[0].gain.value - linearGainFromDb(-3)) < 1e-6)
-    assert.equal(effects.crossfeeds[0]!.crossLtoR.gain.value, 0.25)
-    assert.equal(effects.crossfeeds[0]!.directL.gain.value, 0.875)
+    assert.equal(effects.crossfeeds[0]!.crossLtoR.gain.value, 0.28)
+    assert.equal(effects.crossfeeds[0]!.invL.gain.value, -0.28)
+    assert.equal(effects.crossfeeds[0]!.directL.gain.value, 1)
 
     // Switching to Off preserves master 0 dB unity and disables crossfeed
     effects.configure({ normalize: false, loudnessMode: 'off', eq: 'puro', crossfeed: false, truePeakLimiter: true, crossfade: 0 })

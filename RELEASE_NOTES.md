@@ -1,10 +1,10 @@
 # Notas da versão — Stormusic
 
-## [1.5.0] — Som mais nítido, volume equilibrado e controles simples
-- **Qualidade máxima de áudio automática:** prioridade para o melhor stream de áudio disponível no Android e no Windows, sem compressão artificial de dinâmica e com processamento interno de alta precisão (32-bit Float no Android).
-- **Volume no padrão Spotify:** escolha entre **Original**, **Normal** (padrão), **Alto** e **Suave**, acabando com o som baixo e abafado nas faixas do Android.
-- **Estilos de som e ajuste simples:** selecione entre *Natural*, *Estúdio*, *Mais graves*, *Mais voz*, *Mais brilho*, *Acústico*, *Carro* ou ajuste livremente **Graves**, **Voz** e **Agudos**, além da opção **Som aberto nos fones** — tudo sem termos técnicos e com proteção automática contra distorção.
-- **Interface limpa na Biblioteca e no Player:** removidos textos técnicos e excesso visual, mantendo o player e as configurações diretos e fáceis de usar.
+## [1.5.0] — Som mais nítido, volume equilibrado e guia de áudio
+- **Qualidade máxima de áudio automática:** prioridade para o melhor stream de áudio disponível no Android e no Windows, sem compressão artificial de dinâmica e com processamento interno 64-bit / saída 32-bit Float no Android.
+- **Volume no padrão Spotify:** seletor deslizante em ordem intuitiva (**Original**, **Suave**, **Normal** e **Alto**), acabando com o som baixo e abafado nas faixas do Android.
+- **Estilos de som com visual do Stormusic e guia interativo:** novo seletor estilizado (*Natural*, *Estúdio*, *Mais graves*, *Mais voz*, *Mais brilho*, *Acústico*, *Carro* e *Personalizado*), opção **Som aberto nos fones** sem coloração tonal em vozes/graves centrais e botão **ⓘ** com modal deslizável em 3 telas explicando cada ajuste em linguagem simples.
+- **Interface limpa na Biblioteca e no Player:** removidos termos técnicos e excesso visual, mantendo o player e as configurações diretos e fáceis de usar.
 
 ## [1.4.10] — Transferência de perfil confiável, rollback limpo e contagem offline corrigida
 - **Geração de código sempre confiável:** corrigido o erro `"Perfil, curtidas ou histórico inválidos"` ao gerar o código de transferência — entradas antigas ou incompletas de metadados (`sub` ausente, duração nula, gêneros legados ou IDs malformados) agora são saneadas automaticamente na exportação sem perder seus dados.

@@ -349,3 +349,29 @@ export function LinkIcon({ size = 18, ...props }: IconProps) {
     </svg>
   )
 }
+
+export function InfoIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.85" />
+      <path stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" d="M12 11.25v5" />
+      <circle cx="12" cy="8.1" r="1.05" fill="currentColor" />
+    </svg>
+  )
+}
+
+export function ChevronLeftIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="m14.5 6.5-5.5 5.5 5.5 5.5" />
+    </svg>
+  )
+}
+
+export function ChevronRightIcon({ size = 18, ...props }: IconProps) {
+  return (
+    <svg {...base(size, props)}>
+      <path stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="m9.5 6.5 5.5 5.5-5.5 5.5" />
+    </svg>
+  )
+}

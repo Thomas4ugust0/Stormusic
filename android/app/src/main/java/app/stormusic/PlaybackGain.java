@@ -13,7 +13,7 @@ final class PlaybackGain {
     private static final double[][] PHASES = interpolationFilters();
     private static final double FIR_BOUND = filterBound();
     private static final double CROSSFEED_CUTOFF_HZ = 700.0;
-    private static final double CROSSFEED_MIX = 0.25; // ~ -4.5 dB cross-channel blend
+    private static final double CROSSFEED_MIX = 0.28; // zero-coloration Bauer BS2B cross-channel blend (~ -8.2 dB on hard-panned lows)
 
     private final int sampleRate;
     private final int channels;
@@ -142,11 +142,10 @@ final class PlaybackGain {
                     if (crossfeedActive) {
                         crossfeedLowL += crossfeedAlpha * (l - crossfeedLowL);
                         crossfeedLowR += crossfeedAlpha * (r - crossfeedLowR);
-                        double direct = 1.0 - 0.5 * CROSSFEED_MIX;
-                        double outL = l * direct + crossfeedLowR * CROSSFEED_MIX;
-                        double outR = r * direct + crossfeedLowL * CROSSFEED_MIX;
-                        l = outL;
-                        r = outR;
+                        // Zero-coloration BS2B: mono/center signals have (lowR - lowL) == 0 -> exact 0 dB tonal balance.
+                        double diff = CROSSFEED_MIX * (crossfeedLowR - crossfeedLowL);
+                        l += diff;
+                        r -= diff;
                     }
                     incoming.samples[incoming.count++] = l;
                     incoming.samples[incoming.count++] = r;
@@ -325,8 +324,7 @@ final class PlaybackGain {
 
         void configure(int kind, int sampleRate, double freqHz, double gainDb) {
             if (Math.abs(gainDb) <= 0.05) {
-                active = false;
-                b0 = 1; b1 = 0; b2 = 0; a1 = 0; a2 = 0;
+                clear();
                 return;
             }
             double a = Math.pow(10.0, gainDb / 40.0);
@@ -335,7 +333,8 @@ final class PlaybackGain {
             double sinW0 = Math.sin(w0);
             double nb0, nb1, nb2, na0, na1, na2;
             if (kind == LOW_SHELF) {
-                double alpha = sinW0 / 2.0 * Math.sqrt((a + 1.0 / a) * (1.0 / 0.70710678 - 1.0) + 2.0);
+                // Maximally-flat Butterworth shelf (S = 1.0), matching Web Audio BiquadFilterNode.
+                double alpha = sinW0 * 0.7071067811865476;
                 double twoSqrtAAlpha = 2.0 * Math.sqrt(a) * alpha;
                 nb0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha);
                 nb1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0);
@@ -344,7 +343,7 @@ final class PlaybackGain {
                 na1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0);
                 na2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha;
             } else if (kind == HIGH_SHELF) {
-                double alpha = sinW0 / 2.0 * Math.sqrt((a + 1.0 / a) * (1.0 / 0.70710678 - 1.0) + 2.0);
+                double alpha = sinW0 * 0.7071067811865476;
                 double twoSqrtAAlpha = 2.0 * Math.sqrt(a) * alpha;
                 nb0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha);
                 nb1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0);

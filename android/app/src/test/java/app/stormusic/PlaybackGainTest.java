@@ -232,16 +232,21 @@ public class PlaybackGainTest {
 
         short[] lowLeft = sineFreq(rate, rate, 180.0, 0.4, true);
         short[] highLeft = sineFreq(rate, rate, 6000.0, 0.4, true);
+        short[] monoBass = sineFreq(rate, rate, 120.0, 0.4, false);
 
         float[] lowOff = renderFloat(lowLeft, rate, 2, Double.NaN, crossfeedOff);
         float[] lowOn = renderFloat(lowLeft, rate, 2, Double.NaN, crossfeedOn);
         float[] highOn = renderFloat(highLeft, rate, 2, Double.NaN, crossfeedOn);
+        float[] monoOff = renderFloat(monoBass, rate, 2, Double.NaN, crossfeedOff);
+        float[] monoOn = renderFloat(monoBass, rate, 2, Double.NaN, crossfeedOn);
 
         assertEquals(0.0, rmsFloat(lowOff, rate / 2, rate * 2, 1, 2), 1e-6);
         double lowBleed = rmsFloat(lowOn, rate / 2, rate * 2, 1, 2) / rmsFloat(lowOn, rate / 2, rate * 2, 0, 2);
         double highBleed = rmsFloat(highOn, rate / 2, rate * 2, 1, 2) / rmsFloat(highOn, rate / 2, rate * 2, 0, 2);
-        assertTrue("Low frequency should crossfeed ~-11..-8 dB, got " + lowBleed, lowBleed > 0.20 && lowBleed < 0.36);
+        assertTrue("Low frequency should crossfeed naturally, got " + lowBleed, lowBleed > 0.25 && lowBleed < 0.45);
         assertTrue("High frequency should remain strongly separated, got " + highBleed, highBleed < lowBleed * 0.35);
+        // Zero tonal coloration on mono/centered bass or vocals:
+        assertEquals(1.0, rmsFloat(monoOn, rate / 2, rate * 2, 0, 2) / rmsFloat(monoOff, rate / 2, rate * 2, 0, 2), 1e-4);
     }
 
     @Test public void audioProfileJsonMigratesLegacyPresetsAndClampsBands() throws Exception {

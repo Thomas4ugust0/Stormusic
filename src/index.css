@@ -237,6 +237,36 @@ input[type='range'].brand-slider:active::-webkit-slider-thumb {
   animation: toast-pop 220ms var(--ease-out-expo) both;
 }
 
+@keyframes modal-pop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal-enter {
+  animation: modal-pop 240ms var(--ease-out-expo) both;
+}
+
+@keyframes panel-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.panel-enter {
+  animation: panel-expand 200ms var(--ease-out-expo) both;
+}
+
 /* Animated 3-bar playing equalizer */
 @keyframes eq-bounce {
   0%, 100% {
@@ -351,6 +381,8 @@ dialog::backdrop {
   .slide-up,
   .tab-enter,
   .toast-enter,
+  .modal-enter,
+  .panel-enter,
   .waveform-head {
     animation: none !important;
   }

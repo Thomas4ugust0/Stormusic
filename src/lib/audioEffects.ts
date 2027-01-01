@@ -61,9 +61,9 @@ export const EQ_PRESET_LABELS: Record<CanonicalEqPreset, string> = {
 
 export const LOUDNESS_OPTIONS: { id: LoudnessMode; label: string; lufs: string; detail: string }[] = [
   { id: 'off', label: 'Original', lufs: 'Master', detail: 'Sem alteração de ganho; preserva 100% da dinâmica original.' },
+  { id: 'quiet', label: 'Suave', lufs: '-16 LUFS', detail: 'Volume relaxado com máxima folga dinâmica para ouvir à noite.' },
   { id: 'normal', label: 'Normal', lufs: '-14 LUFS', detail: 'Padrão Spotify Normal com teto -1 dBTP e zero distorção.' },
   { id: 'loud', label: 'Alto', lufs: '-11 LUFS', detail: 'Mais impacto e presença, padrão Spotify Alto com limiter suave.' },
-  { id: 'quiet', label: 'Suave', lufs: '-16 LUFS', detail: 'Volume relaxado com máxima folga dinâmica para ouvir à noite.' },
 ]
 
 export const AUDIO_SETTINGS_KEY = 'ytm.audioSettingsV3'
@@ -193,6 +193,8 @@ export function formatAudioQualityBadge(quality?: AudioQualityInfo | null, compa
 type CrossfeedNodes = {
   directL: GainNode
   directR: GainNode
+  invL: GainNode
+  invR: GainNode
   crossLtoR: GainNode
   crossRtoL: GainNode
 }
@@ -255,15 +257,20 @@ export class AudioEffects {
         const directR = context.createGain(); directR.gain.value = 1
         const lpL = context.createBiquadFilter(); lpL.type = 'lowpass'; lpL.frequency.value = 700; lpL.Q.value = 0.707
         const lpR = context.createBiquadFilter(); lpR.type = 'lowpass'; lpR.frequency.value = 700; lpR.Q.value = 0.707
+        const invL = context.createGain(); invL.gain.value = 0
+        const invR = context.createGain(); invR.gain.value = 0
         const crossLtoR = context.createGain(); crossLtoR.gain.value = 0
         const crossRtoL = context.createGain(); crossRtoL.gain.value = 0
         tail.connect(splitter)
         splitter.connect(directL, 0); directL.connect(merger, 0, 0)
         splitter.connect(directR, 1); directR.connect(merger, 0, 1)
-        splitter.connect(lpL, 0); lpL.connect(crossLtoR); crossLtoR.connect(merger, 0, 1)
-        splitter.connect(lpR, 1); lpR.connect(crossRtoL); crossRtoL.connect(merger, 0, 0)
+        // Zero-coloration BS2B: outL = L + c*(lowR - lowL), outR = R + c*(lowL - lowR)
+        splitter.connect(lpL, 0); lpL.connect(invL); invL.connect(merger, 0, 0)
+        lpL.connect(crossLtoR); crossLtoR.connect(merger, 0, 1)
+        splitter.connect(lpR, 1); lpR.connect(invR); invR.connect(merger, 0, 1)
+        lpR.connect(crossRtoL); crossRtoL.connect(merger, 0, 0)
         tail = merger
-        cfNodes = { directL, directR, crossLtoR, crossRtoL }
+        cfNodes = { directL, directR, invL, invR, crossLtoR, crossRtoL }
       }
 
       tail = tail.connect(level)
@@ -323,10 +330,11 @@ export class AudioEffects {
     }
     for (const cf of this.crossfeeds) {
       if (!cf) continue
-      const direct = this.settings.crossfeed ? 0.875 : 1.0
-      const cross = this.settings.crossfeed ? 0.25 : 0.0
-      cf.directL.gain.setTargetAtTime(direct, now, 0.05)
-      cf.directR.gain.setTargetAtTime(direct, now, 0.05)
+      const cross = this.settings.crossfeed ? 0.28 : 0.0
+      cf.directL.gain.setTargetAtTime(1.0, now, 0.05)
+      cf.directR.gain.setTargetAtTime(1.0, now, 0.05)
+      cf.invL.gain.setTargetAtTime(-cross, now, 0.05)
+      cf.invR.gain.setTargetAtTime(-cross, now, 0.05)
       cf.crossLtoR.gain.setTargetAtTime(cross, now, 0.05)
       cf.crossRtoL.gain.setTargetAtTime(cross, now, 0.05)
     }
