@@ -261,4 +261,81 @@ public class PlaybackGainTest {
         assertTrue(p2.crossfeed);
         assertEquals(p2, AudioProfile.fromJson(p2.toJson()));
     }
+
+    @Test public void customAudioProcessorChainAvoids16BitOnlyProcessorsAndOutputsFloat32() throws Exception {
+        // Proves the root cause & fix: DefaultAudioProcessorChain appends 16-bit-only
+        // SilenceSkipping/Sonic processors that reject ENCODING_PCM_FLOAT, whereas
+        // MusicRenderers.createAudioProcessorChain runs cleanly in Media3's pipeline.
+        MusicAudioProcessor broken = new MusicAudioProcessor(true, AudioProfile.DEFAULT);
+        androidx.media3.exoplayer.audio.DefaultAudioSink.DefaultAudioProcessorChain defaultChain =
+                new androidx.media3.exoplayer.audio.DefaultAudioSink.DefaultAudioProcessorChain(broken);
+        androidx.media3.common.audio.AudioProcessingPipeline brokenPipeline =
+                new androidx.media3.common.audio.AudioProcessingPipeline(
+                        com.google.common.collect.ImmutableList.copyOf(defaultChain.getAudioProcessors()));
+        try {
+            brokenPipeline.configure(new androidx.media3.common.audio.AudioProcessor.AudioFormat(
+                    48000, 2, androidx.media3.common.C.ENCODING_PCM_16BIT));
+            fail("Expected Media3 DefaultAudioProcessorChain to reject float output from custom processor");
+        } catch (androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException expected) {
+            // Expected: SonicAudioProcessor / SilenceSkippingAudioProcessor require PCM_16BIT.
+        }
+
+        MusicAudioProcessor processor = new MusicAudioProcessor(true, AudioProfile.DEFAULT);
+        androidx.media3.common.audio.AudioProcessorChain customChain = MusicRenderers.createAudioProcessorChain(processor);
+        assertEquals(1, customChain.getAudioProcessors().length);
+        assertEquals(androidx.media3.common.PlaybackParameters.DEFAULT,
+                customChain.applyPlaybackParameters(new androidx.media3.common.PlaybackParameters(1.5f)));
+        assertFalse(customChain.applySkipSilenceEnabled(true));
+        assertEquals(12345L, customChain.getMediaDuration(12345L));
+        assertEquals(0L, customChain.getSkippedOutputFrameCount());
+
+        com.google.common.collect.ImmutableList.Builder<androidx.media3.common.audio.AudioProcessor> builder =
+                com.google.common.collect.ImmutableList.builder();
+        builder.add(new androidx.media3.common.audio.ToInt16PcmAudioProcessor());
+        builder.add(customChain.getAudioProcessors());
+        androidx.media3.common.audio.AudioProcessingPipeline fixedPipeline =
+                new androidx.media3.common.audio.AudioProcessingPipeline(builder.build());
+        for (int rate : new int[]{44100, 48000}) {
+            androidx.media3.common.audio.AudioProcessor.AudioFormat out = fixedPipeline.configure(
+                    new androidx.media3.common.audio.AudioProcessor.AudioFormat(
+                            rate, 2, androidx.media3.common.C.ENCODING_PCM_16BIT));
+            assertEquals(androidx.media3.common.C.ENCODING_PCM_FLOAT, out.encoding);
+            assertEquals(rate, out.sampleRate);
+            assertEquals(2, out.channelCount);
+            fixedPipeline.flush();
+            assertTrue(fixedPipeline.isOperational());
+            fixedPipeline.reset();
+        }
+    }
+
+    @Test public void audioProcessingPipelineConfiguresFloatOutputWithCustomChain() throws Exception {
+        // Reproduces Media3 DefaultAudioSink's exact AudioProcessingPipeline with MusicRenderers' chain.
+        MusicAudioProcessor processor = new MusicAudioProcessor(true, AudioProfile.DEFAULT);
+        androidx.media3.common.audio.AudioProcessingPipeline pipeline =
+                new androidx.media3.common.audio.AudioProcessingPipeline(
+                        com.google.common.collect.ImmutableList.of(processor));
+        for (int rate : new int[]{44100, 48000}) {
+            androidx.media3.common.audio.AudioProcessor.AudioFormat out = pipeline.configure(
+                    new androidx.media3.common.audio.AudioProcessor.AudioFormat(
+                            rate, 2, androidx.media3.common.C.ENCODING_PCM_16BIT));
+            assertEquals(androidx.media3.common.C.ENCODING_PCM_FLOAT, out.encoding);
+            assertEquals(rate, out.sampleRate);
+            assertEquals(2, out.channelCount);
+            pipeline.flush();
+            assertTrue(pipeline.isOperational());
+            short[] pcm = sineFreq(rate, 960, 1000, 0.3, false);
+            ByteBuffer in = buffer(pcm.length * 2);
+            in.asShortBuffer().put(pcm);
+            pipeline.queueInput(in);
+            pipeline.queueEndOfStream();
+            int totalBytes = 0;
+            while (!pipeline.isEnded()) {
+                ByteBuffer chunk = pipeline.getOutput();
+                totalBytes += chunk.remaining();
+                chunk.position(chunk.limit());
+            }
+            assertEquals(pcm.length * 4, totalBytes);
+            pipeline.reset();
+        }
+    }
 }

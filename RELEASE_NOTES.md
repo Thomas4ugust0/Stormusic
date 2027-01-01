@@ -1,11 +1,10 @@
 # Notas da versão — Stormusic
 
-## [1.5.0] — Motor de Áudio Estúdio 32-bit Float, Opus 48 kHz e Equalizador 10 Bandas
-- **Prioridade absoluta para áudio Opus 48 kHz sem DRC:** tanto no Android quanto no Windows/Desktop, o motor passa a priorizar o melhor stream Opus 48 kHz disponível e bloqueia variantes `-drc` (que achatam a dinâmica), eliminando a queda para AAC 128 kbps no Desktop e preservando os detalhes e agudos do master original.
-- **Pipeline de estúdio 64-bit interno / 32-bit Float no Android:** o `MusicAudioProcessor` e o `DefaultAudioSink` agora processam todo o áudio em 64-bit interno com saída nativa **32-bit Float (`ENCODING_PCM_FLOAT`)**, eliminando perda de resolução em atenuações e entregando dinâmica limpa direto para o sistema de áudio.
-- **Perfis de volume no padrão Spotify (Android e Desktop):** escolha entre **Original (Master)**, **Normal (-14 LUFS)** (novo padrão), **Alto (-11 LUFS)** e **Suave (-16 LUFS)** — acabando com a atenuação fixa de -16 LUFS que deixava o som mais baixo e sem impacto em comparação ao Spotify.
-- **Equalizador real de 10 bandas (31 Hz a 16 kHz) com auto-preamp anti-clipping:** ajuste em tempo real no Android nativo e no Desktop com perfis calibrados (*Som Puro*, *Estúdio*, *Graves Limpos*, *Voz & Clareza*, *Brilho & Detalhe*, *Acústico*, *Carro / Bluetooth* e *Personalizado*), sem distorção.
-- **Palco natural para fones (Crossfeed BS2B) e proteção True-Peak 4×:** recurso opcional para som mais aberto e menos cansativo em fones, aliado ao limitador True-Peak com oversampling 4× e ao indicador discreto de qualidade real no player (codec, bitrate, taxa de amostragem e 32-bit Float).
+## [1.5.0] — Som mais nítido, volume equilibrado e controles simples
+- **Qualidade máxima de áudio automática:** prioridade para o melhor stream de áudio disponível no Android e no Windows, sem compressão artificial de dinâmica e com processamento interno de alta precisão (32-bit Float no Android).
+- **Volume no padrão Spotify:** escolha entre **Original**, **Normal** (padrão), **Alto** e **Suave**, acabando com o som baixo e abafado nas faixas do Android.
+- **Estilos de som e ajuste simples:** selecione entre *Natural*, *Estúdio*, *Mais graves*, *Mais voz*, *Mais brilho*, *Acústico*, *Carro* ou ajuste livremente **Graves**, **Voz** e **Agudos**, além da opção **Som aberto nos fones** — tudo sem termos técnicos e com proteção automática contra distorção.
+- **Interface limpa na Biblioteca e no Player:** removidos textos técnicos e excesso visual, mantendo o player e as configurações diretos e fáceis de usar.
 
 ## [1.4.10] — Transferência de perfil confiável, rollback limpo e contagem offline corrigida
 - **Geração de código sempre confiável:** corrigido o erro `"Perfil, curtidas ou histórico inválidos"` ao gerar o código de transferência — entradas antigas ou incompletas de metadados (`sub` ausente, duração nula, gêneros legados ou IDs malformados) agora são saneadas automaticamente na exportação sem perder seus dados.

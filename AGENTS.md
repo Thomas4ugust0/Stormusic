@@ -14,3 +14,7 @@
 - **Versionamento sincronizado (`android/app/build.gradle` e `desktop/package.json`):**
   - Sempre incremente `versionCode` (Android) e `stormusicVersionCode` (Desktop) em conjunto (inteiro estritamente crescente) e atualize `versionName` / `version` a cada atualização publicada.
   - Ao promover mudanças da branch `beta` para `phone-dist` (Estável), use um `versionCode` maior que o último publicado no Beta para que usuários que saírem do Beta migrem automaticamente no Android sem precisar reinstalar.
+
+## Padrão de UI/UX e skills obrigatórias
+- Antes de criar, redesenhar ou alterar qualquer interface do Stormusic, **sempre leia e aplique ao menos uma** das skills de design/craft disponíveis: `anti-ai-slop-craft`, `design-taste-frontend` (`taste-skill`), `impeccable` ou `ui-ux-pro-max`.
+- **Clareza para o usuário final:** evite jargão técnico na interface (ex.: `LUFS`, `Hz`, `dBTP`, `kbps`, `32-bit Float`, `Crossfeed BS2B`, `Auto-preamp`), elimine textos explicativos desnecessários, badges decorativos e ruído visual; mantenha Biblioteca, Player e demais telas limpas, diretas e intencionais.

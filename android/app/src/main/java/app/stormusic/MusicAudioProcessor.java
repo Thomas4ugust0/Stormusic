@@ -62,6 +62,7 @@ final class MusicAudioProcessor extends BaseAudioProcessor {
         if (input.remaining() % inputAudioFormat.bytesPerFrame != 0) {
             throw new IllegalArgumentException("Incomplete PCM frame");
         }
+        if (gain == null) onFlush();
         boolean floatIn = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT;
         boolean floatOut = outputAudioFormat.encoding == C.ENCODING_PCM_FLOAT;
         int inputSamples = input.remaining() / (floatIn ? 4 : 2);

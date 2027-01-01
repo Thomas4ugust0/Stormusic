@@ -5,8 +5,10 @@ import android.os.Handler;
 import android.util.LruCache;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Timeline;
 import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.common.audio.AudioProcessorChain;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.Renderer;
@@ -83,10 +85,32 @@ final class MusicRenderers extends DefaultRenderersFactory {
         return out;
     }
 
+    static AudioProcessorChain createAudioProcessorChain(MusicAudioProcessor processor) {
+        // Dedicated AudioProcessorChain without Media3's 16-bit-only Sonic/SilenceSkipping
+        // processors so MusicAudioProcessor can safely output 32-bit float PCM directly to AudioTrack.
+        return new AudioProcessorChain() {
+            @Override public AudioProcessor[] getAudioProcessors() {
+                return new AudioProcessor[]{processor};
+            }
+            @Override public PlaybackParameters applyPlaybackParameters(PlaybackParameters playbackParameters) {
+                return PlaybackParameters.DEFAULT;
+            }
+            @Override public boolean applySkipSilenceEnabled(boolean skipSilenceEnabled) {
+                return false;
+            }
+            @Override public long getMediaDuration(long playoutDuration) {
+                return playoutDuration;
+            }
+            @Override public long getSkippedOutputFrameCount() {
+                return 0;
+            }
+        };
+    }
+
     @Override protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput, boolean enablePlaybackParams) {
         AudioSink sink = new DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(true)
-                .setAudioProcessors(new AudioProcessor[]{processor})
+                .setAudioProcessorChain(createAudioProcessorChain(processor))
                 .build();
         // Encoded passthrough or hardware offload would skip the 64-bit DSP & true-peak limiter.
         return new ForwardingAudioSink(sink) {

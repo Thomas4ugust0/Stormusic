@@ -20,11 +20,9 @@ import { Player, type PlayerHooks } from './lib/player'
 import { NativePlayer, hasNativePlayer, type NativeSnapshot } from './lib/nativePlayer'
 import {
   AUDIO_SETTINGS_KEY,
-  formatAudioQualityBadge,
   getAudioSettings,
   normalizeAudioSettings,
   saveAudioSettings,
-  type AudioQualityInfo,
   type AudioSettings,
   type NormalizedAudioSettings,
 } from './lib/audioEffects'
@@ -747,7 +745,6 @@ export default function App() {
   const [playShortcutPending, setPlayShortcutPending] = useState(false)
   const lastPlayShortcut = useRef(0)
   const [audioSettings, setAudioSettings] = useState<NormalizedAudioSettings>(getAudioSettings)
-  const [audioQuality, setAudioQuality] = useState<AudioQualityInfo | null>(null)
   const audioSettingsInitialized = useRef(false)
   const player = useRef<Player | NativePlayer | null>(null)
   const playRequested = playerState.wantPlay
@@ -1583,19 +1580,7 @@ export default function App() {
         setQueue(current => current.filter((t, i) => i <= callbacks.current.idx || t.ytId !== id))
       },
       source: value => {
-        const nextQuality: AudioQualityInfo | null = value.quality || (value.codec || value.bitrate || value.sampleRate
-          ? {
-            codec: value.codec,
-            bitrate: value.bitrate,
-            sampleRate: value.sampleRate,
-            floatOutput: !NATIVE ? true : undefined,
-            source: value.source,
-            loudnessDb: value.loudnessDb,
-          }
-          : null)
-        setAudioQuality(nextQuality)
-        const qualityBadge = formatAudioQualityBadge(nextQuality, true)
-        setSource(qualityBadge ? `${qualityBadge} • ${value.source}` : value.source)
+        setSource(value.source)
         const track = callbacks.current.cur
         if (!NATIVE && track && value.duration) rememberDuration(track.ytId, value.duration, track)
         clock.setDuration(value.duration || (track ? knownDuration(track.ytId, track.dur) : 0))
@@ -1606,9 +1591,6 @@ export default function App() {
       if (snapshot.playShortcutId && snapshot.playShortcutId !== lastPlayShortcut.current) {
         lastPlayShortcut.current = snapshot.playShortcutId
         setPlayShortcutPending(true)
-      }
-      if (snapshot.audioQuality) {
-        setAudioQuality(snapshot.audioQuality)
       }
       if (snapshot.audioSettingsChanged && snapshot.audioSettings && !audioSettingsInitialized.current) {
         audioSettingsInitialized.current = true
@@ -3082,7 +3064,6 @@ export default function App() {
               <AudioSettingsPanel
                 settings={audioSettings}
                 native={NATIVE}
-                quality={audioQuality}
                 onChange={updateAudioSettings}
               />
 
