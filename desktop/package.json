@@ -1,8 +1,8 @@
 {
   "name": "stormusic-desktop",
   "productName": "Stormusic",
-  "version": "1.4.9",
-  "stormusicVersionCode": 23,
+  "version": "1.4.10",
+  "stormusicVersionCode": 24,
   "stormusicChannel": "stable",
   "description": "Stormusic para Windows com miniplayer flutuante",
   "private": true,

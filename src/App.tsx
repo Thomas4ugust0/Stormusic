@@ -3213,6 +3213,7 @@ export default function App() {
       {profileOpen && (
         <ProfilePanel
           likes={new Set([...fb.liked, ...liked.map(t => t.id)]).size}
+          offlineSummary={library ? { count: library.summary.done || 0, bytes: library.summary.bytes || 0 } : undefined}
           locked={!!dl || mixBusy}
           onClose={() => setProfileOpen(false)}
           onOpenSpotifyImport={() => setSpotifyImportOpen(true)}

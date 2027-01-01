@@ -5,8 +5,8 @@ import { downloadSummary, hasBackup, restoreTaste, safeReset } from '../lib/safe
 import { loadSpotifyTaste } from '../lib/spotifyImport'
 import { pauseSpotifySync } from '../lib/spotifySync'
 
-export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo, onOpenSpotifyImport }: {
-  likes: number; locked: boolean; onClose: () => void; onChanged: () => void
+export default function ProfilePanel({ likes, offlineSummary, locked, onClose, onChanged, onUndo, onOpenSpotifyImport }: {
+  likes: number; offlineSummary?: { count: number; bytes: number }; locked: boolean; onClose: () => void; onChanged: () => void
   onUndo: (message: string, action: () => void | Promise<void>) => void
   onOpenSpotifyImport?: () => void
 }) {
@@ -27,6 +27,10 @@ export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo
     downloadSummary().then(value => { if (alive) setSummary(value) }).catch(() => { if (alive) setError('Não foi possível conferir os downloads. Feche e tente novamente.') })
     return () => { alive = false }
   }, [locked])
+  const displayedOffline =
+    offlineSummary && (offlineSummary.count > 0 || offlineSummary.bytes > 0)
+      ? offlineSummary
+      : summary
   const restore = async () => {
     restoreTaste()
     onChanged()
@@ -55,7 +59,7 @@ export default function ProfilePanel({ likes, locked, onClose, onChanged, onUndo
         <div className="rounded-xl bg-white/[0.05] px-3.5 py-3">
           <div className="text-[12px] text-white/50">Offline</div>
           <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
-            {summary ? `${summary.count} (${(summary.bytes / 1048576).toFixed(1)} MB)` : 'Conferindo…'}
+            {displayedOffline ? `${displayedOffline.count} (${(displayedOffline.bytes / 1048576).toFixed(1)} MB)` : 'Conferindo…'}
           </div>
         </div>
       </div>
