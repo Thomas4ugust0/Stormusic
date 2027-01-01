@@ -1,11 +1,12 @@
 # Atualizações do Stormusic no Android
 
-## Instalação local no celular (Termux)
-Ao concluir uma atualização para este celular, abra o instalador de pacotes pelo Termux com o APK recém-gerado. Para o APK de debug, execute `bash phone/install-android.sh`. O usuário confirma a instalação na tela do Android.
+## Publicação e entrega de atualizações (somente via GitHub)
+- **Não** compile nem abra o instalador manual de APK pelo Termux (`phone/install-android.sh`).
+- O procedimento correto é commitar e enviar (`git push`) as alterações para o GitHub na branch adequada (`beta` ou `phone-dist`), deixando o workflow do GitHub Actions gerar e publicar a atualização diretamente para o atualizador interno do app.
 
 ## Canais de lançamento e Patch Notes (obrigatório)
 - **Branches de distribuição:**
-  - `phone-dist` (padrão): canal **Estável** (`channel-stable`) — funcionalidades consolidadas.
+  - `phone-dist` (padrão): canal **Estável** (`channel-stable`) — funcionalidades consolidadas. Ao atualizar a `phone-dist`, leve também para a `main` quando solicitado.
   - `beta`: canal **Beta** (`channel-beta`) — novidades e testes para quem ativar o toggle **Receber atualizações Beta** no app.
 - **Resumo obrigatório de cada atualização (`RELEASE_NOTES.md`):**
   - Antes de commitar/publicar qualquer atualização nas branches `phone-dist` ou `beta`, adicione uma nova seção no topo de `RELEASE_NOTES.md` no formato `## [X.Y.Z] — Título curto` com itens objetivos (`- ...`) em português claro para o usuário final.
