@@ -1,5 +1,11 @@
 # Notas da versão — Stormusic
 
+## [1.4.9] — Extração resiliente do ZIP do Spotify, playlists completas e curtidas estáveis
+- **Extrator de ZIP muito mais robusto:** adicionado suporte a ZIP64, ZIPs aninhados, caminhos com barra invertida, BOM UTF-8, validação CRC-32, isolamento de erros por arquivo e recuperação automática por cabeçalhos locais quando o pacote vier parcialmente truncado.
+- **Zero perda de músicas e playlists na leitura do Spotify:** corrigido o descarte de faixas em outros alfabetos (cirílico, japonês, coreano, chinês e símbolos), preservados remixes/versões distintas, desambiguadas playlists com nomes repetidos (ex.: `Nome` e `Nome (2)`), suporte a arquivos locais/episódios musicais em playlists e leitura completa dos formatos atuais (`Follow.json` com `userIsFollowing`, `UserAttributes.json`, `Marquee.json` e `YourSoundCapsule.json`).
+- **Fim da oscilação silenciosa nas Curtidas:** removido o limite de 500 músicas da fila e substituído o loop invisível por um coordenador único e persistente que exibe o total real importado, o progresso da fila e controles de pausar, retomar e tentar novamente.
+- **Playlists do Spotify sincronizadas por completo:** a sincronização agora percorre todas as playlists importadas em segundo plano (priorizando a que você abrir, sem cancelar ao voltar), com buscas em cascata, reconhecimento contextual de versões *Ao Vivo*/*Instrumental*/*Remix*, retentativas com backoff e proteção para que falhas de rede não marquem faixas como não encontradas.
+
 ## [1.4.8] — Rádio dinâmica por música buscada e motor YouTube Music nativo
 - **Rádio dinâmica fiel à música escolhida:** ao pesquisar e tocar uma música (no YouTube Music ou na busca da biblioteca), toda a fila "A seguir" passa a usar essa faixa como seed dinâmico — sem misturar gêneros ou faixas do Supermix — combinando músicas parecidas no mesmo subgênero e vibe, faixas similares do mesmo artista espaçadas com equilíbrio e artistas da mesma cena musical.
 - **Evolução dinâmica da fila:** ao avançar na rádio, curtir uma faixa ou rejeitar um artista, a extensão infinita da fila se adapta mantendo o subgênero e a atmosfera da música escolhida, exibindo o cabeçalho da rádio dinâmica (com subgênero detectado) direto na aba "A seguir".

@@ -1,6 +1,6 @@
 import { GENRES, TRACKS } from './data.ts'
 import type { Profile } from './supermix.ts'
-import { extractJsonFromZip, isZipBytes } from './zip.ts'
+import { extractJsonFromZipWithReport, isZipBytes } from './zip.ts'
 
 export type SpotifyTrackRef = {
   title: string
@@ -45,9 +45,20 @@ export type SpotifyTasteSnapshot = {
   }
 }
 
+export type SpotifyLikesSyncState = {
+  version: 2
+  total: number
+  resolvedCount: number
+  pending: SpotifyTrackRef[]
+  unmatched: SpotifyTrackRef[]
+  paused: boolean
+  updatedAt: number
+}
+
 export type SpotifyParsedExport = {
   displayName?: string
   filesFound: string[]
+  warnings: string[]
   playlists: SpotifyPlaylistDraft[]
   savedTracks: SpotifyTrackRef[]
   followedArtists: string[]
@@ -60,8 +71,11 @@ export type SpotifyParsedExport = {
     streams: number
     extendedStreams: number
     savedTracks: number
+    rawSavedTracks: number
     savedAlbums: number
+    savedArtists: number
     playlists: number
+    emptyPlaylists: number
     playlistTracks: number
     followedArtists: number
     searches: number
@@ -71,24 +85,45 @@ export type SpotifyParsedExport = {
 
 const SPOTIFY_TASTE_KEY = 'ytm.spotifyTaste'
 const SPOTIFY_PENDING_LIKES_KEY = 'ytm.spotifyPendingLikes'
+const SPOTIFY_LIKES_SYNC_KEY = 'ytm.spotifyLikesSync.v2'
 const DAY_MS = 86400_000
 
 function normText(value: string): string {
-  return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  return (value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+}
+
+function normUnicodeWords(value: string): string {
+  const cleaned = normText(value).replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  if (cleaned) return cleaned
+  return (value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
 }
 
 function normArtist(value: string): string {
-  return normText(value).split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, ' ').trim()
+  const primary = normText(value).split(/,|&| x | e | feat\.?| ft\.?/)[0]
+  const cleaned = primary.replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  if (cleaned) return cleaned
+  return (value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
 }
 
 function normTrackKey(artist: string, title: string): string {
   const a = normArtist(artist)
-  const t = normText(title)
+  const stripped = normText(title)
     .replace(/\(.*?\)|\[.*?\]|\{.*?\}/g, ' ')
     .replace(/\s[-–—|:]\s.*$/, ' ')
-    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
+  const t = stripped || normUnicodeWords(title)
   return a && t ? `${a}::${t}` : ''
+}
+
+function normExactTrackKey(artist: string, title: string): string {
+  const a = normUnicodeWords(artist)
+  const t = normUnicodeWords(title)
+  return a && t ? `${a}::${t}` : ''
+}
+
+function playlistSlug(name: string): string {
+  return normUnicodeWords(name).replace(/\s+/g, '-').slice(0, 48) || 'playlist'
 }
 
 const CATALOG_ARTIST_GENRE = new Map<string, { genre: string; sub: string; name: string }>()
@@ -100,7 +135,7 @@ for (const t of TRACKS) {
 }
 
 // Lightweight multilingual keyword hints to infer Stormusic GENRES from Spotify inferences,
-// playlist names, wrapped genres, and artist cues.
+// playlist names, wrapped genres, sound capsule, and artist cues.
 const GENRE_KEYWORDS: [string, RegExp][] = [
   ['rock', /\b(rock|indie|grunge|britpop|shoegaze|post[- ]?punk|alt[- ]?rock|classic rock|psychedelic|garage)\b/],
   ['pop', /\b(pop|synthpop|dance pop|electropop|dream pop|bedroom pop|hyperpop|top 40|mainstream)\b/],
@@ -146,7 +181,10 @@ export function isRelevantSpotifyJson(baseName: string): boolean {
     low === 'searchqueries.json' ||
     low === 'inferences.json' ||
     low === 'userdata.json' ||
+    low === 'userattributes.json' ||
     low === 'identity.json' ||
+    low === 'marquee.json' ||
+    low === 'yoursoundcapsule.json' ||
     /^wrapped\d*\.json$/.test(low)
   )
 }
@@ -154,7 +192,8 @@ export function isRelevantSpotifyJson(baseName: string): boolean {
 function parseTimestamp(raw: unknown): number {
   if (typeof raw !== 'string' || !raw.trim()) return 0
   // Account Data uses "YYYY-MM-DD HH:MM"; Extended History uses ISO-8601 "YYYY-MM-DDTHH:MM:SSZ"
-  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T') + (raw.endsWith('Z') ? '' : 'Z')
+  const clean = raw.replace(/\[UTC\]$/i, '').trim()
+  const normalized = clean.includes('T') ? clean : clean.replace(' ', 'T') + (clean.endsWith('Z') ? '' : 'Z')
   const parsed = Date.parse(normalized)
   return Number.isFinite(parsed) ? parsed : 0
 }
@@ -166,15 +205,77 @@ function recencyFactor(ts: number, now: number): number {
   return Math.max(0.28, Math.pow(0.5, ageDays / 420))
 }
 
+function extractPlaylistItemTrack(item: any): SpotifyTrackRef | null {
+  const tr = item?.track
+  if (tr && typeof tr.trackName === 'string' && typeof tr.artistName === 'string') {
+    const title = tr.trackName.trim()
+    const artist = tr.artistName.trim()
+    if (title && artist) {
+      return {
+        title,
+        artist,
+        album: typeof tr.albumName === 'string' && tr.albumName.trim() ? tr.albumName.trim() : undefined,
+        uri: typeof tr.trackUri === 'string' && tr.trackUri.startsWith('spotify:track:') ? tr.trackUri : undefined,
+        addedAt: typeof item.addedDate === 'string' ? item.addedDate : undefined,
+      }
+    }
+  }
+
+  // Local files imported into a Spotify playlist
+  const local = item?.localTrack
+  if (local && typeof local.trackName === 'string') {
+    const title = local.trackName.trim()
+    const artist = typeof local.artistName === 'string' ? local.artistName.trim() : ''
+    if (title && artist) {
+      return {
+        title,
+        artist,
+        album: typeof local.albumName === 'string' && local.albumName.trim() ? local.albumName.trim() : undefined,
+        addedAt: typeof item.addedDate === 'string' ? item.addedDate : undefined,
+      }
+    }
+  }
+
+  // Unofficial songs uploaded as Spotify podcast episodes inside music playlists (e.g., "Treehouse - Alex G ft. Emily Yacina")
+  const ep = item?.episode
+  if (ep && typeof ep.episodeName === 'string') {
+    const rawName = ep.episodeName.trim()
+    const split = /^(.{2,80}?)\s+[-–—]\s+(.{2,80}?)(?:\s+[-–—]\s+.*)?$/.exec(rawName)
+    if (split) {
+      const partA = split[1].trim()
+      const partB = split[2].trim()
+      if (partA && partB) {
+        return {
+          title: partA,
+          artist: partB,
+          album: typeof ep.showName === 'string' && ep.showName.trim() ? ep.showName.trim() : undefined,
+          addedAt: typeof item.addedDate === 'string' ? item.addedDate : undefined,
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+function stripJsonBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+}
+
 export function parseSpotifyJsonFiles(
   entries: { name: string; baseName?: string; text: string }[],
   now = Date.now(),
+  extraWarnings: string[] = [],
 ): SpotifyParsedExport {
   const filesFound: string[] = []
+  const warnings: string[] = [...extraWarnings]
   let displayName: string | undefined
+  let fallbackUsername: string | undefined
   const playlists: SpotifyPlaylistDraft[] = []
+  const playlistNameCounts = new Map<string, number>()
   const savedTracks: SpotifyTrackRef[] = []
-  const savedTrackKeys = new Set<string>()
+  const savedTrackUris = new Set<string>()
+  const savedTrackExactKeys = new Set<string>()
   const followedArtists: string[] = []
   const followedSet = new Set<string>()
   const genreScores = new Map<string, number>()
@@ -223,7 +324,7 @@ export function parseSpotifyJsonFiles(
     const title = (ref.title || '').trim()
     const artist = (ref.artist || '').trim()
     if (!title || !artist || title === 'Unknown Track' || artist === 'Unknown Artist') return
-    const key = normTrackKey(artist, title)
+    const key = normTrackKey(artist, title) || ref.uri || normExactTrackKey(artist, title)
     if (!key) return
     const acc = tracks.get(key) ?? {
       title,
@@ -248,7 +349,10 @@ export function parseSpotifyJsonFiles(
 
   let streams = 0
   let extendedStreams = 0
+  let rawSavedTracks = 0
   let savedAlbums = 0
+  let savedArtists = 0
+  let emptyPlaylists = 0
   let playlistTracks = 0
   let searches = 0
   let inferences = 0
@@ -258,16 +362,19 @@ export function parseSpotifyJsonFiles(
     const low = baseName.toLowerCase()
     let data: any
     try {
-      data = JSON.parse(entry.text)
+      data = JSON.parse(stripJsonBom(entry.text))
     } catch {
+      warnings.push(`Arquivo JSON malformado ignorado: ${baseName}`)
       continue
     }
 
-    // 1. Userdata / Identity
-    if (low === 'userdata.json' || low === 'identity.json') {
+    // 1. Userdata / Identity / UserAttributes
+    if (low === 'userdata.json' || low === 'identity.json' || low === 'userattributes.json') {
       filesFound.push(baseName)
-      const name = data?.displayName || data?.username
-      if (typeof name === 'string' && name.trim() && !displayName) displayName = name.trim()
+      const dn = typeof data?.displayName === 'string' ? data.displayName.trim() : ''
+      const un = typeof data?.username === 'string' ? data.username.trim() : ''
+      if (dn && !displayName) displayName = dn
+      if (un && !fallbackUsername) fallbackUsername = un
       continue
     }
 
@@ -276,41 +383,42 @@ export function parseSpotifyJsonFiles(
       filesFound.push(baseName)
       for (const pl of data.playlists) {
         if (!pl || typeof pl.name !== 'string') continue
-        const name = pl.name.trim()
-        if (!name) continue
-        detectGenresFromText(`${name} ${pl.description || ''}`, 1.2, genreScores)
+        const rawName = pl.name.trim()
+        if (!rawName) continue
+        detectGenresFromText(`${rawName} ${pl.description || ''}`, 1.2, genreScores)
         const items: SpotifyTrackRef[] = []
-        const seenInPlaylist = new Set<string>()
+        const seenUris = new Set<string>()
+        const seenExact = new Set<string>()
         for (const item of Array.isArray(pl.items) ? pl.items : []) {
-          const tr = item?.track
-          if (!tr || typeof tr.trackName !== 'string' || typeof tr.artistName !== 'string') continue
-          const title = tr.trackName.trim()
-          const artist = tr.artistName.trim()
-          if (!title || !artist) continue
-          const dedup = (typeof tr.trackUri === 'string' && tr.trackUri) || normTrackKey(artist, title)
-          if (dedup && seenInPlaylist.has(dedup)) continue
-          if (dedup) seenInPlaylist.add(dedup)
-          const ref: SpotifyTrackRef = {
-            title,
-            artist,
-            album: typeof tr.albumName === 'string' && tr.albumName.trim() ? tr.albumName.trim() : undefined,
-            uri: typeof tr.trackUri === 'string' && tr.trackUri.startsWith('spotify:track:') ? tr.trackUri : undefined,
-            addedAt: typeof item.addedDate === 'string' ? item.addedDate : undefined,
-          }
+          const ref = extractPlaylistItemTrack(item)
+          if (!ref) continue
+          const exactKey = normExactTrackKey(ref.artist, ref.title)
+          if (ref.uri && seenUris.has(ref.uri)) continue
+          if (exactKey && seenExact.has(exactKey)) continue
+          if (ref.uri) seenUris.add(ref.uri)
+          if (exactKey) seenExact.add(exactKey)
           items.push(ref)
           playlistTracks++
           bumpTrack(ref, 1.8)
-          bumpArtist(artist, 0.9)
+          bumpArtist(ref.artist, 0.9)
         }
-        if (items.length) {
-          playlists.push({
-            name,
-            description: typeof pl.description === 'string' && pl.description.trim() ? pl.description.trim() : undefined,
-            lastModified: typeof pl.lastModifiedDate === 'string' ? pl.lastModifiedDate : undefined,
-            source: 'spotify-export',
-            tracks: items,
-          })
+        if (!items.length) {
+          emptyPlaylists++
+          continue
         }
+        const nameKey = normUnicodeWords(rawName)
+        const occ = (playlistNameCounts.get(nameKey) ?? 0) + 1
+        playlistNameCounts.set(nameKey, occ)
+        const finalName = occ === 1 ? rawName : `${rawName} (${occ})`
+        const spotifyId = `export:${playlistSlug(rawName)}:${occ}`
+        playlists.push({
+          name: finalName,
+          description: typeof pl.description === 'string' && pl.description.trim() ? pl.description.trim() : undefined,
+          lastModified: typeof pl.lastModifiedDate === 'string' ? pl.lastModifiedDate : undefined,
+          spotifyId,
+          source: 'spotify-export',
+          tracks: items,
+        })
       }
       continue
     }
@@ -323,15 +431,19 @@ export function parseSpotifyJsonFiles(
           const title = typeof t?.track === 'string' ? t.track.trim() : ''
           const artist = typeof t?.artist === 'string' ? t.artist.trim() : ''
           if (!title || !artist) continue
+          rawSavedTracks++
+          const uri = typeof t.uri === 'string' && t.uri.startsWith('spotify:track:') ? t.uri : undefined
           const ref: SpotifyTrackRef = {
             title,
             artist,
             album: typeof t.album === 'string' && t.album.trim() ? t.album.trim() : undefined,
-            uri: typeof t.uri === 'string' && t.uri.startsWith('spotify:track:') ? t.uri : undefined,
+            uri,
           }
-          const k = normTrackKey(artist, title)
-          if (k && !savedTrackKeys.has(k)) {
-            savedTrackKeys.add(k)
+          const exactKey = normExactTrackKey(artist, title)
+          const isDup = (uri && savedTrackUris.has(uri)) || (exactKey && savedTrackExactKeys.has(exactKey))
+          if (!isDup) {
+            if (uri) savedTrackUris.add(uri)
+            if (exactKey) savedTrackExactKeys.add(exactKey)
             savedTracks.push(ref)
           }
           bumpTrack(ref, 4.0, { liked: true })
@@ -350,7 +462,14 @@ export function parseSpotifyJsonFiles(
       if (Array.isArray(data.artists)) {
         for (const a of data.artists) {
           const name = typeof a?.name === 'string' ? a.name.trim() : ''
-          if (name) bumpArtist(name, 2.5)
+          if (!name) continue
+          savedArtists++
+          bumpArtist(name, 2.5)
+          const k = normArtist(name)
+          if (k && !followedSet.has(k)) {
+            followedSet.add(k)
+            followedArtists.push(name)
+          }
         }
       }
       continue
@@ -367,12 +486,10 @@ export function parseSpotifyJsonFiles(
         streams++
         const rec = recencyFactor(parseTimestamp(row.endTime), now)
         if (ms >= 30_000) {
-          // Full or substantial listen: scale softly up to ~3 min
           const durWeight = 0.8 + Math.min(ms / 180_000, 1.4) * 0.7
           bumpTrack({ title, artist }, durWeight * rec, { plays: 1, ms })
           bumpArtist(artist, durWeight * 0.75 * rec, 1, ms)
         } else if (ms >= 2_000 && ms < 20_000) {
-          // Quick skip signal
           bumpTrack({ title, artist }, -0.45 * rec, { ms, skipped: 1 })
           bumpArtist(artist, -0.1 * rec, 0, ms)
         }
@@ -407,10 +524,13 @@ export function parseSpotifyJsonFiles(
       continue
     }
 
-    // 6. Follow.json
+    // 6. Follow.json (supports both modern userIsFollowing and legacy following)
     if (low === 'follow.json' && data && typeof data === 'object') {
       filesFound.push(baseName)
-      const list = Array.isArray(data.following) ? data.following : []
+      const list = [
+        ...(Array.isArray(data.following) ? data.following : []),
+        ...(Array.isArray(data.userIsFollowing) ? data.userIsFollowing : []),
+      ]
       for (const name of list) {
         if (typeof name !== 'string' || !name.trim()) continue
         const clean = name.trim()
@@ -449,7 +569,47 @@ export function parseSpotifyJsonFiles(
       continue
     }
 
-    // 9. Wrapped*.json
+    // 9. Marquee.json (Spotify artist listener affinity segments)
+    if (low === 'marquee.json' && Array.isArray(data)) {
+      filesFound.push(baseName)
+      for (const row of data) {
+        const artistName = typeof row?.artistName === 'string' ? row.artistName.trim() : ''
+        if (!artistName) continue
+        const seg = typeof row?.segment === 'string' ? row.segment.toLowerCase() : ''
+        const weight = seg.includes('super') ? 4.0
+          : seg.includes('moderate') ? 2.4
+            : seg.includes('light') ? 1.2
+              : 0.7
+        bumpArtist(artistName, weight)
+      }
+      continue
+    }
+
+    // 10. YourSoundCapsule.json (recent Spotify listening snapshots)
+    if (low === 'yoursoundcapsule.json' && data && typeof data === 'object') {
+      filesFound.push(baseName)
+      const statRows = Array.isArray(data.stats) ? data.stats : []
+      for (const period of statRows) {
+        const rec = recencyFactor(parseTimestamp(period?.date), now)
+        if (Array.isArray(period?.topArtists)) {
+          for (const a of period.topArtists) {
+            const name = typeof a?.name === 'string' ? a.name.trim() : ''
+            if (!name) continue
+            const cnt = typeof a?.streamCount === 'number' && Number.isFinite(a.streamCount) ? a.streamCount : 1
+            bumpArtist(name, Math.min(8, 1.5 + Math.log1p(cnt) * 1.4) * rec)
+          }
+        }
+        if (Array.isArray(period?.topGenres)) {
+          for (const g of period.topGenres) {
+            const name = typeof g?.name === 'string' ? g.name : typeof g === 'string' ? g : ''
+            if (name) detectGenresFromText(name, 2.2 * rec, genreScores)
+          }
+        }
+      }
+      continue
+    }
+
+    // 11. Wrapped*.json
     if (/^wrapped\d*\.json$/.test(low) && data && typeof data === 'object') {
       filesFound.push(baseName)
       const walk = (node: any, depth = 0) => {
@@ -470,6 +630,8 @@ export function parseSpotifyJsonFiles(
       walk(data)
     }
   }
+
+  if (!displayName && fallbackUsername) displayName = fallbackUsername
 
   if (!filesFound.length) {
     throw new Error('Nenhum arquivo JSON do Spotify reconhecido foi encontrado. Envie o .zip de "Baixe seus dados" ou os arquivos .json extraídos.')
@@ -537,6 +699,7 @@ export function parseSpotifyJsonFiles(
   return {
     displayName,
     filesFound: [...new Set(filesFound)],
+    warnings: [...new Set(warnings)],
     playlists,
     savedTracks,
     followedArtists,
@@ -549,8 +712,11 @@ export function parseSpotifyJsonFiles(
       streams,
       extendedStreams,
       savedTracks: savedTracks.length,
+      rawSavedTracks,
       savedAlbums,
+      savedArtists,
       playlists: playlists.length,
+      emptyPlaylists,
       playlistTracks,
       followedArtists: followedArtists.length,
       searches,
@@ -562,18 +728,32 @@ export function parseSpotifyJsonFiles(
 export async function parseSpotifyFiles(files: File[], now = Date.now()): Promise<SpotifyParsedExport> {
   if (!files.length) throw new Error('Selecione o arquivo .zip do Spotify ou os arquivos .json.')
   const jsonEntries: { name: string; baseName: string; text: string }[] = []
+  const warnings: string[] = []
 
   for (const file of files) {
     const low = file.name.toLowerCase()
-    if (low.endsWith('.zip') || file.type === 'application/zip' || file.type === 'application/x-zip-compressed') {
+    const looksZip = low.endsWith('.zip') || file.type === 'application/zip' || file.type === 'application/x-zip-compressed'
+    const looksJson = low.endsWith('.json') || file.type === 'application/json'
+
+    if (looksZip || !looksJson) {
       const buffer = await file.arrayBuffer()
-      if (!isZipBytes(new Uint8Array(buffer))) {
+      const bytes = new Uint8Array(buffer)
+      if (isZipBytes(bytes)) {
+        const report = await extractJsonFromZipWithReport(buffer, (base) => isRelevantSpotifyJson(base))
+        jsonEntries.push(...report.entries)
+        warnings.push(...report.warnings)
+        continue
+      }
+      if (looksZip) {
         throw new Error(`O arquivo "${file.name}" não parece ser um ZIP válido.`)
       }
-      const extracted = await extractJsonFromZip(buffer, (base) => isRelevantSpotifyJson(base))
-      jsonEntries.push(...extracted)
-    } else if (low.endsWith('.json') || file.type === 'application/json') {
-      const text = await file.text()
+      // Fall through to try parsing as JSON if MIME/extension was generic (e.g. Android content URI)
+      const text = stripJsonBom(new TextDecoder('utf-8').decode(bytes))
+      if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
+        jsonEntries.push({ name: file.name, baseName: file.name.split('/').pop() || file.name, text })
+      }
+    } else {
+      const text = stripJsonBom(await file.text())
       jsonEntries.push({ name: file.name, baseName: file.name.split('/').pop() || file.name, text })
     }
   }
@@ -582,7 +762,7 @@ export async function parseSpotifyFiles(files: File[], now = Date.now()): Promis
     throw new Error('Nenhum arquivo JSON compatível encontrado. Envie o .zip de "Baixe seus dados" do Spotify ou arquivos .json como Playlist1.json, YourLibrary.json e StreamingHistory_music_0.json.')
   }
 
-  return parseSpotifyJsonFiles(jsonEntries, now)
+  return parseSpotifyJsonFiles(jsonEntries, now, warnings)
 }
 
 export function mergeSpotifyIntoProfile(existing: Profile | null, parsed: SpotifyParsedExport): Profile {
@@ -591,7 +771,6 @@ export function mergeSpotifyIntoProfile(existing: Profile | null, parsed: Spotif
     if (GENRES.some(known => known.id === g)) genres.add(g)
   }
   if (!genres.size) {
-    // Sensible neutral fallback if the Spotify export had only niche/unmapped artist names.
     genres.add('pop')
     genres.add('rock')
   }
@@ -620,6 +799,30 @@ export function mergeSpotifyIntoProfile(existing: Profile | null, parsed: Spotif
   }
 }
 
+function compactRef(ref: SpotifyTrackRef): SpotifyTrackRef {
+  const out: SpotifyTrackRef = { title: ref.title, artist: ref.artist }
+  if (ref.album) out.album = ref.album
+  if (ref.uri) out.uri = ref.uri
+  if (ref.durationSec) out.durationSec = ref.durationSec
+  return out
+}
+
+function safeSetItem(storage: Storage, key: string, value: string): boolean {
+  try {
+    storage.setItem(key, value)
+    return true
+  } catch {
+    // Reclaim acceleration cache space first if WebView localStorage quota is tight.
+    try {
+      storage.removeItem('ytm.spotifyResolveCache.v1')
+      storage.setItem(key, value)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 let cachedSpotifyStorage: Storage | null = null
 let cachedSpotifyRaw: string | null | undefined = undefined
 let cachedSpotifyValue: SpotifyTasteSnapshot | null = null
@@ -643,28 +846,115 @@ export function loadSpotifyTaste(storage: Storage = localStorage): SpotifyTasteS
 
 export function saveSpotifyTaste(snapshot: SpotifyTasteSnapshot, storage: Storage = localStorage) {
   const serialized = JSON.stringify(snapshot)
-  storage.setItem(SPOTIFY_TASTE_KEY, serialized)
+  safeSetItem(storage, SPOTIFY_TASTE_KEY, serialized)
   cachedSpotifyStorage = storage; cachedSpotifyRaw = serialized; cachedSpotifyValue = snapshot
 }
 
 export function clearSpotifyTaste(storage: Storage = localStorage) {
   storage.removeItem(SPOTIFY_TASTE_KEY)
   storage.removeItem(SPOTIFY_PENDING_LIKES_KEY)
+  storage.removeItem(SPOTIFY_LIKES_SYNC_KEY)
   if (storage === cachedSpotifyStorage) { cachedSpotifyRaw = null; cachedSpotifyValue = null }
 }
 
-export function loadPendingSpotifyLikes(storage: Storage = localStorage): SpotifyTrackRef[] {
+export function loadSpotifyLikesSync(storage: Storage = localStorage): SpotifyLikesSyncState | null {
   try {
-    const raw = JSON.parse(storage.getItem(SPOTIFY_PENDING_LIKES_KEY) || '[]')
-    return Array.isArray(raw) ? raw : []
+    const raw = storage.getItem(SPOTIFY_LIKES_SYNC_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SpotifyLikesSyncState>
+      if (parsed && parsed.version === 2 && Array.isArray(parsed.pending)) {
+        const pending = parsed.pending.filter((t): t is SpotifyTrackRef => !!t && typeof t.title === 'string' && typeof t.artist === 'string')
+        const unmatched = Array.isArray(parsed.unmatched)
+          ? parsed.unmatched.filter((t): t is SpotifyTrackRef => !!t && typeof t.title === 'string' && typeof t.artist === 'string')
+          : []
+        const resolvedCount = typeof parsed.resolvedCount === 'number' && Number.isFinite(parsed.resolvedCount) ? parsed.resolvedCount : 0
+        const total = Math.max(
+          typeof parsed.total === 'number' && Number.isFinite(parsed.total) ? parsed.total : 0,
+          resolvedCount + pending.length + unmatched.length,
+        )
+        return {
+          version: 2,
+          total,
+          resolvedCount,
+          pending,
+          unmatched,
+          paused: !!parsed.paused,
+          updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+        }
+      }
+    }
+    // Migrate legacy pending likes queue cleanly
+    const legacyRaw = storage.getItem(SPOTIFY_PENDING_LIKES_KEY)
+    if (legacyRaw) {
+      const list = JSON.parse(legacyRaw)
+      if (Array.isArray(list) && list.length) {
+        const pending = list.filter((t): t is SpotifyTrackRef => !!t && typeof t.title === 'string' && typeof t.artist === 'string').map(compactRef)
+        const migrated: SpotifyLikesSyncState = {
+          version: 2,
+          total: pending.length,
+          resolvedCount: 0,
+          pending,
+          unmatched: [],
+          paused: false,
+          updatedAt: Date.now(),
+        }
+        saveSpotifyLikesSync(migrated, storage)
+        storage.removeItem(SPOTIFY_PENDING_LIKES_KEY)
+        return migrated
+      }
+    }
+    return null
   } catch {
-    return []
+    return null
   }
 }
 
-export function savePendingSpotifyLikes(tracks: SpotifyTrackRef[], storage: Storage = localStorage) {
-  // Cap queue to keep localStorage fast and compact.
-  storage.setItem(SPOTIFY_PENDING_LIKES_KEY, JSON.stringify(tracks.slice(0, 500)))
+export function saveSpotifyLikesSync(state: SpotifyLikesSyncState | null, storage: Storage = localStorage) {
+  if (!state || (!state.pending.length && !state.unmatched.length)) {
+    storage.removeItem(SPOTIFY_LIKES_SYNC_KEY)
+    storage.removeItem(SPOTIFY_PENDING_LIKES_KEY)
+    return
+  }
+  const normalized: SpotifyLikesSyncState = {
+    version: 2,
+    total: Math.max(state.total, state.resolvedCount + state.pending.length + state.unmatched.length),
+    resolvedCount: state.resolvedCount,
+    pending: state.pending.map(compactRef),
+    unmatched: state.unmatched.map(compactRef),
+    paused: !!state.paused,
+    updatedAt: Date.now(),
+  }
+  safeSetItem(storage, SPOTIFY_LIKES_SYNC_KEY, JSON.stringify(normalized))
+  storage.removeItem(SPOTIFY_PENDING_LIKES_KEY)
+}
+
+export function loadPendingSpotifyLikes(storage: Storage = localStorage): SpotifyTrackRef[] {
+  return loadSpotifyLikesSync(storage)?.pending ?? []
+}
+
+export function savePendingSpotifyLikes(
+  tracks: SpotifyTrackRef[],
+  storage: Storage = localStorage,
+  opts?: { total?: number; resolvedCount?: number; unmatched?: SpotifyTrackRef[]; paused?: boolean },
+) {
+  if (!tracks.length && !(opts?.unmatched?.length)) {
+    saveSpotifyLikesSync(null, storage)
+    return
+  }
+  const prev = loadSpotifyLikesSync(storage)
+  const pending = tracks.map(compactRef)
+  const unmatched = (opts?.unmatched ?? prev?.unmatched ?? []).map(compactRef)
+  const resolvedCount = opts?.resolvedCount ?? prev?.resolvedCount ?? 0
+  const total = Math.max(opts?.total ?? prev?.total ?? 0, resolvedCount + pending.length + unmatched.length)
+  saveSpotifyLikesSync({
+    version: 2,
+    total,
+    resolvedCount,
+    pending,
+    unmatched,
+    paused: opts?.paused ?? prev?.paused ?? false,
+    updatedAt: Date.now(),
+  }, storage)
 }
 
 export function extractSpotifyPlaylistId(input: string): string | null {

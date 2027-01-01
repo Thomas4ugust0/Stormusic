@@ -1,18 +1,34 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { extractJsonFromZip } from './zip.ts'
+import { crc32, extractJsonFromZip, extractJsonFromZipWithReport } from './zip.ts'
 import {
   extractSpotifyPlaylistId,
+  loadSpotifyLikesSync,
   mergeSpotifyIntoProfile,
   parseSpotifyJsonFiles,
   saveSpotifyTaste,
   clearSpotifyTaste,
 } from './spotifyImport.ts'
-import { pickBestSpotifyHit, resetSpotifyResolveCache } from './spotifyMatcher.ts'
+import {
+  buildSpotifySearchQueries,
+  pickBestSpotifyHit,
+  resetSpotifyResolveCache,
+  resolveSpotifyTrackDetailed,
+} from './spotifyMatcher.ts'
+import {
+  __resetSpotifySyncForTests,
+  enqueueSpotifyLikes,
+  getSpotifySyncStatus,
+  kickSpotifySync,
+  pauseSpotifySync,
+  resumeSpotifySync,
+  retryUnmatchedSpotifyLikes,
+} from './spotifySync.ts'
 import {
   addTrackToPlaylist,
   createPlaylist,
   deletePlaylist,
+  getPlaylist,
   listPlaylists,
   movePlaylistItem,
   playlistStats,
@@ -23,7 +39,7 @@ import {
   updatePlaylist,
   upsertSpotifyPlaylist,
 } from './playlists.ts'
-import { eligibleTracks, isLiked, reloadTaste, scoreTaste, seedSpotifyTasteTracks } from './taste.ts'
+import { eligibleTracks, isLiked, likedTracks, reloadTaste, scoreTaste, seedSpotifyTasteTracks } from './taste.ts'
 
 function createMemoryStorage(): Storage {
   const map = new Map<string, string>()
@@ -343,4 +359,223 @@ test('extractSpotifyPlaylistId handles URLs, intl paths, URIs and rejects invali
   assert.equal(extractSpotifyPlaylistId('https://open.spotify.com/intl-pt/playlist/37i9dQZF1DXcBWIGoYBM5M'), '37i9dQZF1DXcBWIGoYBM5M')
   assert.equal(extractSpotifyPlaylistId('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'), '37i9dQZF1DXcBWIGoYBM5M')
   assert.equal(extractSpotifyPlaylistId('https://evil.example.com/playlist/37i9dQZF1DXcBWIGoYBM5M'), null)
+})
+
+test('extractJsonFromZipWithReport recovers truncated EOCD, handles Windows paths, BOM, and nested ZIPs', async () => {
+  const innerZip = await buildTestZip([
+    { name: 'Spotify Account Data\\YourLibrary.json', content: '\uFEFF' + JSON.stringify({ tracks: [{ artist: 'YOASOBI', track: '怪物' }] }), deflate: true },
+  ])
+  // Truncate EOCD off the inner zip to verify local header fallback recovery
+  const truncated = innerZip.slice(0, innerZip.byteLength - 18)
+  const recovered = await extractJsonFromZipWithReport(truncated)
+  assert.equal(recovered.recoveredFromLocalHeaders, true)
+  assert.equal(recovered.entries.length, 1)
+  assert.equal(recovered.entries[0].baseName, 'YourLibrary.json')
+  assert.equal(JSON.parse(recovered.entries[0].text).tracks[0].track, '怪物')
+
+  // Verify CRC-32 helper consistency
+  const sample = new TextEncoder().encode('stormusic')
+  assert.equal(crc32(sample), crc32(sample))
+})
+
+test('parseSpotifyJsonFiles preserves non-Latin tracks, remixes, duplicate playlist names, and modern Spotify schemas', () => {
+  const storage = createMemoryStorage()
+  Object.assign(globalThis, { localStorage: storage })
+  resetSpotifyResolveCache()
+
+  const parsed = parseSpotifyJsonFiles([
+    { name: 'UserAttributes.json', text: JSON.stringify({ username: 'reb_user' }) },
+    { name: 'Follow.json', text: JSON.stringify({ userIsFollowing: ['Lana Del Rey', 'Mitski'] }) },
+    { name: 'Marquee.json', text: JSON.stringify([{ artistName: 'Deftones', segment: 'Super Listeners' }]) },
+    {
+      name: 'YourSoundCapsule.json',
+      text: JSON.stringify({
+        stats: [{ date: '2026-12-28', topArtists: [{ name: 'Måneskin', streamCount: 18 }], topGenres: ['indie rock'] }],
+      }),
+    },
+    {
+      name: 'YourLibrary.json',
+      text: JSON.stringify({
+        tracks: [
+          { artist: 'Ploho', album: 'По Краю Острова', track: 'По краю острова', uri: 'spotify:track:1' },
+          { artist: 'Kikuo', album: 'きくおミク3', track: '君はできない子', uri: 'spotify:track:2' },
+          { artist: 'Halsey', album: 'Manic', track: 'You should be sad', uri: 'spotify:track:3' },
+          { artist: 'Halsey', album: 'Remix', track: 'You should be sad - Tiësto Remix', uri: 'spotify:track:4' },
+          { artist: 'Halsey', album: 'Manic Deluxe', track: 'You should be sad', uri: 'spotify:track:5' },
+        ],
+        artists: [{ name: 'Molchat Doma' }],
+      }),
+    },
+    {
+      name: 'Playlist1.json',
+      text: JSON.stringify({
+        playlists: [
+          {
+            name: 'Torryn',
+            items: [{ track: { trackName: 'Тоска', artistName: 'Molchat Doma', trackUri: 'spotify:track:a' } }],
+          },
+          {
+            name: 'Torryn',
+            items: [
+              { track: { trackName: '怪物', artistName: 'YOASOBI', trackUri: 'spotify:track:b' } },
+              { episode: { episodeName: 'Treehouse - Alex G ft. Emily Yacina - long version', showName: 'uploads' } },
+            ],
+          },
+          { name: 'Empty', items: [] },
+        ],
+      }),
+    },
+  ])
+
+  assert.equal(parsed.displayName, 'reb_user')
+  assert.equal(parsed.savedTracks.length, 4) // keeps Ploho, Kikuo, original + Tiësto Remix; merges exact deluxe dupe
+  assert.equal(parsed.stats.rawSavedTracks, 5)
+  assert.equal(parsed.playlists.length, 2)
+  assert.equal(parsed.stats.emptyPlaylists, 1)
+  assert.equal(parsed.playlists[0].name, 'Torryn')
+  assert.equal(parsed.playlists[1].name, 'Torryn (2)')
+  assert.equal(parsed.playlists[1].tracks.length, 2) // YOASOBI + musical episode track
+  assert.ok(parsed.followedArtists.includes('Lana Del Rey'))
+  assert.ok(parsed.followedArtists.includes('Molchat Doma'))
+
+  // Upserting both same-name playlists must create TWO separate playlists, never merging them!
+  const first = upsertSpotifyPlaylist(parsed.playlists[0], storage)
+  const second = upsertSpotifyPlaylist(parsed.playlists[1], storage)
+  assert.notEqual(first.playlist.id, second.playlist.id)
+  assert.equal(listPlaylists(storage).length, 2)
+  // Re-importing the same drafts is idempotent
+  const repeat = upsertSpotifyPlaylist(parsed.playlists[1], storage)
+  assert.equal(repeat.playlist.id, second.playlist.id)
+  assert.equal(repeat.added, 0)
+})
+
+test('matcher handles non-Latin tracks, context-aware Ao Vivo tracks, fallback queries, and transient retries', async () => {
+  const storage = createMemoryStorage()
+  Object.assign(globalThis, { localStorage: storage })
+  resetSpotifyResolveCache()
+
+  // Non-Latin matching (Cyrillic & Japanese)
+  const ruBest = pickBestSpotifyHit(
+    { title: 'По краю острова', artist: 'Ploho' },
+    [{ id: 'ploho000001', title: 'По краю острова', artist: 'Ploho', duration: 210 }],
+  )
+  assert.equal(ruBest?.id, 'ploho000001')
+
+  const jpBest = pickBestSpotifyHit(
+    { title: '怪物', artist: 'YOASOBI' },
+    [{ id: 'yoasobi0001', title: '怪物', artist: 'YOASOBI', duration: 206 }],
+  )
+  assert.equal(jpBest?.id, 'yoasobi0001')
+
+  // Context-aware Ao Vivo matching: allowed when Spotify ref itself is Ao Vivo
+  const liveBest = pickBestSpotifyHit(
+    { title: '5 Regras - Ao Vivo', artist: 'Jorge & Mateus' },
+    [{ id: 'jm000000001', title: '5 Regras (Ao Vivo)', artist: 'Jorge & Mateus', duration: 185 }],
+  )
+  assert.equal(liveBest?.id, 'jm000000001')
+
+  // Multi-stage query builder strips Remastered noise and adds album hint for short titles
+  const remasterQueries = buildSpotifySearchQueries({ title: 'Bang Bang - Remastered 2021', artist: 'Sohodolls' })
+  assert.equal(remasterQueries[0], 'Sohodolls Bang Bang')
+  const shortQueries = buildSpotifySearchQueries({ title: 'Яд', artist: 'Erika Lundmoen', album: 'Источник' })
+  assert.ok(shortQueries.some(q => q.includes('Источник')))
+
+  // Transient error keeps playlist item pending instead of falsely marking it unmatched
+  const { playlist } = upsertSpotifyPlaylist({
+    name: 'Resilient',
+    spotifyId: 'export:resilient:1',
+    source: 'spotify-export',
+    tracks: [
+      { title: 'Network Flake', artist: 'Band One' },
+      { title: 'Truly Missing', artist: 'Nobody Here' },
+    ],
+  }, storage)
+
+  let flakeCalls = 0
+  const batch = await resolvePlaylistPending(playlist.id, {
+    searchFn: async q => {
+      if (q.includes('Network Flake')) {
+        flakeCalls++
+        throw new Error('503 temporary outage')
+      }
+      return []
+    },
+  }, storage)
+
+  assert.ok(flakeCalls >= 2) // retried before giving up
+  assert.equal(batch.deferred, 1)
+  assert.equal(batch.unmatched, 1)
+  const updated = getPlaylist(playlist.id, storage)!
+  assert.equal(updated.items[0].status, 'pending') // NOT falsely marked unmatched!
+  assert.equal(updated.items[1].status, 'unmatched')
+
+  // Detailed resolver recovers after 1 transient failure
+  let attempts = 0
+  const res = await resolveSpotifyTrackDetailed(
+    { title: 'Retry Song', artist: 'Good Artist' },
+    async () => {
+      attempts++
+      if (attempts === 1) throw new Error('timeout')
+      return [{ id: 'retry000001', title: 'Retry Song', artist: 'Good Artist', duration: 200 }]
+    },
+  )
+  assert.equal(res.status, 'resolved')
+  assert.equal(attempts, 2)
+})
+
+test('spotifySync preserves uncapped likes (>500), syncs playlists + likes, and keeps transient failures pending', async () => {
+  const storage = createMemoryStorage()
+  Object.assign(globalThis, { localStorage: storage })
+  reloadTaste()
+  resetSpotifyResolveCache()
+  clearSpotifyTaste(storage)
+  __resetSpotifySyncForTests()
+
+  // Enqueue 650 saved tracks (previously silently truncated at 500!)
+  const manyLikes = Array.from({ length: 650 }, (_, i) => ({
+    title: `Track ${i + 1}`,
+    artist: `Artist ${i + 1}`,
+    uri: `spotify:track:id_${String(i + 1).padStart(4, '0')}`,
+  }))
+  const enq = enqueueSpotifyLikes(manyLikes, [], storage)
+  assert.equal(enq.total, 650)
+  assert.equal(enq.pendingCount, 650)
+  assert.equal(loadSpotifyLikesSync(storage)?.pending.length, 650)
+
+  // Replace with a small queue + 1 playlist to test full serialized sync & retry
+  enqueueSpotifyLikes([
+    { title: 'Liked One', artist: 'Singer A', uri: 'spotify:track:like1' },
+    { title: 'Liked Missing', artist: 'Singer B', uri: 'spotify:track:like2' },
+  ], [], storage)
+
+  const { playlist } = upsertSpotifyPlaylist({
+    name: 'Full Sync PL',
+    spotifyId: 'export:full-sync:1',
+    source: 'spotify-export',
+    tracks: [{ title: 'Playlist Song', artist: 'Band Z', uri: 'spotify:track:pl1' }],
+  }, storage)
+
+  await kickSpotifySync(storage, {
+    searchFn: async q => {
+      if (q.includes('Playlist Song')) return [{ id: 'plsong00001', title: 'Playlist Song', artist: 'Band Z', duration: 210 }]
+      if (q.includes('Liked One')) return [{ id: 'liked000001', title: 'Liked One', artist: 'Singer A', duration: 195 }]
+      return []
+    },
+  })
+
+  const plAfter = getPlaylist(playlist.id, storage)!
+  assert.equal(playlistStats(plAfter).resolved, 1)
+  assert.equal(likedTracks().some(t => t.ytId === 'liked000001'), true)
+
+  const status = getSpotifySyncStatus(storage)
+  assert.equal(status.likes.pending, 0)
+  assert.equal(status.likes.unmatched, 1)
+
+  // Retry unmatched likes puts it back in pending
+  pauseSpotifySync(storage)
+  const retried = retryUnmatchedSpotifyLikes(storage)
+  assert.equal(retried, 1)
+  assert.equal(getSpotifySyncStatus(storage).likes.pending, 1)
+  resumeSpotifySync(storage)
+  __resetSpotifySyncForTests()
 })

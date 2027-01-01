@@ -48,9 +48,19 @@ import SpotifyImportModal, { type SpotifyImportResult } from './components/Spoti
 import Confirm from './components/Confirm'
 import { backupTaste } from './lib/safety'
 import { getMode } from './lib/stream'
-import { rememberDuration, knownDuration, rememberTrackInfo, seedSpotifyTasteTracks, artistCompactKey, artistKey, titleKey, sameSong, rememberArtistSeed } from './lib/taste'
-import { loadPendingSpotifyLikes, loadSpotifyTaste, savePendingSpotifyLikes } from './lib/spotifyImport'
-import { resolveSpotifyBatch } from './lib/spotifyMatcher'
+import { rememberDuration, knownDuration, rememberTrackInfo, artistCompactKey, artistKey, titleKey, sameSong, rememberArtistSeed } from './lib/taste'
+import { loadSpotifyTaste } from './lib/spotifyImport'
+import {
+  getSpotifySyncStatus,
+  kickSpotifySync,
+  pauseSpotifySync,
+  resumeSpotifySync,
+  retryUnmatchedSpotifyLikes,
+  setSpotifySyncOnline,
+  subscribeSpotifyLikesAdded,
+  subscribeSpotifySync,
+  type SpotifySyncStatus,
+} from './lib/spotifySync'
 import { createPlaylist, listPlaylists, playlistStats, resolvedPlaylistTracks, restorePlaylist } from './lib/playlists'
 import { trackAmbient } from './lib/artworkColor'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -744,6 +754,7 @@ export default function App() {
   const [toast, setToast] = useState('')
   const [profileOpen, setProfileOpen] = useState(false)
   const [spotifyImportOpen, setSpotifyImportOpen] = useState(false)
+  const [spotifySync, setSpotifySync] = useState<SpotifySyncStatus>(() => getSpotifySyncStatus())
   const [playlistsRev, setPlaylistsRev] = useState(0)
   const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null)
   const [addToPlaylistTrack, setAddToPlaylistTrack] = useState<Track | null>(null)
@@ -1817,35 +1828,27 @@ export default function App() {
     return () => removeEventListener('stormusic-playlists', onPlaylists)
   }, [])
 
-  // Gently hydrate remaining Spotify saved likes in the background when online.
+  // Unified resilient Spotify sync coordinator (playlists + uncapped likes, single serialized worker).
   useEffect(() => {
-    if (!profile || !online || libraryError) return
-    const pending = loadPendingSpotifyLikes()
-    if (!pending.length) return
-    const controller = new AbortController()
-    const timer = setTimeout(() => {
-      const batch = pending.slice(0, 6)
-      const rest = pending.slice(6)
-      void resolveSpotifyBatch(batch, { concurrency: 1, signal: controller.signal }).then(results => {
-        if (controller.signal.aborted) return
-        savePendingSpotifyLikes(rest)
-        const resolved = results
-          .filter((r): r is { item: typeof batch[number]; track: Track } => !!r.track)
-          .map(r => ({ track: r.track, liked: true, score: 4 }))
-        if (resolved.length) {
-          const { addedLikes } = seedSpotifyTasteTracks(resolved)
-          if (addedLikes.length) {
-            setFb(current => ({
-              ...current,
-              liked: [...new Set([...current.liked, ...addedLikes.map(t => t.id)])],
-            }))
-            setTasteRev(r => r + 1)
-          }
-        }
-      }).catch(() => {})
-    }, 4500)
-    return () => { clearTimeout(timer); controller.abort() }
-  }, [profile, online, libraryError, tasteRev])
+    const unsubStatus = subscribeSpotifySync(setSpotifySync)
+    const unsubLikes = subscribeSpotifyLikesAdded(addedLikes => {
+      setFb(current => ({
+        ...current,
+        liked: [...new Set([...current.liked, ...addedLikes.map(t => t.id)])],
+      }))
+      setTasteRev(r => r + 1)
+    })
+    return () => {
+      unsubStatus()
+      unsubLikes()
+    }
+  }, [])
+
+  useEffect(() => {
+    const ready = !!profile && online && !libraryError
+    setSpotifySyncOnline(ready)
+    if (ready) void kickSpotifySync()
+  }, [profile, online, libraryError])
 
   const userPlaylists = useMemo(() => listPlaylists(), [playlistsRev])
   const userPlaylistCards = useMemo(
@@ -2158,7 +2161,9 @@ export default function App() {
                     <div className="w-14 h-14 shrink-0 bg-[#2d1318] text-[#ff4e6b] grid place-items-center">
                       <ThumbUpIcon size={20} filled />
                     </div>
-                    <span className="text-[13px] font-semibold leading-tight line-clamp-2">Curtidas ({liked.length})</span>
+                    <span className="text-[13px] font-semibold leading-tight line-clamp-2 tabular-nums">
+                      Curtidas ({liked.length}{spotifySync.likes.pending > 0 ? `/${liked.length + spotifySync.likes.pending}` : ''})
+                    </span>
                   </button>
                 )}
                 {primaryGenre && (
@@ -2432,8 +2437,19 @@ export default function App() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <h2 className="text-[20px] font-bold tracking-[-0.02em] text-white">Curtidas</h2>
-                  <p className="text-[13px] text-white/55 tabular-nums mt-0.5">{liked.length} {liked.length === 1 ? 'faixa' : 'faixas'}</p>
-                  <div className="mt-3 flex items-center gap-2">
+                  <p className="text-[13px] text-white/55 tabular-nums mt-0.5">
+                    {liked.length} {liked.length === 1 ? 'faixa' : 'faixas'}
+                    {spotifySync.likes.pending > 0 && (
+                      <span>
+                        {' • '}
+                        {spotifySync.likes.pending} do Spotify {spotifySync.paused ? '(pausado)' : 'na fila'}
+                      </span>
+                    )}
+                    {spotifySync.likes.unmatched > 0 && (
+                      <span> • {spotifySync.likes.unmatched} não encontradas</span>
+                    )}
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={!liked.length}
@@ -2450,6 +2466,32 @@ export default function App() {
                     >
                       <ShuffleIcon size={14} /> Aleatório
                     </button>
+                    {spotifySync.likes.pending > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (spotifySync.paused) { resumeSpotifySync(); flash('Sincronização do Spotify retomada') }
+                          else { pauseSpotifySync(); flash('Sincronização do Spotify pausada') }
+                        }}
+                        className="pressable h-9 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white/85 text-[12.5px] font-medium inline-flex items-center gap-1.5"
+                      >
+                        <RefreshIcon size={13} className={spotifySync.running && spotifySync.activeKind === 'likes' ? 'animate-spin' : ''} />
+                        {spotifySync.paused ? 'Retomar' : 'Pausar fila'}
+                      </button>
+                    )}
+                    {spotifySync.likes.pending === 0 && spotifySync.likes.unmatched > 0 && (
+                      <button
+                        type="button"
+                        disabled={!online}
+                        onClick={() => {
+                          const n = retryUnmatchedSpotifyLikes()
+                          if (n > 0) flash(`Tentando novamente ${n} curtidas do Spotify…`)
+                        }}
+                        className="pressable h-9 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white/85 text-[12.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
+                      >
+                        <RefreshIcon size={13} /> Tentar novamente ({spotifySync.likes.unmatched})
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2624,6 +2666,9 @@ export default function App() {
                       <div className="text-[15px] font-semibold truncate text-white">Curtidas</div>
                       <div className="text-[12.5px] text-white/55 truncate mt-0.5 tabular-nums">
                         {liked.length} {liked.length === 1 ? 'faixa' : 'faixas'}
+                        {spotifySync.likes.pending > 0 && (
+                          <span> • +{spotifySync.likes.pending} Spotify {spotifySync.paused ? '(pausado)' : 'sincronizando'}</span>
+                        )}
                       </div>
                     </div>
                   </button>
@@ -2639,6 +2684,51 @@ export default function App() {
                   )}
                 </div>
               </section>
+
+              {(spotifySync.playlists.pending > 0 || spotifySync.likes.pending > 0 || spotifySync.backingOff) && (
+                <div className="rounded-2xl bg-[#121216] border border-[#1ed760]/25 px-3.5 py-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-[#1ed760] flex items-center gap-1.5">
+                        <RefreshIcon size={13} className={spotifySync.running ? 'animate-spin shrink-0' : 'shrink-0'} />
+                        <span className="truncate">
+                          {spotifySync.paused
+                            ? 'Sincronização do Spotify pausada'
+                            : spotifySync.backingOff
+                              ? 'Reconectando sincronização do Spotify…'
+                              : spotifySync.activeKind === 'playlist' && spotifySync.activePlaylistName
+                                ? `Sincronizando "${spotifySync.activePlaylistName}"…`
+                                : spotifySync.activeKind === 'likes'
+                                  ? 'Sincronizando curtidas do Spotify…'
+                                  : 'Fila do Spotify aguardando conexão'}
+                        </span>
+                      </div>
+                      <div className="text-[12px] text-white/60 tabular-nums mt-0.5">
+                        {spotifySync.playlists.total > 0 && (
+                          <span>Playlists: {spotifySync.playlists.resolved}/{spotifySync.playlists.total}</span>
+                        )}
+                        {spotifySync.playlists.total > 0 && spotifySync.likes.total > 0 && ' • '}
+                        {spotifySync.likes.total > 0 && (
+                          <span>Curtidas: {spotifySync.likes.resolved}/{spotifySync.likes.total}</span>
+                        )}
+                      </div>
+                      {spotifySync.lastError && (
+                        <div className="text-[11.5px] text-amber-300/85 mt-0.5">{spotifySync.lastError}</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (spotifySync.paused) { resumeSpotifySync(); flash('Sincronização retomada') }
+                        else { pauseSpotifySync(); flash('Sincronização pausada') }
+                      }}
+                      className="pressable shrink-0 h-8 px-3 rounded-full bg-white/[0.09] hover:bg-white/[0.15] text-[12px] font-medium text-white"
+                    >
+                      {spotifySync.paused ? 'Retomar' : 'Pausar'}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* User & Spotify Migrated Playlists */}
               <section>

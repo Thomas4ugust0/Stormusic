@@ -214,7 +214,9 @@ const titleKeyCache = new Map<string, string>()
 export const artistKey = (a: string) => {
   const cached = artistKeyCache.get(a)
   if (cached !== undefined) return cached
-  const result = a.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/,|&| x | e | feat\.?| ft\.?/)[0].replace(/[^a-z0-9]+/g, ' ').trim()
+  const primary = (a || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/,|&| x | e | feat\.?| ft\.?/)[0]
+  const unicodeClean = primary.replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  const result = unicodeClean || (a || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
   if (artistKeyCache.size > 2000) artistKeyCache.clear()
   artistKeyCache.set(a, result)
   return result
@@ -262,9 +264,11 @@ export function titleKey(t: string, artist?: string): string {
   if (trailing && TRAILING_NOISE.test(trailing[1])) {
     s = s.slice(0, trailing.index).trim()
   }
-  const result = s
+  const cleaned = s
     .replace(/\b(feat|ft)\.?\s.*$/, ' ')
-    .replace(NOISE, ' ').replace(/[^a-z0-9]+/g, ' ').trim()
+    .replace(NOISE, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  const fallback = (t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  const result = cleaned || fallback
   if (titleKeyCache.size > 2000) titleKeyCache.clear()
   titleKeyCache.set(cacheKey, result)
   return result
